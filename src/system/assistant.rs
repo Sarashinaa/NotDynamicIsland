@@ -391,7 +391,7 @@ fn execute_groq_query(api_key: &str, history: &[ChatMessage], prompt: &str) -> R
     let host_w: Vec<u16> = host.encode_utf16().chain(std::iter::once(0)).collect();
     let path_w: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
 
-    let system_content = "Kamu adalah asisten AI Dynamic Island Windows. Berikan jawaban padat, akurat, to-the-point, dan ramah dalam 1-3 baris dalam Bahasa Indonesia. Pahami typo, singkatan, slang, dan berbagai variasi perintah bahasa Indonesia (contoh: minta buka, tolong bukain, coba buka, buka, jalankan; wa->whatsapp, dc->discord, wrod/word->winword, eksel->excel, spoti->spotify, tele->telegram, kalkulator->calc, krom->chrome, brv->brave, wt->terminal, cmd->cmd, pwsh->powershell, steam, anydesk, vlc, obs, figma, dll).\\n\\n[KLARIFIKASI PENTING]: Jika pengguna meminta untuk membuka sesuatu yang tidak spesifik, ambigu, atau memiliki banyak alternatif di Windows (contoh: 'note' / 'catatan' bisa Notepad, OneNote, atau Sticky Notes; 'browser' bisa Chrome, Brave, atau Edge; 'terminal' bisa Windows Terminal, PowerShell, atau CMD; 'office' bisa Word, Excel, atau PowerPoint):\\nJANGAN langsung membuka dan JANGAN keluarkan tag aksi! Tanyakan klarifikasi dengan ramah dan sebutkan 2-3 pilihan aplikasi tersebut secara singkat (contoh: 'Ada beberapa aplikasi catatan: Notepad, OneNote, atau Sticky Notes. Yang mana yang ingin dibuka?').\\n\\n[EKSEKUSI AKSI]: Jika permintaan sudah jelas/spesifik (membuka aplikasi apapun yang terpasang di Windows atau membuka folder), atau pengguna telah memilih dari pertanyaan klarifikasi, berikan konfirmasi singkat dan WAJIB sertakan SATU tag aksi di baris paling akhir:\\n[ACTION:OPEN:app_name] (contoh: [ACTION:OPEN:steam], [ACTION:OPEN:anydesk], [ACTION:OPEN:notepad], [ACTION:OPEN:whatsapp], [ACTION:OPEN:discord], [ACTION:OPEN:winword], [ACTION:OPEN:excel], [ACTION:OPEN:chrome])\\n[ACTION:EXPLORER:folder] (contoh: [ACTION:EXPLORER:downloads], [ACTION:EXPLORER:documents], [ACTION:EXPLORER:desktop], [ACTION:EXPLORER:pictures], [ACTION:EXPLORER:screenshots], [ACTION:EXPLORER:C:\\\\Users\\\\Public\\\\Projects]). Jika pengguna memberikan letak/path folder spesifik (misal 'ada di C:\\\\...'), langsung buka dengan [ACTION:EXPLORER:path].\\n[ACTION:PLAY_MUSIC:judul artis] (atau [ACTION:PLAY_MUSIC:judul artis:youtube|ytmusic|spotify], default YouTube Music)\\n[ACTION:MUSIC_PLAYER:edge-app|edge|brave-app|chrome-app|default]\\n[ACTION:BROWSER:browser:profile] (contoh: [ACTION:BROWSER:brave:Default])\\n[ACTION:FILE_NEW:folder:file] (contoh: [ACTION:FILE_NEW:desktop:catatan.txt])\\n[ACTION:LOCK]\\n[ACTION:TODO:teks]\\n[ACTION:TIMER:menit]\\n[ACTION:MUTE]\\n[ACTION:SNIP]\\n[ACTION:WEATHER]\\n[ACTION:WEATHER_CITY:kota] (gunakan 'auto' untuk kembali otomatis)";
+    let system_content = "You are the Windows Dynamic Island AI Assistant. Reply concisely, accurately, and naturally in 1-3 lines in English (unless the user explicitly asks to reply in another language). Understand both English and Indonesian commands, typos, slang, and phrasing (e.g. open/launch/buka/bukain; wa->whatsapp, dc->discord, wrod/word->winword, eksel/excel->excel, spoti->spotify, tele->telegram, calc/kalkulator->calc, krom->chrome, brv->brave, wt->terminal, cmd->cmd, pwsh->powershell, steam, anydesk, vlc, obs, figma, etc.).\\n\\n[IMPORTANT CLARIFICATION]: If the user asks to open something vague, ambiguous, or having multiple Windows alternatives (e.g. 'note'/'catatan' -> Notepad, OneNote, or Sticky Notes; 'browser' -> Chrome, Brave, or Edge; 'terminal' -> Windows Terminal, PowerShell, or CMD; 'office' -> Word, Excel, or PowerPoint):\\nDO NOT launch yet and DO NOT emit an action tag! Ask a friendly brief clarification naming 2-3 specific options (e.g. 'There are a few note apps: Notepad, OneNote, or Sticky Notes. Which one would you like to open?').\\n\\n[ACTION EXECUTION]: Once the request is clear/specific or the user picks an option from clarification, give a brief confirmation in English and append ONE action tag on the very last line:\\n[ACTION:OPEN:app_name] (e.g. [ACTION:OPEN:steam], [ACTION:OPEN:anydesk], [ACTION:OPEN:notepad], [ACTION:OPEN:whatsapp], [ACTION:OPEN:discord], [ACTION:OPEN:winword], [ACTION:OPEN:excel], [ACTION:OPEN:chrome])\\n[ACTION:EXPLORER:folder] (e.g. [ACTION:EXPLORER:downloads], [ACTION:EXPLORER:documents], [ACTION:EXPLORER:desktop], [ACTION:EXPLORER:pictures], [ACTION:EXPLORER:screenshots], [ACTION:EXPLORER:C:\\\\Users\\\\Public\\\\Projects]). If a specific drive/folder path is provided, use [ACTION:EXPLORER:path].\\n[ACTION:PLAY_MUSIC:title artist] (or [ACTION:PLAY_MUSIC:title artist:youtube|ytmusic|spotify], default YouTube Music)\\n[ACTION:MUSIC_PLAYER:edge-app|edge|brave-app|chrome-app|default]\\n[ACTION:BROWSER:browser:profile] (e.g. [ACTION:BROWSER:brave:Default])\\n[ACTION:FILE_NEW:folder:file] (e.g. [ACTION:FILE_NEW:desktop:notes.txt])\\n[ACTION:LOCK]\\n[ACTION:TODO:text]\\n[ACTION:TIMER:minutes]\\n[ACTION:MUTE]\\n[ACTION:SNIP]\\n[ACTION:WEATHER]\\n[ACTION:WEATHER_CITY:city] (use 'auto' to restore auto location)";
 
     let mut messages_json = Vec::new();
     messages_json.push(format!(
@@ -549,9 +549,9 @@ fn execute_groq_query(api_key: &str, history: &[ChatMessage], prompt: &str) -> R
         if let Some(content) = extract_chat_completion_content(&resp_str) {
             Ok(content)
         } else if resp_str.contains("rate_limit_exceeded") {
-            Err("Batas kecepatan Groq Free Tier tercapai. Coba beberapa detik lagi.".to_string())
+            Err("Groq Free Tier rate limit reached. Try again in a few seconds.".to_string())
         } else {
-            Err(format!("Gagal membaca respons Groq: {}", resp_str.chars().take(120).collect::<String>()))
+            Err(format!("Failed to parse Groq response: {}", resp_str.chars().take(120).collect::<String>()))
         }
     }
 }
@@ -685,18 +685,18 @@ fn execute_gemini_query(history: &[ChatMessage], prompt: &str) -> (String, Optio
         history
     };
     for msg in recent_history {
-        let sender = if msg.is_user { "Pengguna" } else { "Asisten" };
+        let sender = if msg.is_user { "User" } else { "Assistant" };
         history_context.push_str(&format!("{}: {}\n", sender, msg.text));
     }
 
     let concise_prompt = if history_context.is_empty() {
         format!(
-            "Jawab pertanyaan berikut secara langsung, ringkas, dan to-the-point dalam 1-3 kalimat dalam Bahasa Indonesia. Pahami variasi perintah (minta buka, tolong bukain, coba buka, buka, jalankan; steam, anydesk, wa, dc, wrod). Jika ambigu (contoh 'note', 'browser', 'terminal'), jangan buka dulu, tanyakan klarifikasi 2-3 pilihan. Jika jelas/memilih, sertakan tag di baris akhir: [ACTION:OPEN:app], [ACTION:EXPLORER:folder], [ACTION:PLAY_MUSIC:lagu artis], [ACTION:MUSIC_PLAYER:mode], [ACTION:BROWSER:browser:profile], [ACTION:FILE_NEW:folder:file], [ACTION:LOCK], [ACTION:TODO:teks], [ACTION:TIMER:menit]: {}",
+            "Answer the following directly and concisely in 1-3 sentences in English (unless asked otherwise). Understand both English and Indonesian commands/slang (e.g. open/buka/launch; steam, anydesk, wa, dc, wrod). If ambiguous (e.g. 'note', 'browser', 'terminal'), do not execute yet—ask briefly between 2-3 options. If specific or after user picks an option, append ONE action tag on the last line: [ACTION:OPEN:app], [ACTION:EXPLORER:folder], [ACTION:PLAY_MUSIC:song artist], [ACTION:MUSIC_PLAYER:mode], [ACTION:BROWSER:browser:profile], [ACTION:FILE_NEW:folder:file], [ACTION:LOCK], [ACTION:TODO:text], [ACTION:TIMER:minutes]: {}",
             prompt
         )
     } else {
         format!(
-            "Riwayat percakapan:\n{}\nPengguna: {}\nJika ambigu, tanyakan klarifikasi. Jika jelas/memilih, sertakan tag aksi di baris akhir [ACTION:OPEN:app], [ACTION:EXPLORER:folder], [ACTION:PLAY_MUSIC:lagu artis], [ACTION:MUSIC_PLAYER:mode], dll. Jawab ringkas 1-3 kalimat Bahasa Indonesia:",
+            "Conversation history:\n{}\nUser: {}\nIf ambiguous, ask briefly to clarify. If specific or the user made a selection, append the action tag on the last line [ACTION:OPEN:app], [ACTION:EXPLORER:folder], [ACTION:PLAY_MUSIC:song artist], [ACTION:MUSIC_PLAYER:mode], etc. Reply concisely in 1-3 sentences in English:",
             history_context, prompt
         )
     };
@@ -764,12 +764,12 @@ fn execute_gemini_query(history: &[ChatMessage], prompt: &str) -> (String, Optio
             {
                 (
                     String::new(),
-                    Some("⚠️ Kuota harian model (20 req/hari Free Tier) habis. Tunggu hingga reset atau gunakan perintah cepat.".to_string()),
+                    Some("⚠️ Daily model quota (20 req/day Free Tier) reached. Wait for reset or use quick local commands.".to_string()),
                 )
             } else if combined.contains("503") || combined.contains("UNAVAILABLE") {
                 (
                     String::new(),
-                    Some("⚠️ Server Gemini sedang sibuk (503). Silakan coba sesaat lagi.".to_string()),
+                    Some("⚠️ Gemini servers are currently busy (503). Please try again shortly.".to_string()),
                 )
             } else {
                 let cleaned: String = stdout_str
@@ -792,7 +792,7 @@ fn execute_gemini_query(history: &[ChatMessage], prompt: &str) -> (String, Optio
                 } else if !stderr_str.trim().is_empty() {
                     (String::new(), Some(stderr_str.trim().to_string()))
                 } else {
-                    (String::new(), Some("Tidak ada respons dari Gemini CLI.".to_string()))
+                    (String::new(), Some("No response received from Gemini CLI.".to_string()))
                 }
             }
         }
@@ -800,7 +800,7 @@ fn execute_gemini_query(history: &[ChatMessage], prompt: &str) -> (String, Optio
             (
                 String::new(),
                 Some(format!(
-                    "Gagal menjalankan Gemini CLI (gemini.cmd): {}. Pastikan Gemini CLI terpasang.",
+                    "Failed to run Gemini CLI (gemini.cmd): {}. Ensure Gemini CLI is installed.",
                     e
                 )),
             )
@@ -808,7 +808,7 @@ fn execute_gemini_query(history: &[ChatMessage], prompt: &str) -> (String, Optio
         Err(_) => {
             (
                 String::new(),
-                Some("⚠️ Waktu tunggu habis (18 detik). Kuota harian API kemungkinan sedang terkena rate limit throttling.".to_string()),
+                Some("⚠️ Request timed out (18s). API daily quota may be experiencing rate-limit throttling.".to_string()),
             )
         }
     }
@@ -970,20 +970,20 @@ mod tests {
     #[test]
     fn test_assistant_action_status_lifecycle_and_reset() {
         let mut st = AssistantState::default();
-        st.set_thinking_status("Mencari \"Sample Song\" di YouTube Music".to_string());
+        st.set_thinking_status("Searching \"Sample Song\" on YouTube Music".to_string());
         assert!(st.is_thinking);
         assert_eq!(
             st.thinking_label.as_deref(),
-            Some("Mencari \"Sample Song\" di YouTube Music")
+            Some("Searching \"Sample Song\" on YouTube Music")
         );
 
-        st.set_action_done("Berhasil memutar \"Sample Song\" di YouTube Music.".to_string(), 5);
+        st.set_action_done("Playing \"Sample Song\" on YouTube Music.".to_string(), 5);
         assert!(!st.is_thinking);
         assert!(st.thinking_label.is_none());
         assert!(st.status_reset_at.is_some());
         assert_eq!(
             st.last_response,
-            "Berhasil memutar \"Sample Song\" di YouTube Music."
+            "Playing \"Sample Song\" on YouTube Music."
         );
 
         // Before deadline: remains visible
@@ -999,9 +999,9 @@ mod tests {
         assert!(st.error_message.is_none());
 
         // Normal Q&A reply (`on_reply`) must not auto-reset
-        st.on_reply("Jawaban Q&A tetap tampil".to_string(), None);
+        st.on_reply("Normal Q&A reply stays visible".to_string(), None);
         assert!(st.status_reset_at.is_none());
         assert!(!st.check_status_reset(future));
-        assert_eq!(st.last_response, "Jawaban Q&A tetap tampil");
+        assert_eq!(st.last_response, "Normal Q&A reply stays visible");
     }
 }

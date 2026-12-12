@@ -5,7 +5,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::system::artwork::ArtworkManager;
 use crate::system::lyrics::{LyricsManager, SyncedLyrics};
@@ -40,7 +40,7 @@ use windows::Win32::Graphics::Imaging::{
 };
 use windows::Win32::System::Com::CLSCTX_INPROC_SERVER;
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct MediaTrackInfo {
     pub title: String,
     pub artist: String,
@@ -49,9 +49,96 @@ pub struct MediaTrackInfo {
     pub has_media: bool,
     pub position_secs: u32,
     pub duration_secs: u32,
+    pub position_f64: f64,
+    pub duration_f64: f64,
+    pub playback_rate: f64,
+    pub timeline_updated_at: Option<Instant>,
     pub artwork_pixels: Option<Vec<u32>>,
     pub artwork_w: usize,
     pub artwork_h: usize,
+}
+
+impl Default for MediaTrackInfo {
+    fn default() -> Self {
+        Self {
+            title: String::new(),
+            artist: String::new(),
+            album: String::new(),
+            is_playing: false,
+            has_media: false,
+            position_secs: 0,
+            duration_secs: 0,
+            position_f64: 0.0,
+            duration_f64: 0.0,
+            playback_rate: 1.0,
+            timeline_updated_at: None,
+            artwork_pixels: None,
+            artwork_w: 0,
+            artwork_h: 0,
+        }
+    }
+}
+
+impl PartialEq for MediaTrackInfo {
+    fn eq(&self, other: &Self) -> bool {
+        self.title == other.title
+            && self.artist == other.artist
+            && self.album == other.album
+            && self.is_playing == other.is_playing
+            && self.has_media == other.has_media
+            && self.position_secs == other.position_secs
+            && self.duration_secs == other.duration_secs
+            && self.artwork_w == other.artwork_w
+            && self.artwork_h == other.artwork_h
+            && self.artwork_pixels == other.artwork_pixels
+    }
+}
+
+fn current_filetime_100ns() -> i64 {
+    const EPOCH_DIFF_100NS: i64 = 116_444_736_000_000_000;
+    let d = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    EPOCH_DIFF_100NS + (d.as_secs() as i64) * 10_000_000 + (d.subsec_nanos() as i64 / 100)
+}
+
+fn read_gsmtc_timeline_and_rate(
+    session: &GlobalSystemMediaTransportControlsSession,
+    playback_info: &windows::Media::Control::GlobalSystemMediaTransportControlsSessionPlaybackInfo,
+    is_playing: bool,
+) -> (f64, f64, f64) {
+    let rate = playback_info
+        .PlaybackRate()
+        .ok()
+        .and_then(|r| r.Value().ok())
+        .filter(|r| r.is_finite() && *r >= 0.25 && *r <= 4.0)
+        .unwrap_or(1.0);
+
+    let mut pos_f64 = 0.0f64;
+    let mut dur_f64 = 0.0f64;
+    if let Ok(tl) = session.GetTimelineProperties() {
+        if let Ok(end) = tl.EndTime() {
+            dur_f64 = (end.Duration as f64 / 10_000_000.0).max(0.0);
+        }
+        if let Ok(pos) = tl.Position() {
+            pos_f64 = (pos.Duration as f64 / 10_000_000.0).max(0.0);
+        }
+        if is_playing {
+            if let Ok(last_upd) = tl.LastUpdatedTime() {
+                if last_upd.UniversalTime > 0 {
+                    let elapsed =
+                        (current_filetime_100ns() - last_upd.UniversalTime) as f64 / 10_000_000.0;
+                    if (0.0..3600.0).contains(&elapsed) {
+                        pos_f64 += elapsed * rate;
+                    }
+                }
+            }
+        }
+        if dur_f64 > 0.0 {
+            pos_f64 = pos_f64.min(dur_f64);
+        }
+    }
+    (pos_f64, dur_f64, rate)
 }
 
 pub(crate) fn decode_image_wic(buffer: &[u8], target_w: usize, target_h: usize) -> Option<(Vec<u32>, usize, usize)> {
@@ -111,7 +198,7 @@ fn extract_artwork_from_props(
     reader.LoadAsync(size as u32).ok()?.get().ok()?;
     let mut buffer = vec![0u8; size];
     reader.ReadBytes(&mut buffer).ok()?;
-    decode_image_wic(&buffer, 48, 48)
+    decode_image_wic(&buffer, 96, 96)
 }
 
 pub struct MediaController {
@@ -149,6 +236,7 @@ impl MediaController {
             }
 
             let mut last_info = MediaTrackInfo::default();
+            let mut last_clock_anchor: Option<(String, String, f64, Instant, f64, bool)> = None;
             let mut cached_artwork: Option<(String, String, Option<Vec<u32>>, usize, usize)> = None;
             let mut gsmtc_manager: Option<GlobalSystemMediaTransportControlsSessionManager> =
                 GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
@@ -179,16 +267,10 @@ impl MediaController {
                                         let artist = props.Artist().map(|a| a.to_string_lossy()).unwrap_or_default();
                                         let album = props.AlbumTitle().map(|a| a.to_string_lossy()).unwrap_or_default();
 
-                                        let mut pos_secs = 0u32;
-                                        let mut dur_secs = 0u32;
-                                        if let Ok(tl) = s.GetTimelineProperties() {
-                                            if let Ok(pos) = tl.Position() {
-                                                pos_secs = (pos.Duration / 10_000_000) as u32;
-                                            }
-                                            if let Ok(end) = tl.EndTime() {
-                                                dur_secs = (end.Duration / 10_000_000) as u32;
-                                            }
-                                        }
+                                        let (pos_f64, dur_f64, rate) =
+                                            read_gsmtc_timeline_and_rate(&s, &info, is_playing);
+                                        let pos_secs = pos_f64.floor().max(0.0) as u32;
+                                        let dur_secs = dur_f64.floor().max(0.0) as u32;
 
                                         if !title.is_empty() {
                                             let (artwork_pixels, artwork_w, artwork_h) = match &cached_artwork {
@@ -219,6 +301,10 @@ impl MediaController {
                                                 has_media: true,
                                                 position_secs: pos_secs,
                                                 duration_secs: dur_secs,
+                                                position_f64: pos_f64,
+                                                duration_f64: dur_f64,
+                                                playback_rate: rate,
+                                                timeline_updated_at: Some(Instant::now()),
                                                 artwork_pixels,
                                                 artwork_w,
                                                 artwork_h,
@@ -237,63 +323,60 @@ impl MediaController {
                     // Fallback to GetCurrentSession
                     if !detected.has_media {
                         if let Ok(cur) = manager.GetCurrentSession() {
-                            let is_playing = cur
-                                .GetPlaybackInfo()
-                                .and_then(|i| i.PlaybackStatus())
-                                .map(|st| st == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing)
-                                .unwrap_or(false);
+                            if let Ok(info) = cur.GetPlaybackInfo() {
+                                let is_playing = info.PlaybackStatus()
+                                    == Ok(GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing);
 
-                            if let Ok(props_op) = cur.TryGetMediaPropertiesAsync() {
-                                if let Ok(props) = props_op.get() {
-                                    let title = props.Title().map(|t| t.to_string_lossy()).unwrap_or_default();
-                                    let artist = props.Artist().map(|a| a.to_string_lossy()).unwrap_or_default();
-                                    let album = props.AlbumTitle().map(|a| a.to_string_lossy()).unwrap_or_default();
+                                if let Ok(props_op) = cur.TryGetMediaPropertiesAsync() {
+                                    if let Ok(props) = props_op.get() {
+                                        let title = props.Title().map(|t| t.to_string_lossy()).unwrap_or_default();
+                                        let artist = props.Artist().map(|a| a.to_string_lossy()).unwrap_or_default();
+                                        let album = props.AlbumTitle().map(|a| a.to_string_lossy()).unwrap_or_default();
 
-                                    let mut pos_secs = 0u32;
-                                    let mut dur_secs = 0u32;
-                                    if let Ok(tl) = cur.GetTimelineProperties() {
-                                        if let Ok(pos) = tl.Position() {
-                                            pos_secs = (pos.Duration / 10_000_000) as u32;
-                                        }
-                                        if let Ok(end) = tl.EndTime() {
-                                            dur_secs = (end.Duration / 10_000_000) as u32;
-                                        }
-                                    }
+                                        let (pos_f64, dur_f64, rate) =
+                                            read_gsmtc_timeline_and_rate(&cur, &info, is_playing);
+                                        let pos_secs = pos_f64.floor().max(0.0) as u32;
+                                        let dur_secs = dur_f64.floor().max(0.0) as u32;
 
-                                    if !title.is_empty() {
-                                        let (artwork_pixels, artwork_w, artwork_h) = match &cached_artwork {
-                                            Some((t, a, Some(art), w, h)) if t == &title && a == &artist => {
-                                                (Some(art.clone()), *w, *h)
-                                            }
-                                            _ => {
-                                                let decoded = extract_artwork_from_props(&props);
-                                                if let Some((p, w, h)) = decoded {
-                                                    cached_artwork = Some((title.clone(), artist.clone(), Some(p.clone()), w, h));
-                                                    (Some(p), w, h)
-                                                } else if let Some((p, w, h)) = artwork_mgr.get_cached(&title) {
-                                                    cached_artwork = Some((title.clone(), artist.clone(), Some(p.clone()), w, h));
-                                                    (Some(p), w, h)
-                                                } else {
-                                                    artwork_mgr.fetch_for_media(hwnd_raw, &title, &artist, info_arc.clone());
-                                                    cached_artwork = Some((title.clone(), artist.clone(), None, 0, 0));
-                                                    (None, 0, 0)
+                                        if !title.is_empty() {
+                                            let (artwork_pixels, artwork_w, artwork_h) = match &cached_artwork {
+                                                Some((t, a, Some(art), w, h)) if t == &title && a == &artist => {
+                                                    (Some(art.clone()), *w, *h)
                                                 }
-                                            }
-                                        };
+                                                _ => {
+                                                    let decoded = extract_artwork_from_props(&props);
+                                                    if let Some((p, w, h)) = decoded {
+                                                        cached_artwork = Some((title.clone(), artist.clone(), Some(p.clone()), w, h));
+                                                        (Some(p), w, h)
+                                                    } else if let Some((p, w, h)) = artwork_mgr.get_cached(&title) {
+                                                        cached_artwork = Some((title.clone(), artist.clone(), Some(p.clone()), w, h));
+                                                        (Some(p), w, h)
+                                                    } else {
+                                                        artwork_mgr.fetch_for_media(hwnd_raw, &title, &artist, info_arc.clone());
+                                                        cached_artwork = Some((title.clone(), artist.clone(), None, 0, 0));
+                                                        (None, 0, 0)
+                                                    }
+                                                }
+                                            };
 
-                                        detected = MediaTrackInfo {
-                                            title,
-                                            artist,
-                                            album,
-                                            is_playing,
-                                            has_media: true,
-                                            position_secs: pos_secs,
-                                            duration_secs: dur_secs,
-                                            artwork_pixels,
-                                            artwork_w,
-                                            artwork_h,
-                                        };
-                                        found_session = Some(cur);
+                                            detected = MediaTrackInfo {
+                                                title,
+                                                artist,
+                                                album,
+                                                is_playing,
+                                                has_media: true,
+                                                position_secs: pos_secs,
+                                                duration_secs: dur_secs,
+                                                position_f64: pos_f64,
+                                                duration_f64: dur_f64,
+                                                playback_rate: rate,
+                                                timeline_updated_at: Some(Instant::now()),
+                                                artwork_pixels,
+                                                artwork_w,
+                                                artwork_h,
+                                            };
+                                            found_session = Some(cur);
+                                        }
                                     }
                                 }
                             }
@@ -321,9 +404,42 @@ impl MediaController {
                     }
                 }
 
-                // If changed, update and notify window
-                if detected != last_info {
+                let now_poll = Instant::now();
+                let meta_or_state_changed = detected.title != last_info.title
+                    || detected.artist != last_info.artist
+                    || detected.album != last_info.album
+                    || detected.is_playing != last_info.is_playing
+                    || detected.has_media != last_info.has_media
+                    || detected.duration_secs != last_info.duration_secs
+                    || detected.artwork_w != last_info.artwork_w
+                    || detected.artwork_h != last_info.artwork_h
+                    || detected.artwork_pixels.is_some() != last_info.artwork_pixels.is_some();
+
+                let significant_clock_drift = match &last_clock_anchor {
+                    Some((lt, la, anch_pos, anch_t, anch_rate, was_playing))
+                        if *lt == detected.title && *la == detected.artist && *was_playing == detected.is_playing =>
+                    {
+                        let predicted = if detected.is_playing {
+                            anch_pos + anch_t.elapsed().as_secs_f64() * (*anch_rate)
+                        } else {
+                            *anch_pos
+                        };
+                        (detected.position_f64 - predicted).abs() > 0.35
+                    }
+                    _ => true,
+                };
+
+                // Only wake main UI thread when metadata/state changes or timeline actually drifted/seeked!
+                if meta_or_state_changed || significant_clock_drift {
                     last_info = detected.clone();
+                    last_clock_anchor = Some((
+                        detected.title.clone(),
+                        detected.artist.clone(),
+                        detected.position_f64,
+                        now_poll,
+                        detected.playback_rate,
+                        detected.is_playing,
+                    ));
                     if let Ok(mut lock) = info_arc.lock() {
                         *lock = detected;
                     }
@@ -351,6 +467,17 @@ impl MediaController {
 
     pub fn get_lyrics(&self) -> SyncedLyrics {
         self.lyrics_mgr.get_lyrics()
+    }
+
+    pub fn get_active_lyric_if_changed(
+        &self,
+        position_secs: f32,
+        show_romaji: bool,
+        last_version: u64,
+        last_idx: Option<usize>,
+    ) -> Option<(u64, Option<(usize, String)>)> {
+        self.lyrics_mgr
+            .get_active_line_if_changed(position_secs, show_romaji, last_version, last_idx)
     }
 
     pub fn toggle_play_pause(&self) {
@@ -398,6 +525,8 @@ impl MediaController {
         }
         if let Ok(mut lock) = self.current_info.lock() {
             lock.position_secs = position_secs;
+            lock.position_f64 = position_secs as f64;
+            lock.timeline_updated_at = Some(Instant::now());
         }
     }
 }
@@ -489,11 +618,7 @@ fn scan_media_windows() -> Option<MediaTrackInfo> {
                                     album: String::new(),
                                     is_playing: true,
                                     has_media: true,
-                                    position_secs: 0,
-                                    duration_secs: 0,
-                                    artwork_pixels: None,
-                                    artwork_w: 0,
-                                    artwork_h: 0,
+                                    ..Default::default()
                                 });
                                 return BOOL(0); // Found Spotify!
                             }
@@ -513,11 +638,7 @@ fn scan_media_windows() -> Option<MediaTrackInfo> {
                                 album: "YouTube".to_string(),
                                 is_playing: true,
                                 has_media: true,
-                                position_secs: 0,
-                                duration_secs: 0,
-                                artwork_pixels: None,
-                                artwork_w: 0,
-                                artwork_h: 0,
+                                ..Default::default()
                             });
                             return BOOL(0);
                         }
@@ -528,11 +649,7 @@ fn scan_media_windows() -> Option<MediaTrackInfo> {
                             album: String::new(),
                             is_playing: true,
                             has_media: true,
-                            position_secs: 0,
-                            duration_secs: 0,
-                            artwork_pixels: None,
-                            artwork_w: 0,
-                            artwork_h: 0,
+                            ..Default::default()
                         });
                         return BOOL(0);
                     }

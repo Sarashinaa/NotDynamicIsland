@@ -7,7 +7,7 @@ use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use windows::core::{implement, w, HRESULT, PCWSTR, Result};
 use windows::Win32::Foundation::{
@@ -136,11 +136,60 @@ unsafe fn read_ole_bytes_bounded(hglobal: windows::Win32::Foundation::HGLOBAL) -
     }
 }
 
+unsafe fn read_ole_raw_bytes_bounded(
+    hglobal: windows::Win32::Foundation::HGLOBAL,
+    max_bytes: usize,
+) -> Option<Vec<u8>> {
+    let byte_len = unsafe { windows::Win32::System::Memory::GlobalSize(hglobal) };
+    if byte_len == 0 || byte_len > max_bytes {
+        return None;
+    }
+    let ptr = unsafe { windows::Win32::System::Memory::GlobalLock(hglobal) } as *const u8;
+    if ptr.is_null() {
+        return None;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(ptr, byte_len) }.to_vec();
+    let _ = unsafe { windows::Win32::System::Memory::GlobalUnlock(hglobal) };
+    Some(bytes)
+}
+
 /// Flag to suppress clipboard loops when NotDynamicIsland copies text/file itself
 pub static IS_INTERNAL_CLIPBOARD_COPY: AtomicBool = AtomicBool::new(false);
+/// True while an internal OLE DoDragDrop from Shelf is in progress (drives smooth animation & prevents self-drop)
+pub static IS_SHELF_DRAG_OUT_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+struct DragOutActiveGuard;
+impl Drop for DragOutActiveGuard {
+    fn drop(&mut self) {
+        IS_SHELF_DRAG_OUT_ACTIVE.store(false, Ordering::Release);
+    }
+}
 
 #[implement(IDropSource)]
-struct ShelfDropSource;
+struct ShelfDropSource {
+    hwnd: HWND,
+    last_pump: std::cell::Cell<Instant>,
+}
+
+impl ShelfDropSource {
+    fn new(hwnd: HWND) -> Self {
+        Self {
+            hwnd,
+            last_pump: std::cell::Cell::new(Instant::now() - Duration::from_millis(20)),
+        }
+    }
+
+    fn maybe_pump(&self) {
+        if !crate::is_modal_drag_animation_needed() {
+            return;
+        }
+        let now = Instant::now();
+        if now.duration_since(self.last_pump.get()) >= Duration::from_millis(12) {
+            self.last_pump.set(now);
+            crate::pump_animation_during_modal_drag(self.hwnd);
+        }
+    }
+}
 
 impl windows::Win32::System::Ole::IDropSource_Impl for ShelfDropSource_Impl {
     fn QueryContinueDrag(
@@ -156,10 +205,12 @@ impl windows::Win32::System::Ole::IDropSource_Impl for ShelfDropSource_Impl {
         if (grfkeystate.0 & 0x0001) == 0 {
             return DRAGDROP_S_DROP;
         }
+        self.maybe_pump();
         HRESULT(0) // S_OK
     }
 
     fn GiveFeedback(&self, _dweffect: DROPEFFECT) -> HRESULT {
+        self.maybe_pump();
         DRAGDROP_S_USEDEFAULTCURSORS
     }
 }
@@ -167,6 +218,7 @@ impl windows::Win32::System::Ole::IDropSource_Impl for ShelfDropSource_Impl {
 #[implement(IDataObject)]
 struct ShelfDataObject {
     kind: ShelfItemKind,
+    temp_text_path: std::sync::OnceLock<Option<PathBuf>>,
 }
 
 impl windows::Win32::System::Com::IDataObject_Impl for ShelfDataObject_Impl {
@@ -299,7 +351,13 @@ impl windows::Win32::System::Com::IDataObject_Impl for ShelfDataObject_Impl {
                     }
                 } else if fmt == 15 {
                     // CF_HDROP: Allows dropping text card into File Explorer, Desktop, or file drop zones!
-                    let temp_path = get_or_create_temp_text_file(text);
+                    // Cache temp path per drag so repeated DragOver probes do not rewrite disk every frame.
+                    let temp_path_opt = self
+                        .temp_text_path
+                        .get_or_init(|| Some(get_or_create_temp_text_file(text)));
+                    let Some(temp_path) = temp_path_opt else {
+                        return Err(windows::core::Error::from_hresult(E_NOTIMPL));
+                    };
                     let wide_path: Vec<u16> = temp_path
                         .as_os_str()
                         .encode_wide()
@@ -522,24 +580,18 @@ impl windows::Win32::System::Com::IEnumFORMATETC_Impl for ShelfEnumFormatEtc_Imp
 
 /// Initiates real OLE Drag-and-Drop for a shelf file or text item.
 /// Directly drag from shelf into WhatsApp, Telegram, Discord, Browser, or File Explorer!
-pub fn start_drag_drop(item: &ShelfItem) {
-    // If it's a text or file item, also copy to clipboard so destination apps have it available immediately!
-    if let ShelfItemKind::Text(ref text) = item.kind {
-        copy_text_to_clipboard(text);
-    } else if let ShelfItemKind::File(ref path) = item.kind {
-        if is_image_file(path) {
-            copy_image_file_to_clipboard(path);
-        } else {
-            copy_file_to_clipboard_hdrop(path);
-        }
-    }
-
+pub fn start_drag_drop(hwnd: HWND, item: &ShelfItem) {
+    // Use pure OLE IDataObject during drag so we don't clobber the user's clipboard
+    // or stall drag initiation with clipboard/WIC work.
     let data_obj: IDataObject = ShelfDataObject {
         kind: item.kind.clone(),
+        temp_text_path: std::sync::OnceLock::new(),
     }
     .into();
-    let drop_src: IDropSource = ShelfDropSource.into();
+    let drop_src: IDropSource = ShelfDropSource::new(hwnd).into();
     let mut effect = DROPEFFECT(0);
+    IS_SHELF_DRAG_OUT_ACTIVE.store(true, Ordering::Release);
+    let _guard = DragOutActiveGuard;
     unsafe {
         let _ = DoDragDrop(
             &data_obj,
@@ -561,6 +613,39 @@ impl IslandDropTarget {
     }
 }
 
+fn build_dropped_image_item(raw_bytes: &[u8], is_png: bool) -> Option<ShelfItem> {
+    if raw_bytes.len() < 32 {
+        return None;
+    }
+    let dir = shelf_captures_dir();
+    let out_path = generate_screenshot_path(&dir);
+    let thumb = if is_png {
+        if raw_bytes.len() < 8 || &raw_bytes[..8] != b"\x89PNG\r\n\x1a\n" {
+            return None;
+        }
+        let thumb = create_image_thumbnail_from_bytes(raw_bytes, 96, 64)?;
+        if fs::write(&out_path, raw_bytes).is_err() {
+            return None;
+        }
+        thumb
+    } else {
+        let bmp_bytes = dib_to_bmp_bytes(raw_bytes)?;
+        encode_bmp_bytes_to_png_file_wic(&bmp_bytes, &out_path)?;
+        let Some(thumb) = create_image_thumbnail_from_path(&out_path, 96, 64) else {
+            let _ = fs::remove_file(&out_path);
+            return None;
+        };
+        thumb
+    };
+    prune_old_shelf_captures(&dir, 10);
+    let file_len = fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0);
+    Some(ShelfItem::from_image_with_thumb(
+        out_path,
+        (thumb.0, thumb.1, thumb.2),
+        file_len,
+    ))
+}
+
 impl IDropTarget_Impl for IslandDropTarget_Impl {
     fn DragEnter(
         &self,
@@ -572,12 +657,31 @@ impl IDropTarget_Impl for IslandDropTarget_Impl {
         if pdweffect.is_null() {
             return Err(windows::core::Error::from_hresult(E_INVALIDARG));
         }
+        let can_accept = pdataobj.is_some() && !IS_SHELF_DRAG_OUT_ACTIVE.load(Ordering::Acquire);
         unsafe {
-            *pdweffect = if pdataobj.is_some() {
+            *pdweffect = if can_accept {
                 DROPEFFECT_COPY
             } else {
                 windows::Win32::System::Ole::DROPEFFECT_NONE
             };
+        }
+        if can_accept {
+            if let Ok(mut lock) = crate::APP.try_lock() {
+                if let Some(app) = lock.as_mut() {
+                    app.island_state.is_external_drag_over = true;
+                    app.island_state.unhover_deadline = None;
+                    app.island_state.shelf_drop_hover_spring.set_target(1.0);
+                    if !matches!(
+                        app.island_state.mode,
+                        crate::ui::state::IslandMode::Expanded(crate::ui::state::ExpandedPage::Shelf)
+                    ) {
+                        app.island_state
+                            .select_page(crate::ui::state::ExpandedPage::Shelf);
+                    }
+                    app.dirty_frame = true;
+                    crate::wake_animation(self.hwnd, app);
+                }
+            }
         }
         Ok(())
     }
@@ -588,15 +692,47 @@ impl IDropTarget_Impl for IslandDropTarget_Impl {
         _pt: &POINTL,
         pdweffect: *mut DROPEFFECT,
     ) -> Result<()> {
+        let can_accept = !IS_SHELF_DRAG_OUT_ACTIVE.load(Ordering::Acquire);
         if !pdweffect.is_null() {
             unsafe {
-                *pdweffect = DROPEFFECT_COPY;
+                *pdweffect = if can_accept {
+                    DROPEFFECT_COPY
+                } else {
+                    windows::Win32::System::Ole::DROPEFFECT_NONE
+                };
+            }
+        }
+        if can_accept {
+            if let Ok(mut lock) = crate::APP.try_lock() {
+                if let Some(app) = lock.as_mut() {
+                    if !app.island_state.is_external_drag_over {
+                        app.island_state.is_external_drag_over = true;
+                        app.island_state.unhover_deadline = None;
+                        app.island_state.shelf_drop_hover_spring.set_target(1.0);
+                        app.island_state
+                            .select_page(crate::ui::state::ExpandedPage::Shelf);
+                        app.dirty_frame = true;
+                        crate::wake_animation(self.hwnd, app);
+                    }
+                }
             }
         }
         Ok(())
     }
 
     fn DragLeave(&self) -> Result<()> {
+        if let Ok(mut lock) = crate::APP.try_lock() {
+            if let Some(app) = lock.as_mut() {
+                app.island_state.is_external_drag_over = false;
+                app.island_state.shelf_drop_hover_spring.set_target(0.0);
+                if !app.island_state.is_hovered && !app.island_state.is_pinned_open {
+                    app.island_state.unhover_deadline =
+                        Some(Instant::now() + Duration::from_millis(450));
+                }
+                app.dirty_frame = true;
+                crate::wake_animation(self.hwnd, app);
+            }
+        }
         Ok(())
     }
 
@@ -611,10 +747,18 @@ impl IDropTarget_Impl for IslandDropTarget_Impl {
             return Err(windows::core::Error::from_hresult(E_INVALIDARG));
         }
 
-        let mut dropped = false;
+        if IS_SHELF_DRAG_OUT_ACTIVE.load(Ordering::Acquire) {
+            unsafe {
+                *pdweffect = windows::Win32::System::Ole::DROPEFFECT_NONE;
+            }
+            return Ok(());
+        }
+
+        let mut prepared_items: Vec<ShelfItem> = Vec::new();
+        let mut added_text_banner: Option<String> = None;
 
         if let Some(data) = pdataobj {
-            // 1. Try CF_HDROP (Files)
+            // 1. Try CF_HDROP (Files) — extract paths & build ShelfItems strictly outside APP.lock()
             let fmt_hdrop = FORMATETC {
                 cfFormat: 15,
                 ptd: std::ptr::null_mut(),
@@ -623,11 +767,11 @@ impl IDropTarget_Impl for IslandDropTarget_Impl {
                 tymed: TYMED_HGLOBAL.0 as u32,
             };
             if let Ok(stg) = unsafe { data.GetData(&fmt_hdrop) } {
+                let mut files = Vec::new();
                 let hglobal = unsafe { stg.u.hGlobal };
                 if stg.tymed == TYMED_HGLOBAL.0 as u32 && !hglobal.is_invalid() {
                     let hdrop = windows::Win32::UI::Shell::HDROP(hglobal.0);
                     let count = unsafe { windows::Win32::UI::Shell::DragQueryFileW(hdrop, 0xFFFFFFFF, None) };
-                    let mut files = Vec::new();
                     for i in 0..count {
                         let mut buf = vec![0u16; 1024];
                         let len = unsafe { windows::Win32::UI::Shell::DragQueryFileW(hdrop, i, Some(&mut buf)) };
@@ -636,28 +780,48 @@ impl IDropTarget_Impl for IslandDropTarget_Impl {
                             files.push(PathBuf::from(path_str));
                         }
                     }
-                    if !files.is_empty() {
-                        unsafe {
-                            ReleaseStgMedium(&stg as *const _ as *mut _);
-                        }
-                        if let Ok(mut lock) = crate::APP.lock() {
-                            if let Some(app) = lock.as_mut() {
-                                for path in files {
-                                    if let Some(item) = ShelfItem::from_path(path) {
-                                        app.island_state.shelf.add(item);
-                                    }
-                                }
-                                app.island_state.select_page(crate::ui::state::ExpandedPage::Shelf);
-                                crate::wake_animation(self.hwnd, app);
-                                dropped = true;
+                }
+                unsafe {
+                    ReleaseStgMedium(&stg as *const _ as *mut _);
+                }
+                for path in files {
+                    if let Some(item) = ShelfItem::from_path(path) {
+                        prepared_items.push(item.with_enter_anim());
+                    }
+                }
+            }
+
+            // 2. Try dragged raw image (CF_PNG / CF_DIB, e.g. dragging an image directly from a browser)
+            if prepared_items.is_empty() {
+                for (cf_id, is_png) in [(get_cf_png() as u16, true), (8u16, false)] {
+                    let fmt_img = FORMATETC {
+                        cfFormat: cf_id,
+                        ptd: std::ptr::null_mut(),
+                        dwAspect: DVASPECT_CONTENT.0 as u32,
+                        lindex: -1,
+                        tymed: TYMED_HGLOBAL.0 as u32,
+                    };
+                    if let Ok(stg) = unsafe { data.GetData(&fmt_img) } {
+                        let bytes_opt = if stg.tymed == TYMED_HGLOBAL.0 as u32
+                            && unsafe { !stg.u.hGlobal.is_invalid() }
+                        {
+                            unsafe { read_ole_raw_bytes_bounded(stg.u.hGlobal, 20 * 1024 * 1024) }
+                        } else {
+                            None
+                        };
+                        unsafe { ReleaseStgMedium(&stg as *const _ as *mut _) };
+                        if let Some(raw_bytes) = bytes_opt {
+                            if let Some(item) = build_dropped_image_item(&raw_bytes, is_png) {
+                                prepared_items.push(item.with_enter_anim());
+                                break;
                             }
                         }
                     }
                 }
             }
 
-            // 2. If not files, try CF_UNICODETEXT (Unicode Text)
-            if !dropped {
+            // 3. Try CF_UNICODETEXT (Unicode Text)
+            if prepared_items.is_empty() {
                 let fmt_text = FORMATETC {
                     cfFormat: 13,
                     ptd: std::ptr::null_mut(),
@@ -672,29 +836,16 @@ impl IDropTarget_Impl for IslandDropTarget_Impl {
                         None
                     };
                     unsafe { ReleaseStgMedium(&stg as *const _ as *mut _) };
-
                     if let Some(text) = text_opt {
-                        if let Ok(mut lock) = crate::APP.lock() {
-                            if let Some(app) = lock.as_mut() {
-                                let item = ShelfItem::from_text(text);
-                                let item_name = item.name.clone();
-                                app.island_state.shelf.add(item);
-                                app.island_state.select_page(crate::ui::state::ExpandedPage::Shelf);
-                                app.island_state.show_banner(
-                                    "Shelf".to_string(),
-                                    "Teks Ditambahkan".to_string(),
-                                    item_name,
-                                );
-                                crate::wake_animation(self.hwnd, app);
-                                dropped = true;
-                            }
-                        }
+                        let item = ShelfItem::from_text(text).with_enter_anim();
+                        added_text_banner = Some(item.name.clone());
+                        prepared_items.push(item);
                     }
                 }
             }
 
-            // 3. Try registered text/plain formats (Chromium / Firefox / Electron apps)
-            if !dropped {
+            // 4. Try registered text/plain formats (Chromium / Firefox / Electron apps)
+            if prepared_items.is_empty() {
                 for plain_fmt in [get_cf_text_plain(), get_cf_text_plain_utf8()] {
                     let fmt_plain = FORMATETC {
                         cfFormat: plain_fmt,
@@ -710,31 +861,18 @@ impl IDropTarget_Impl for IslandDropTarget_Impl {
                             None
                         };
                         unsafe { ReleaseStgMedium(&stg as *const _ as *mut _) };
-
                         if let Some(text) = text_opt {
-                            if let Ok(mut lock) = crate::APP.lock() {
-                                if let Some(app) = lock.as_mut() {
-                                    let item = ShelfItem::from_text(text);
-                                    let item_name = item.name.clone();
-                                    app.island_state.shelf.add(item);
-                                    app.island_state.select_page(crate::ui::state::ExpandedPage::Shelf);
-                                    app.island_state.show_banner(
-                                        "Shelf".to_string(),
-                                        "Teks Ditambahkan".to_string(),
-                                        item_name,
-                                    );
-                                    crate::wake_animation(self.hwnd, app);
-                                    dropped = true;
-                                    break;
-                                }
-                            }
+                            let item = ShelfItem::from_text(text).with_enter_anim();
+                            added_text_banner = Some(item.name.clone());
+                            prepared_items.push(item);
+                            break;
                         }
                     }
                 }
             }
 
-            // 4. Fallback to CF_TEXT (ANSI Text)
-            if !dropped {
+            // 5. Fallback to CF_TEXT (ANSI Text)
+            if prepared_items.is_empty() {
                 let fmt_ansi = FORMATETC {
                     cfFormat: 1,
                     ptd: std::ptr::null_mut(),
@@ -749,25 +887,45 @@ impl IDropTarget_Impl for IslandDropTarget_Impl {
                         None
                     };
                     unsafe { ReleaseStgMedium(&stg as *const _ as *mut _) };
-
                     if let Some(text) = text_opt {
-                        if let Ok(mut lock) = crate::APP.lock() {
-                            if let Some(app) = lock.as_mut() {
-                                let item = ShelfItem::from_text(text);
-                                let item_name = item.name.clone();
-                                app.island_state.shelf.add(item);
-                                app.island_state.select_page(crate::ui::state::ExpandedPage::Shelf);
-                                app.island_state.show_banner(
-                                    "Shelf".to_string(),
-                                    "Teks Ditambahkan".to_string(),
-                                    item_name,
-                                );
-                                crate::wake_animation(self.hwnd, app);
-                                dropped = true;
-                            }
-                        }
+                        let item = ShelfItem::from_text(text).with_enter_anim();
+                        added_text_banner = Some(item.name.clone());
+                        prepared_items.push(item);
                     }
                 }
+            }
+        }
+
+        let dropped = !prepared_items.is_empty();
+        if let Ok(mut lock) = crate::APP.lock() {
+            if let Some(app) = lock.as_mut() {
+                app.island_state.is_external_drag_over = false;
+                app.island_state.shelf_drop_hover_spring.set_target(0.0);
+                if dropped {
+                    for item in prepared_items {
+                        app.island_state.shelf.add(item);
+                    }
+                    app.island_state.shelf_drop_flash_spring.snap_to(1.0);
+                    app.island_state.shelf_drop_flash_spring.set_target(0.0);
+                    app.island_state
+                        .select_page(crate::ui::state::ExpandedPage::Shelf);
+                    if let Some(item_name) = added_text_banner {
+                        app.island_state.show_banner(
+                            "Shelf".to_string(),
+                            "Teks Ditambahkan".to_string(),
+                            item_name,
+                        );
+                    }
+                    if !app.island_state.is_hovered && !app.island_state.is_pinned_open {
+                        app.island_state.unhover_deadline =
+                            Some(Instant::now() + Duration::from_millis(2200));
+                    }
+                } else if !app.island_state.is_hovered && !app.island_state.is_pinned_open {
+                    app.island_state.unhover_deadline =
+                        Some(Instant::now() + Duration::from_millis(450));
+                }
+                app.dirty_frame = true;
+                crate::wake_animation(self.hwnd, app);
             }
         }
 
@@ -793,15 +951,27 @@ pub struct ShelfItem {
     pub kind: ShelfItemKind,
     pub name: String,
     pub size_formatted: String,
-    pub icon_pixels: Vec<u32>, // 32x32 BGRA
+    pub icon_pixels: Vec<u32>,
     pub icon_width: usize,
     pub icon_height: usize,
+    pub enter_spring: crate::physics::Spring,
 }
 
 // Backwards compatibility alias
 pub type ShelfFile = ShelfItem;
 
+fn settled_enter_spring() -> crate::physics::Spring {
+    crate::physics::Spring::new(1.0, 320.0, 21.0, 1.0).with_precision(0.005)
+}
+
 impl ShelfItem {
+    pub fn with_enter_anim(mut self) -> Self {
+        let mut s = crate::physics::Spring::new(0.0, 320.0, 21.0, 1.0).with_precision(0.005);
+        s.set_target(1.0);
+        self.enter_spring = s;
+        self
+    }
+
     pub fn from_path(path: PathBuf) -> Option<Self> {
         let name = path
             .file_name()
@@ -814,7 +984,7 @@ impl ShelfItem {
 
         // Use crisp rounded thumbnail preview for images; fall back to shell icon for other files
         let (icon_pixels, icon_width, icon_height) = if is_image_file(&path) {
-            create_image_thumbnail_from_path(&path, 48, 32)
+            create_image_thumbnail_from_path(&path, 96, 64)
                 .map(|(px, w, h, _, _)| (px, w, h))
                 .unwrap_or_else(|| extract_icon_and_destroy(&path))
         } else {
@@ -828,6 +998,7 @@ impl ShelfItem {
             icon_pixels,
             icon_width,
             icon_height,
+            enter_spring: settled_enter_spring(),
         })
     }
 
@@ -848,6 +1019,7 @@ impl ShelfItem {
             icon_pixels: thumb.0,
             icon_width: thumb.1,
             icon_height: thumb.2,
+            enter_spring: settled_enter_spring(),
         }
     }
 
@@ -879,6 +1051,7 @@ impl ShelfItem {
             icon_pixels,
             icon_width,
             icon_height,
+            enter_spring: settled_enter_spring(),
         }
     }
 
@@ -1103,6 +1276,16 @@ impl FileShelf {
             }
         }
         None
+    }
+
+    pub fn step_animations(&mut self, dt: f32) -> bool {
+        let mut active = false;
+        for item in &mut self.items {
+            if item.enter_spring.update(dt) {
+                active = true;
+            }
+        }
+        active
     }
 
     pub fn remove_at(&mut self, index: usize) {
@@ -1715,7 +1898,7 @@ pub fn handle_clipboard_image_async(hwnd: HWND, raw_bytes: Vec<u8>, is_png: bool
                 if raw_bytes.len() < 8 || &raw_bytes[..8] != b"\x89PNG\r\n\x1a\n" {
                     return;
                 }
-                let Some(thumb) = create_image_thumbnail_from_bytes(&raw_bytes, 48, 32) else {
+                let Some(thumb) = create_image_thumbnail_from_bytes(&raw_bytes, 96, 64) else {
                     return;
                 };
                 if fs::write(&out_path, &raw_bytes).is_err() {
@@ -1729,7 +1912,7 @@ pub fn handle_clipboard_image_async(hwnd: HWND, raw_bytes: Vec<u8>, is_png: bool
                 if encode_bmp_bytes_to_png_file_wic(&bmp_bytes, &out_path).is_none() {
                     return;
                 }
-                let Some(thumb) = create_image_thumbnail_from_path(&out_path, 48, 32) else {
+                let Some(thumb) = create_image_thumbnail_from_path(&out_path, 96, 64) else {
                     let _ = fs::remove_file(&out_path);
                     return;
                 };
@@ -1759,7 +1942,7 @@ pub fn enqueue_shelf_image_file(hwnd: HWND, path: PathBuf, upgrade_recent_temp: 
     std::thread::Builder::new()
         .name("ShelfFileThumb".to_string())
         .spawn(move || {
-            let Some((px, w, h, orig_w, orig_h)) = create_image_thumbnail_from_path(&path, 48, 32) else {
+            let Some((px, w, h, orig_w, orig_h)) = create_image_thumbnail_from_path(&path, 96, 64) else {
                 return;
             };
             let file_len = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
@@ -2045,7 +2228,11 @@ mod tests {
     fn test_shelf_data_object_get_data() {
         let text = "Drag text payload test";
         let item = ShelfItem::from_text(text.to_string());
-        let data_obj: IDataObject = ShelfDataObject { kind: item.kind.clone() }.into();
+        let data_obj: IDataObject = ShelfDataObject {
+            kind: item.kind.clone(),
+            temp_text_path: std::sync::OnceLock::new(),
+        }
+        .into();
         let fmt = FORMATETC {
             cfFormat: 13,
             ptd: std::ptr::null_mut(),
@@ -2153,11 +2340,11 @@ mod tests {
         assert_eq!(dims, Some((w, h)));
         assert!(out_path.exists());
 
-        let thumb = create_image_thumbnail_from_path(&out_path, 48, 32)
+        let thumb = create_image_thumbnail_from_path(&out_path, 96, 64)
             .expect("create_image_thumbnail_from_path must succeed");
         let (pixels, tw, th, orig_w, orig_h) = thumb;
         assert_eq!((orig_w, orig_h), (w, h));
-        assert!(tw <= 48 && th <= 32 && tw >= 16 && th >= 16);
+        assert!(tw <= 96 && th <= 64 && tw >= 16 && th >= 16);
         assert_eq!(pixels.len(), tw * th);
 
         // Center pixel must be opaque (not zero-alpha transparent)

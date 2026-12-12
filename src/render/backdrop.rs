@@ -17,6 +17,8 @@ pub struct BackdropBlur {
     pub width: usize,
     pub height: usize,
     pub scale: usize,
+    pub dpi_scale: f32,
+    probe_only: bool,
     hdc_mem: HDC,
     hbitmap: windows::Win32::Graphics::Gdi::HBITMAP,
 }
@@ -24,11 +26,15 @@ pub struct BackdropBlur {
 unsafe impl Send for BackdropBlur {}
 
 impl BackdropBlur {
-    pub fn new(full_width: usize, full_height: usize) -> Self {
-        let scale = 2;
-        let width = full_width / scale;
-        // Support full expansion height (up to 240px) with genuine desktop blur
-        let height = (full_height.min(240)) / scale;
+    fn create_with_scale(
+        full_width: usize,
+        full_height: usize,
+        scale: usize,
+        probe_only: bool,
+        dpi_scale: f32,
+    ) -> Self {
+        let width = (full_width / scale).max(1);
+        let height = (full_height / scale).max(1);
         let size = width * height;
         unsafe {
             let hdc_screen = GetDC(HWND::default());
@@ -38,20 +44,81 @@ impl BackdropBlur {
             ReleaseDC(HWND::default(), hdc_screen);
 
             Self {
-                raw_buffer: vec![0; size],
+                raw_buffer: if probe_only { Vec::new() } else { vec![0; size] },
                 blurred_buffer: vec![0; size],
-                temp_buffer: vec![0; size],
+                temp_buffer: if probe_only { Vec::new() } else { vec![0; size] },
                 width,
                 height,
                 scale,
+                dpi_scale: dpi_scale.clamp(0.75, 3.0),
+                probe_only,
                 hdc_mem,
                 hbitmap,
             }
         }
     }
 
-    /// Captures the desktop region directly behind (x, y) with hardware-assisted 2x downsampling
-    pub fn capture(&mut self, screen_x: i32, screen_y: i32) {
+    #[allow(dead_code)]
+    pub fn new(full_width: usize, full_height: usize) -> Self {
+        Self::create_with_scale(full_width, full_height, 2, false, 1.0)
+    }
+
+    /// Lightweight 8x-downsampled backdrop probe (~12-40 KB) used purely for ITU-R BT.601 luminance contrast
+    /// when Native GPU Composition handles optical blur directly on GPU.
+    #[allow(dead_code)]
+    pub fn new_luminance_probe(full_width: usize, full_height: usize) -> Self {
+        Self::create_with_scale(full_width, full_height, 8, true, 1.0)
+    }
+
+    pub fn new_scaled(phys_width: usize, phys_height: usize, dpi_scale: f32) -> Self {
+        Self::create_with_scale(phys_width, phys_height, 2, false, dpi_scale)
+    }
+
+    pub fn new_luminance_probe_scaled(
+        phys_width: usize,
+        phys_height: usize,
+        dpi_scale: f32,
+    ) -> Self {
+        Self::create_with_scale(phys_width, phys_height, 8, true, dpi_scale)
+    }
+
+    pub fn resize_scaled(&mut self, phys_width: usize, phys_height: usize, dpi_scale: f32) {
+        self.dpi_scale = dpi_scale.clamp(0.75, 3.0);
+        let new_w = (phys_width / self.scale).max(1);
+        let new_h = (phys_height / self.scale).max(1);
+        if new_w == self.width && new_h == self.height {
+            return;
+        }
+        let size = new_w * new_h;
+        unsafe {
+            let hdc_screen = GetDC(HWND::default());
+            let new_hbm = CreateCompatibleBitmap(hdc_screen, new_w as i32, new_h as i32);
+            ReleaseDC(HWND::default(), hdc_screen);
+            if !new_hbm.is_invalid() {
+                let _ = SelectObject(self.hdc_mem, new_hbm);
+                if !self.hbitmap.is_invalid() {
+                    let _ = DeleteObject(self.hbitmap);
+                }
+                self.hbitmap = new_hbm;
+            }
+        }
+        self.width = new_w;
+        self.height = new_h;
+        if self.probe_only {
+            self.raw_buffer.clear();
+            self.temp_buffer.clear();
+        } else {
+            self.raw_buffer.resize(size, 0);
+            self.temp_buffer.resize(size, 0);
+        }
+        self.blurred_buffer.resize(size, 0);
+        self.blurred_buffer.fill(0);
+    }
+
+    fn blit_screen_to_buf(&self, screen_x: i32, screen_y: i32, dst: &mut [u32]) {
+        if dst.len() < self.width * self.height {
+            return;
+        }
         unsafe {
             let hdc_screen = GetDC(HWND::default());
             let _ = SetStretchBltMode(self.hdc_mem, COLORONCOLOR);
@@ -88,14 +155,45 @@ impl BackdropBlur {
                 self.hbitmap,
                 0,
                 self.height as u32,
-                Some(self.raw_buffer.as_mut_ptr() as *mut _),
+                Some(dst.as_mut_ptr() as *mut _),
                 &mut bmi,
                 DIB_RGB_COLORS,
             );
         }
+    }
 
-        // Apply 2-stage optical blur (radius 4 on 2x downscaled buffer equals radius 8 at full resolution)
-        self.apply_optical_blur(4);
+    /// Captures the desktop region directly behind (x, y) with hardware-assisted 2x downsampling and CPU optical blur
+    pub fn capture(&mut self, screen_x: i32, screen_y: i32) {
+        let len = self.width * self.height;
+        if self.raw_buffer.len() < len {
+            self.raw_buffer.resize(len, 0);
+        }
+        if self.temp_buffer.len() < len {
+            self.temp_buffer.resize(len, 0);
+        }
+        if self.blurred_buffer.len() < len {
+            self.blurred_buffer.resize(len, 0);
+        }
+        let w = self.width;
+        let h = self.height;
+        let mut raw = std::mem::take(&mut self.raw_buffer);
+        self.blit_screen_to_buf(screen_x, screen_y, &mut raw[..w * h]);
+        self.raw_buffer = raw;
+
+        // Apply 2-stage optical blur (radius 4*dpi_scale on 2x downscaled buffer equals radius 8*dpi_scale at full resolution)
+        let r = (4.0 * self.dpi_scale).round().max(1.0) as usize;
+        self.apply_optical_blur(r);
+    }
+
+    /// Captures a coarse 8x downsampled region directly into `blurred_buffer` with zero CPU blur passes.
+    pub fn capture_luminance_only(&mut self, screen_x: i32, screen_y: i32) {
+        let len = self.width * self.height;
+        if self.blurred_buffer.len() < len {
+            self.blurred_buffer.resize(len, 0);
+        }
+        let mut buf = std::mem::take(&mut self.blurred_buffer);
+        self.blit_screen_to_buf(screen_x, screen_y, &mut buf[..len]);
+        self.blurred_buffer = buf;
     }
 
     /// Fast optical lens diffusion: 2-stage cascaded box blur approximating Gaussian filter (O(N) per pixel)
@@ -215,10 +313,17 @@ impl BackdropBlur {
             return 0.0;
         }
 
-        let start_x = (x + 8.0).max(0.0) as usize;
-        let end_x = (x + w - 8.0).max(start_x as f32) as usize;
-        let start_y = (y + 4.0).max(0.0) as usize;
-        let end_y = (y + h - 4.0).max(start_y as f32) as usize;
+        let s = self.dpi_scale;
+        let x = x * s;
+        let y = y * s;
+        let w = w * s;
+        let h = h * s;
+        let inset_x = 8.0 * s;
+        let inset_y = 4.0 * s;
+        let start_x = (x + inset_x).max(0.0) as usize;
+        let end_x = (x + w - inset_x).max(start_x as f32) as usize;
+        let start_y = (y + inset_y).max(0.0) as usize;
+        let end_y = (y + h - inset_y).max(start_y as f32) as usize;
 
         let span_x = end_x.saturating_sub(start_x);
         let span_y = end_y.saturating_sub(start_y);
@@ -312,6 +417,8 @@ mod tests {
             width: w,
             height: h,
             scale: 1,
+            dpi_scale: 1.0,
+            probe_only: false,
             hdc_mem: windows::Win32::Graphics::Gdi::HDC::default(),
             hbitmap: windows::Win32::Graphics::Gdi::HBITMAP::default(),
         };
@@ -389,6 +496,24 @@ mod tests {
         bd.apply_optical_blur(2);
         let lum_black = bd.get_region_luminance(10.0, 10.0, 80.0, 30.0);
         assert!(lum_black < 5.0, "Black luminance must be near 0, got {}", lum_black);
+    }
+
+    #[test]
+    fn test_luminance_probe_scale_and_region() {
+        let mut probe = BackdropBlur::new_luminance_probe(820, 340);
+        assert_eq!(probe.scale, 8);
+        assert_eq!(probe.width, 102);
+        assert_eq!(probe.height, 42);
+        assert!(probe.raw_buffer.is_empty());
+        assert_eq!(probe.blurred_buffer.len(), 102 * 42);
+
+        probe.blurred_buffer.fill(0xFFFFFFFF);
+        let lum_bright = probe.get_region_luminance(200.0, 8.0, 420.0, 140.0);
+        assert!(lum_bright > 250.0, "Bright luminance must exceed 250, got {}", lum_bright);
+
+        probe.blurred_buffer.fill(0xFF101010);
+        let lum_dark = probe.get_region_luminance(200.0, 8.0, 420.0, 140.0);
+        assert!(lum_dark < 20.0, "Dark luminance must be below 20, got {}", lum_dark);
     }
 }
 

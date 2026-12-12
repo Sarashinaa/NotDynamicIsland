@@ -1,7 +1,7 @@
 //! Real-Time Network Transfer Speed Monitor
 //! Uses Windows IP Helper API (GetIfTable2) to measure aggregate network download & upload throughput.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -14,6 +14,48 @@ use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 pub const WM_APP_NETWORK_CHANGED: u32 = 0x800B;
 pub const WM_APP_TIME_TICK: u32 = 0x800E;
 pub const WM_APP_NETWORK_TOPOLOGY_CHANGED: u32 = 0x8018;
+pub const WM_APP_TRAY_NETWORK_CHANGED: u32 = 0x8028;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NetworkConnectionKind {
+    #[default]
+    Wifi,
+    Ethernet,
+    Offline,
+}
+
+impl NetworkConnectionKind {
+    #[inline]
+    pub fn as_u8(self) -> u8 {
+        match self {
+            Self::Offline => 0,
+            Self::Wifi => 1,
+            Self::Ethernet => 2,
+        }
+    }
+
+    #[inline]
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            0 => Self::Offline,
+            2 => Self::Ethernet,
+            _ => Self::Wifi,
+        }
+    }
+}
+
+#[inline]
+pub fn resolve_connection_kind(has_ipv4: bool, has_wifi: bool, has_eth: bool) -> NetworkConnectionKind {
+    if !has_ipv4 {
+        NetworkConnectionKind::Offline
+    } else if has_wifi {
+        NetworkConnectionKind::Wifi
+    } else if has_eth {
+        NetworkConnectionKind::Ethernet
+    } else {
+        NetworkConnectionKind::Wifi
+    }
+}
 
 /// Minimum download throughput threshold required to replace the date display in the Dynamic Island
 /// 25 Megabits per second = 3,125,000 bytes/sec (~3.125 MB/s)
@@ -48,11 +90,11 @@ fn format_rate(bytes_sec: u64) -> String {
     }
 }
 
-pub fn query_total_octets() -> (u64, u64) {
+fn query_total_octets_and_adapters() -> (u64, u64, bool, bool) {
     unsafe {
         let mut table: *mut MIB_IF_TABLE2 = std::ptr::null_mut();
         if GetIfTable2(&mut table).is_err() || table.is_null() {
-            return (0, 0);
+            return (0, 0, false, false);
         }
 
         let num_entries = (*table).NumEntries as usize;
@@ -60,18 +102,37 @@ pub fn query_total_octets() -> (u64, u64) {
 
         let mut total_in = 0u64;
         let mut total_out = 0u64;
+        let mut has_wifi = false;
+        let mut has_eth = false;
 
         for entry in entries_slice {
             // Check if operational and not loopback (IF_TYPE_SOFTWARE_LOOPBACK = 24)
             if entry.OperStatus.0 == 1 && entry.Type != 24 {
                 total_in += entry.InOctets;
                 total_out += entry.OutOctets;
+                if entry.Type == 71 {
+                    has_wifi = true;
+                } else if entry.Type == 6 {
+                    has_eth = true;
+                }
             }
         }
 
         FreeMibTable(table as *const std::ffi::c_void);
-        (total_in, total_out)
+        (total_in, total_out, has_wifi, has_eth)
     }
+}
+
+#[allow(dead_code)]
+pub fn query_total_octets() -> (u64, u64) {
+    let (total_in, total_out, _, _) = query_total_octets_and_adapters();
+    (total_in, total_out)
+}
+
+pub fn query_connection_kind() -> NetworkConnectionKind {
+    let has_ipv4 = query_ipv4_fingerprint() != 0;
+    let (_, _, has_wifi, has_eth) = query_total_octets_and_adapters();
+    resolve_connection_kind(has_ipv4, has_wifi, has_eth)
 }
 
 /// Computes an order-independent fingerprint of active non-loopback, non-APIPA IPv4 addresses.
@@ -133,13 +194,16 @@ pub fn query_ipv4_fingerprint() -> u64 {
 pub struct NetworkListener {
     running: Arc<AtomicBool>,
     speed: Arc<Mutex<NetworkSpeed>>,
+    connection_kind: Arc<AtomicU8>,
 }
 
 impl NetworkListener {
     pub fn new() -> Self {
+        let initial_kind = query_connection_kind();
         Self {
             running: Arc::new(AtomicBool::new(false)),
             speed: Arc::new(Mutex::new(NetworkSpeed::default())),
+            connection_kind: Arc::new(AtomicU8::new(initial_kind.as_u8())),
         }
     }
 
@@ -147,23 +211,29 @@ impl NetworkListener {
         self.speed.lock().map(|s| *s).unwrap_or_default()
     }
 
+    pub fn get_connection_kind(&self) -> NetworkConnectionKind {
+        NetworkConnectionKind::from_u8(self.connection_kind.load(Ordering::Relaxed))
+    }
+
     pub fn start(&mut self, hwnd: HWND) {
         self.running.store(true, Ordering::SeqCst);
         let running = Arc::clone(&self.running);
         let speed_arc = Arc::clone(&self.speed);
+        let kind_arc = Arc::clone(&self.connection_kind);
         let hwnd_val = hwnd.0 as usize;
 
         thread::Builder::new()
             .name("network-monitor".to_string())
             .spawn(move || {
                 let hwnd = HWND(hwnd_val as *mut _);
-                let (mut prev_in, mut prev_out) = query_total_octets();
+                let (mut prev_in, mut prev_out, _, _) = query_total_octets_and_adapters();
                 let mut prev_time = Instant::now();
                 let mut was_download_active = false;
                 let mut prev_minute = unsafe {
                     windows::Win32::System::SystemInformation::GetLocalTime().wMinute
                 };
                 let mut last_ip_fp = query_ipv4_fingerprint();
+                let mut prev_kind = kind_arc.load(Ordering::Relaxed);
                 let mut topology_ticks: u8 = 0;
                 let mut pending_topology_notify: u8 = 0;
 
@@ -173,7 +243,7 @@ impl NetworkListener {
                     let dt = now.duration_since(prev_time).as_secs_f64().max(0.1);
                     prev_time = now;
 
-                    let (cur_in, cur_out) = query_total_octets();
+                    let (cur_in, cur_out, has_wifi, has_eth) = query_total_octets_and_adapters();
                     let in_diff = cur_in.saturating_sub(prev_in);
                     let out_diff = cur_out.saturating_sub(prev_out);
                     prev_in = cur_in;
@@ -229,6 +299,20 @@ impl NetworkListener {
                             if cur_fp != 0 {
                                 pending_topology_notify = 2;
                             }
+                        }
+                    }
+
+                    let cur_kind = resolve_connection_kind(last_ip_fp != 0, has_wifi, has_eth).as_u8();
+                    if cur_kind != prev_kind {
+                        prev_kind = cur_kind;
+                        kind_arc.store(cur_kind, Ordering::Relaxed);
+                        unsafe {
+                            let _ = PostMessageW(
+                                hwnd,
+                                WM_APP_TRAY_NETWORK_CHANGED,
+                                WPARAM(cur_kind as usize),
+                                LPARAM(0),
+                            );
                         }
                     }
                 }

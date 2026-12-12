@@ -1067,12 +1067,12 @@ pub fn play_music_async(req: PlayMusicRequest, notify_hwnd: Option<HWND>) {
                     let target_url = build_music_target_url(&req.query, MusicPlatform::Spotify, None);
                     if open_shell_uri(&target_url) {
                         (
-                            format!("Pencarian \"{}\" berhasil dibuka di Spotify.", req.query),
+                            format!("Opened \"{}\" search in Spotify.", req.query),
                             false,
                         )
                     } else {
                         (
-                            "Gagal membuka Spotify. Pastikan aplikasi Spotify terpasang.".to_string(),
+                            "Failed to open Spotify. Make sure Spotify is installed.".to_string(),
                             true,
                         )
                     }
@@ -1091,7 +1091,7 @@ pub fn play_music_async(req: PlayMusicRequest, notify_hwnd: Option<HWND>) {
                         if video_id.is_some() {
                             (
                                 format!(
-                                    "Berhasil memutar \"{}\" di {}{}.",
+                                    "Playing \"{}\" on {}{}.",
                                     req.query,
                                     req.platform.display_name(),
                                     mode_tag
@@ -1101,7 +1101,7 @@ pub fn play_music_async(req: PlayMusicRequest, notify_hwnd: Option<HWND>) {
                         } else {
                             (
                                 format!(
-                                    "Hasil pencarian \"{}\" dibuka di {}{}.",
+                                    "Opened search results for \"{}\" on {}{}.",
                                     req.query,
                                     req.platform.display_name(),
                                     mode_tag
@@ -1112,7 +1112,7 @@ pub fn play_music_async(req: PlayMusicRequest, notify_hwnd: Option<HWND>) {
                     } else {
                         (
                             format!(
-                                "Gagal membuka {} untuk \"{}\".",
+                                "Failed to open {} for \"{}\".",
                                 req.platform.display_name(),
                                 req.query
                             ),

@@ -1,23 +1,32 @@
-//! Win32 Layered ToolWindow with Hit-Testing Passthrough & CPU Double Buffer
+//! Win32 Layered ToolWindow with Hit-Testing Passthrough & Native GPU Backdrop / GDI Double-Buffer Fallback
 
 use std::mem::size_of;
 use std::os::windows::ffi::OsStrExt;
 use std::ptr::null_mut;
+use std::sync::atomic::{AtomicBool, Ordering};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{
-    COLORREF, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM,
+    BOOL, COLORREF, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM,
 };
+use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_HOSTBACKDROPBRUSH};
 use windows::Win32::Graphics::Gdi::{
-    CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, SelectObject,
-    BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, HDC, HBITMAP,
+    CreateCompatibleDC, CreateDIBSection, CreateRectRgn, DeleteDC, DeleteObject, SelectObject,
+    SetWindowRgn, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, HBITMAP,
+    HDC,
 };
 use windows::Win32::System::Ole::{RegisterDragDrop, RevokeDragDrop, IDropTarget};
+use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::Shell::DragAcceptFiles;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DestroyWindow, LoadIconW, RegisterClassExW,
-    SetWindowPos, ShowWindow, CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST,
-    SWP_NOACTIVATE, SW_SHOW, ULW_ALPHA, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP,
+    CreateWindowExW, DestroyWindow, LoadIconW, RegisterClassExW, SetForegroundWindow,
+    SetWindowDisplayAffinity, SetWindowPos, ShowWindow, CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_SHOW, SW_SHOWNOACTIVATE, ULW_ALPHA,
+    WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WINDOW_EX_STYLE, WNDCLASSEXW, WS_EX_LAYERED,
+    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+};
+
+use super::gpu_backdrop::{
+    union_dirty_rect, BackdropClipShape, GpuBackdropCompositor, GpuSharedContext,
 };
 
 pub const CANVAS_W: usize = 820;
@@ -26,6 +35,129 @@ pub const TIMER_ANIMATION_ID: usize = 1;
 pub const AC_SRC_OVER: u32 = 0x00;
 pub const AC_SRC_ALPHA: u32 = 0x01;
 
+pub(crate) static SKIP_QUIT_ON_FALLBACK_DESTROY: AtomicBool = AtomicBool::new(false);
+
+type SimpleRect = (i32, i32, i32, i32); // (left, top, right, bottom)
+
+#[inline]
+fn padded_pill_bounds(
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    canvas_w: usize,
+    canvas_h: usize,
+    scale: f32,
+) -> (u32, u32, u32, u32) {
+    let s = scale.clamp(0.75, 3.0);
+    let l = (x - 10.0 * s).floor().clamp(0.0, canvas_w as f32) as u32;
+    let t = (y - 8.0 * s).floor().clamp(0.0, canvas_h as f32) as u32;
+    let r = (x + w + 10.0 * s).ceil().clamp(0.0, canvas_w as f32) as u32;
+    let b = (y + h + 12.0 * s).ceil().clamp(0.0, canvas_h as f32) as u32;
+    (l, t, r, b)
+}
+
+pub fn compute_gpu_dirty_rect_for_canvas_scaled(
+    main: Option<(BackdropClipShape, f32)>,
+    sub: Option<(f32, f32, f32, f32, f32, f32)>,
+    canvas_w: usize,
+    canvas_h: usize,
+    scale: f32,
+) -> Option<(u32, u32, u32, u32)> {
+    let pad = 2.0 * scale.clamp(0.75, 3.0);
+    let main_rect = main
+        .map(|(shape, _)| match shape {
+            BackdropClipShape::FloatingPill { x, y, w, h, .. } => {
+                padded_pill_bounds(x, y, w, h, canvas_w, canvas_h, scale)
+            }
+            BackdropClipShape::TopNotch { x, w, h, r } => {
+                let r_top = r.min(w * 0.5).min(h * 0.5).max(0.0);
+                let l = (x - r_top - pad).floor().clamp(0.0, canvas_w as f32) as u32;
+                let r_edge = (x + w + r_top + pad).ceil().clamp(0.0, canvas_w as f32) as u32;
+                let b = (h + pad).ceil().clamp(0.0, canvas_h as f32) as u32;
+                (l, 0, r_edge, b)
+            }
+        })
+        .unwrap_or((0, 0, 0, 0));
+
+    let sub_rect = sub
+        .map(|(sx, sy, sw, sh, _, _)| padded_pill_bounds(sx, sy, sw, sh, canvas_w, canvas_h, scale))
+        .unwrap_or((0, 0, 0, 0));
+
+    let u = union_dirty_rect(main_rect, sub_rect);
+    if u.2 > u.0 && u.3 > u.1 {
+        Some(u)
+    } else {
+        None
+    }
+}
+
+pub fn compute_gpu_dirty_rect_for_canvas(
+    main: Option<(BackdropClipShape, f32)>,
+    sub: Option<(f32, f32, f32, f32, f32, f32)>,
+    canvas_w: usize,
+    canvas_h: usize,
+) -> Option<(u32, u32, u32, u32)> {
+    compute_gpu_dirty_rect_for_canvas_scaled(main, sub, canvas_w, canvas_h, 1.0)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn compute_gpu_dirty_rect(
+    main: Option<(BackdropClipShape, f32)>,
+    sub: Option<(f32, f32, f32, f32, f32, f32)>,
+) -> Option<(u32, u32, u32, u32)> {
+    compute_gpu_dirty_rect_for_canvas(main, sub, CANVAS_W, CANVAS_H)
+}
+
+fn rect_contains(outer: Option<SimpleRect>, inner: Option<SimpleRect>) -> bool {
+    match (outer, inner) {
+        (_, None) => true,
+        (None, Some(_)) => false,
+        (Some((ol, ot, or, ob)), Some((il, it, ir, ib))) => {
+            ol <= il && ot <= it && or >= ir && ob >= ib
+        }
+    }
+}
+
+unsafe fn apply_gpu_window_rgn(hwnd: HWND, rect: Option<SimpleRect>) {
+    unsafe {
+        let rgn = match rect {
+            Some((l, t, r, b)) => CreateRectRgn(l, t, r, b),
+            None => CreateRectRgn(0, 0, 0, 0),
+        };
+        if !rgn.is_invalid() {
+            // SetWindowRgn transfers ownership to Windows on success (non-zero return).
+            // Only delete the region handle ourselves if SetWindowRgn fails.
+            let res = SetWindowRgn(hwnd, rgn, false);
+            if res == 0 {
+                let _ = DeleteObject(rgn);
+            }
+        }
+    }
+}
+
+pub fn show_hwnd_popup(hwnd: HWND, win_x: i32, win_y: i32, width: i32, height: i32, activate: bool) {
+    unsafe {
+        let flags = if activate {
+            SWP_NOMOVE | SWP_NOSIZE
+        } else {
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE
+        };
+        let _ = SetWindowPos(hwnd, HWND_TOPMOST, win_x, win_y, width, height, flags);
+        let _ = ShowWindow(hwnd, if activate { SW_SHOW } else { SW_SHOWNOACTIVATE });
+        if activate {
+            let _ = SetForegroundWindow(hwnd);
+            let _ = SetFocus(hwnd);
+        }
+    }
+}
+
+pub enum GpuWindowMode<'a> {
+    Primary,
+    Shared(&'a GpuSharedContext),
+    GdiOnly,
+}
+
 pub struct Win32LayeredWindow {
     pub hwnd: HWND,
     pub hdc_mem: HDC,
@@ -33,6 +165,12 @@ pub struct Win32LayeredWindow {
     pub dib_pixels: *mut u32,
     pub win_x: i32,
     pub win_y: i32,
+    pub width: usize,
+    pub height: usize,
+    pub dpi_scale: f32,
+    pub gpu: Option<GpuBackdropCompositor>,
+    last_rgn_rect: Option<Option<SimpleRect>>,
+    has_ole_drop: bool,
 }
 
 unsafe impl Send for Win32LayeredWindow {}
@@ -40,12 +178,281 @@ unsafe impl Send for Win32LayeredWindow {}
 pub type WndProcFn = unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT;
 
 impl Win32LayeredWindow {
-    pub fn create(title: &str, wnd_proc: WndProcFn, win_x: i32, win_y: i32) -> Result<Self, windows::core::Error> {
+    pub fn has_gpu_backdrop(&self) -> bool {
+        self.gpu.is_some()
+    }
+
+    pub fn shared_gpu_context(&self) -> Option<GpuSharedContext> {
+        self.gpu.as_ref().map(|g| g.shared_context())
+    }
+
+    pub fn update_gpu_backdrop_shapes(
+        &mut self,
+        main: Option<(BackdropClipShape, f32)>,
+        sub: Option<(f32, f32, f32, f32, f32, f32)>,
+        target_main: Option<(BackdropClipShape, f32)>,
+        is_animating_geom: bool,
+    ) -> Option<(u32, u32, u32, u32)> {
+        self.update_gpu_backdrop_shapes_with_rgn(main, sub, target_main, is_animating_geom, None)
+    }
+
+    pub fn update_gpu_backdrop_shapes_with_rgn(
+        &mut self,
+        main: Option<(BackdropClipShape, f32)>,
+        sub: Option<(f32, f32, f32, f32, f32, f32)>,
+        target_main: Option<(BackdropClipShape, f32)>,
+        is_animating_geom: bool,
+        explicit_rgn: Option<Option<(i32, i32, i32, i32)>>,
+    ) -> Option<(u32, u32, u32, u32)> {
+        let gpu = self.gpu.as_mut()?;
+        gpu.update_backdrop_shapes(main, sub);
+
+        let s = self.dpi_scale.clamp(0.75, 3.0);
+        let cur_dirty =
+            compute_gpu_dirty_rect_for_canvas_scaled(main, sub, self.width, self.height, s);
+        let cur_rect = cur_dirty.map(|(l, t, r, b)| (l as i32, t as i32, r as i32, b as i32));
+
+        let desired_settled_rgn = explicit_rgn.unwrap_or(cur_rect);
+
+        if is_animating_geom && main.is_some() {
+            let peek_thresh = (8.0 * s).ceil() as i32;
+            let is_collapsed_peek = explicit_rgn
+                .flatten()
+                .map(|(_, t, _, b)| (b - t) <= peek_thresh)
+                .unwrap_or(false);
+            if is_collapsed_peek {
+                if self.last_rgn_rect != Some(desired_settled_rgn) {
+                    self.last_rgn_rect = Some(desired_settled_rgn);
+                    unsafe {
+                        apply_gpu_window_rgn(self.hwnd, desired_settled_rgn);
+                    }
+                }
+            } else {
+                let pad_x = (20.0 * s).ceil() as i32;
+                let pad_y = (16.0 * s).ceil() as i32;
+                let expanded = if let Some(exp) = explicit_rgn {
+                    exp.map(|(l, t, r, b)| {
+                        (
+                            (l - pad_x).max(0),
+                            (t - pad_y).max(0),
+                            (r + pad_x).min(self.width as i32),
+                            b.min(self.height as i32),
+                        )
+                    })
+                } else {
+                    let target_dirty = compute_gpu_dirty_rect_for_canvas_scaled(
+                        target_main,
+                        sub,
+                        self.width,
+                        self.height,
+                        s,
+                    );
+                    let combined = match (cur_dirty, target_dirty) {
+                        (Some(a), Some(b)) => Some(union_dirty_rect(a, b)),
+                        (Some(a), None) | (None, Some(a)) => Some(a),
+                        (None, None) => None,
+                    };
+                    combined.map(|(l, t, r, b)| {
+                        (
+                            (l as i32 - pad_y).max(0),
+                            (t as i32 - pad_y).max(0),
+                            (r as i32 + pad_y).min(self.width as i32),
+                            (b as i32 + pad_y).min(self.height as i32),
+                        )
+                    })
+                };
+                if !rect_contains(self.last_rgn_rect.flatten(), expanded) {
+                    self.last_rgn_rect = Some(expanded);
+                    unsafe {
+                        apply_gpu_window_rgn(self.hwnd, expanded);
+                    }
+                }
+            }
+        } else if self.last_rgn_rect != Some(desired_settled_rgn) {
+            self.last_rgn_rect = Some(desired_settled_rgn);
+            unsafe {
+                apply_gpu_window_rgn(self.hwnd, desired_settled_rgn);
+            }
+        }
+
+        cur_dirty
+    }
+
+    pub fn release_staging_and_trim(&mut self) {
+        if let Some(gpu) = self.gpu.as_mut() {
+            gpu.release_staging_and_trim();
+        }
+    }
+
+    pub fn trim_gpu_memory(&self) {
+        if let Some(gpu) = &self.gpu {
+            gpu.trim_gpu_memory();
+        }
+    }
+
+    pub fn set_exclude_from_capture(&self, exclude: bool) {
+        let effective_exclude = exclude || !self.has_gpu_backdrop();
+        unsafe {
+            let _ = SetWindowDisplayAffinity(
+                self.hwnd,
+                if effective_exclude {
+                    WDA_EXCLUDEFROMCAPTURE
+                } else {
+                    WDA_NONE
+                },
+            );
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn create(
+        title: &str,
+        wnd_proc: WndProcFn,
+        win_x: i32,
+        win_y: i32,
+    ) -> Result<Self, windows::core::Error> {
+        Self::create_with_size(
+            title,
+            w!("NotDynamicIsland_Class"),
+            wnd_proc,
+            win_x,
+            win_y,
+            CANVAS_W,
+            CANVAS_H,
+            true,
+            GpuWindowMode::Primary,
+        )
+    }
+
+    #[allow(dead_code, clippy::too_many_arguments)]
+    pub fn create_with_size(
+        title: &str,
+        class_name: PCWSTR,
+        wnd_proc: WndProcFn,
+        win_x: i32,
+        win_y: i32,
+        width: usize,
+        height: usize,
+        register_ole_drop: bool,
+        gpu_mode: GpuWindowMode<'_>,
+    ) -> Result<Self, windows::core::Error> {
+        Self::create_internal(
+            title,
+            class_name,
+            wnd_proc,
+            win_x,
+            win_y,
+            width,
+            height,
+            1.0,
+            register_ole_drop,
+            gpu_mode,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_with_scale(
+        title: &str,
+        class_name: PCWSTR,
+        wnd_proc: WndProcFn,
+        win_x: i32,
+        win_y: i32,
+        width: usize,
+        height: usize,
+        dpi_scale: f32,
+        register_ole_drop: bool,
+        gpu_mode: GpuWindowMode<'_>,
+    ) -> Result<Self, windows::core::Error> {
+        Self::create_internal(
+            title,
+            class_name,
+            wnd_proc,
+            win_x,
+            win_y,
+            width,
+            height,
+            dpi_scale,
+            register_ole_drop,
+            gpu_mode,
+            true,
+        )
+    }
+
+    #[allow(dead_code, clippy::too_many_arguments)]
+    pub fn create_hidden_with_size(
+        title: &str,
+        class_name: PCWSTR,
+        wnd_proc: WndProcFn,
+        win_x: i32,
+        win_y: i32,
+        width: usize,
+        height: usize,
+        register_ole_drop: bool,
+        gpu_mode: GpuWindowMode<'_>,
+    ) -> Result<Self, windows::core::Error> {
+        Self::create_internal(
+            title,
+            class_name,
+            wnd_proc,
+            win_x,
+            win_y,
+            width,
+            height,
+            1.0,
+            register_ole_drop,
+            gpu_mode,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_hidden_with_scale(
+        title: &str,
+        class_name: PCWSTR,
+        wnd_proc: WndProcFn,
+        win_x: i32,
+        win_y: i32,
+        width: usize,
+        height: usize,
+        dpi_scale: f32,
+        register_ole_drop: bool,
+        gpu_mode: GpuWindowMode<'_>,
+    ) -> Result<Self, windows::core::Error> {
+        Self::create_internal(
+            title,
+            class_name,
+            wnd_proc,
+            win_x,
+            win_y,
+            width,
+            height,
+            dpi_scale,
+            register_ole_drop,
+            gpu_mode,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn create_internal(
+        title: &str,
+        class_name: PCWSTR,
+        wnd_proc: WndProcFn,
+        win_x: i32,
+        win_y: i32,
+        width: usize,
+        height: usize,
+        dpi_scale: f32,
+        register_ole_drop: bool,
+        gpu_mode: GpuWindowMode<'_>,
+        show_immediately: bool,
+    ) -> Result<Self, windows::core::Error> {
+        let dpi_scale = dpi_scale.clamp(0.75, 3.0);
         let title_w: Vec<u16> = std::ffi::OsStr::new(title)
             .encode_wide()
             .chain(std::iter::once(0))
             .collect();
-        let class_name = w!("NotDynamicIsland_Class");
 
         unsafe {
             let hinstance = windows::Win32::System::LibraryLoader::GetModuleHandleW(None)?;
@@ -65,86 +472,207 @@ impl Win32LayeredWindow {
 
             RegisterClassExW(&wnd_class);
 
-            let ex_style = WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TOOLWINDOW;
-            let style = WS_POPUP;
-
-            let hwnd = CreateWindowExW(
-                ex_style,
-                class_name,
-                PCWSTR(title_w.as_ptr()),
-                style,
-                win_x,
-                win_y,
-                CANVAS_W as i32,
-                CANVAS_H as i32,
-                HWND::default(),
-                None,
-                hinstance,
-                None,
-            )?;
-
-            // Allow Drag & Drop of files and text directly to the island
-            DragAcceptFiles(hwnd, true);
-            let drop_target: IDropTarget = crate::system::shelf::IslandDropTarget::new(hwnd).into();
-            let _ = RegisterDragDrop(hwnd, &drop_target);
-
-            // Create 32-bit BGRA DIBSection
-            let hdc_screen = HDC::default();
-            let hdc_mem = CreateCompatibleDC(hdc_screen);
-
-            let bmi = BITMAPINFO {
-                bmiHeader: BITMAPINFOHEADER {
-                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: CANVAS_W as i32,
-                    biHeight: -(CANVAS_H as i32), // top-down DIB
-                    biPlanes: 1,
-                    biBitCount: 32,
-                    biCompression: BI_RGB.0,
-                    ..Default::default()
-                },
-                ..Default::default()
+            let create_hwnd = |ex_style: WINDOW_EX_STYLE| -> Result<HWND, windows::core::Error> {
+                CreateWindowExW(
+                    ex_style,
+                    class_name,
+                    PCWSTR(title_w.as_ptr()),
+                    WS_POPUP,
+                    win_x,
+                    win_y,
+                    width as i32,
+                    height as i32,
+                    HWND::default(),
+                    None,
+                    hinstance,
+                    None,
+                )
             };
 
-            let mut dib_ptr: *mut std::ffi::c_void = null_mut();
-            let hbitmap = CreateDIBSection(
-                hdc_mem,
-                &bmi,
-                DIB_RGB_COLORS,
-                &mut dib_ptr,
-                windows::Win32::Foundation::HANDLE::default(),
-                0,
-            )?;
+            let mut gpu_opt = None;
+            let mut gpu_hwnd_opt = None;
 
-            SelectObject(hdc_mem, hbitmap);
+            if !matches!(gpu_mode, GpuWindowMode::GdiOnly) {
+                // 1. Try Native GPU Composition path first (WS_EX_NOREDIRECTIONBITMAP + HostBackdropBlur)
+                let gpu_hwnd = create_hwnd(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP)?;
+                let use_host_backdrop = BOOL(1);
+                let _ = DwmSetWindowAttribute(
+                    gpu_hwnd,
+                    DWMWA_USE_HOSTBACKDROPBRUSH,
+                    &use_host_backdrop as *const _ as *const _,
+                    size_of::<BOOL>() as u32,
+                );
+                let blur_sigma = super::gpu_backdrop::GPU_BLUR_STANDARD_DEVIATION * dpi_scale;
+                let comp_res = match gpu_mode {
+                    GpuWindowMode::Primary => {
+                        GpuBackdropCompositor::new_with_blur(gpu_hwnd, width, height, blur_sigma)
+                    }
+                    GpuWindowMode::Shared(shared) => {
+                        GpuBackdropCompositor::new_shared_with_blur(
+                            gpu_hwnd,
+                            width,
+                            height,
+                            shared,
+                            blur_sigma,
+                        )
+                    }
+                    GpuWindowMode::GdiOnly => unreachable!(),
+                };
+                match comp_res {
+                    Ok(gpu) => {
+                        gpu_opt = Some(gpu);
+                        gpu_hwnd_opt = Some(gpu_hwnd);
+                    }
+                    Err(_) => {
+                        SKIP_QUIT_ON_FALLBACK_DESTROY.store(true, Ordering::SeqCst);
+                        let _ = DestroyWindow(gpu_hwnd);
+                        SKIP_QUIT_ON_FALLBACK_DESTROY.store(false, Ordering::SeqCst);
+                    }
+                }
+            }
 
-            // Position and show window
-            let _ = windows::Win32::UI::WindowsAndMessaging::SetWindowDisplayAffinity(
-                hwnd,
-                windows::Win32::UI::WindowsAndMessaging::WDA_EXCLUDEFROMCAPTURE,
-            );
+            let (hwnd, hdc_mem, hbitmap, dib_pixels) = if let Some(gpu_hwnd) = gpu_hwnd_opt {
+                (gpu_hwnd, HDC::default(), HBITMAP::default(), null_mut())
+            } else {
+                // 2. Graceful fallback to GDI Layered Window + DIBSection
+                let gdi_hwnd = create_hwnd(WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TOOLWINDOW)?;
+                let hdc_screen = HDC::default();
+                let hdc_mem = CreateCompatibleDC(hdc_screen);
+
+                let bmi = BITMAPINFO {
+                    bmiHeader: BITMAPINFOHEADER {
+                        biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                        biWidth: width as i32,
+                        biHeight: -(height as i32), // top-down DIB
+                        biPlanes: 1,
+                        biBitCount: 32,
+                        biCompression: BI_RGB.0,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+
+                let mut dib_ptr: *mut std::ffi::c_void = null_mut();
+                let hbitmap = CreateDIBSection(
+                    hdc_mem,
+                    &bmi,
+                    DIB_RGB_COLORS,
+                    &mut dib_ptr,
+                    windows::Win32::Foundation::HANDLE::default(),
+                    0,
+                )?;
+
+                SelectObject(hdc_mem, hbitmap);
+                gpu_opt = None;
+                (gdi_hwnd, hdc_mem, hbitmap, dib_ptr as *mut u32)
+            };
+
+            // Allow Drag & Drop of files and text directly to the window
+            DragAcceptFiles(hwnd, true);
+            let mut has_ole_drop = false;
+            if register_ole_drop {
+                let drop_target: IDropTarget =
+                    crate::system::shelf::IslandDropTarget::new(hwnd).into();
+                has_ole_drop = RegisterDragDrop(hwnd, &drop_target).is_ok();
+            }
+
+            // Exclude our overlay from screen captures & position topmost
+            let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
             let _ = SetWindowPos(
                 hwnd,
                 HWND_TOPMOST,
                 win_x,
                 win_y,
-                CANVAS_W as i32,
-                CANVAS_H as i32,
+                width as i32,
+                height as i32,
                 SWP_NOACTIVATE,
             );
-            let _ = ShowWindow(hwnd, SW_SHOW);
+            let initial_rgn_rect = if gpu_opt.is_some() {
+                apply_gpu_window_rgn(hwnd, None);
+                Some(None)
+            } else {
+                None
+            };
+            if show_immediately {
+                let _ = ShowWindow(hwnd, SW_SHOW);
+            }
 
             Ok(Self {
                 hwnd,
                 hdc_mem,
                 hbitmap,
-                dib_pixels: dib_ptr as *mut u32,
+                dib_pixels,
                 win_x,
                 win_y,
+                width,
+                height,
+                dpi_scale,
+                gpu: gpu_opt,
+                last_rgn_rect: initial_rgn_rect,
+                has_ole_drop,
             })
         }
     }
 
+    /// Resizes backing GPU SwapChain or GDI DIBSection for dynamic DPI / monitor changes without holding UI locks during SetWindowPos.
+    pub fn resize_buffers(&mut self, new_w: usize, new_h: usize, dpi_scale: f32) {
+        let nw = new_w.max(1);
+        let nh = new_h.max(1);
+        let s = dpi_scale.clamp(0.75, 3.0);
+        let size_changed = self.width != nw || self.height != nh;
+        let scale_changed = (self.dpi_scale - s).abs() > 0.01;
+        self.dpi_scale = s;
+        if !size_changed && !scale_changed {
+            return;
+        }
+        self.last_rgn_rect = None;
+
+        if let Some(gpu) = self.gpu.as_mut() {
+            let blur_sigma = super::gpu_backdrop::GPU_BLUR_STANDARD_DEVIATION * s;
+            let _ = gpu.resize(nw, nh, blur_sigma);
+            self.width = nw;
+            self.height = nh;
+            return;
+        }
+
+        if size_changed && !self.hdc_mem.is_invalid() {
+            unsafe {
+                let bmi = BITMAPINFO {
+                    bmiHeader: BITMAPINFOHEADER {
+                        biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                        biWidth: nw as i32,
+                        biHeight: -(nh as i32),
+                        biPlanes: 1,
+                        biBitCount: 32,
+                        biCompression: BI_RGB.0,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                let mut dib_ptr: *mut std::ffi::c_void = null_mut();
+                if let Ok(new_hbm) = CreateDIBSection(
+                    self.hdc_mem,
+                    &bmi,
+                    DIB_RGB_COLORS,
+                    &mut dib_ptr,
+                    windows::Win32::Foundation::HANDLE::default(),
+                    0,
+                ) {
+                    SelectObject(self.hdc_mem, new_hbm);
+                    if !self.hbitmap.is_invalid() {
+                        let _ = DeleteObject(self.hbitmap);
+                    }
+                    self.hbitmap = new_hbm;
+                    self.dib_pixels = dib_ptr as *mut u32;
+                    self.width = nw;
+                    self.height = nh;
+                }
+            }
+        }
+    }
+
     /// Repositions the layered window to new screen coordinates (e.g. across multiple monitors)
+    #[allow(dead_code)]
     pub fn move_to(&mut self, new_x: i32, new_y: i32) {
         if self.win_x != new_x || self.win_y != new_y {
             self.win_x = new_x;
@@ -155,8 +683,8 @@ impl Win32LayeredWindow {
                     windows::Win32::UI::WindowsAndMessaging::HWND_TOPMOST,
                     new_x,
                     new_y,
-                    CANVAS_W as i32,
-                    CANVAS_H as i32,
+                    self.width as i32,
+                    self.height as i32,
                     windows::Win32::UI::WindowsAndMessaging::SWP_NOACTIVATE
                         | windows::Win32::UI::WindowsAndMessaging::SWP_NOSIZE,
                 );
@@ -164,9 +692,14 @@ impl Win32LayeredWindow {
         }
     }
 
-    /// Blits the PixelBuffer to DIBSection and pushes to Desktop Window Manager (DWM)
-    pub fn update_layered_surface(&self, buffer: &[u32]) {
-        if self.dib_pixels.is_null() || buffer.len() != CANVAS_W * CANVAS_H {
+    /// Presents the PixelBuffer either via Native GPU SwapChain (dirty-rect optimized) or fallback GDI UpdateLayeredWindow
+    pub fn update_layered_surface(&mut self, buffer: &[u32], dirty: Option<(u32, u32, u32, u32)>) {
+        if let Some(gpu) = &mut self.gpu {
+            gpu.present_ui_buffer(buffer, dirty);
+            return;
+        }
+
+        if self.dib_pixels.is_null() || buffer.len() != self.width * self.height {
             return;
         }
 
@@ -175,7 +708,7 @@ impl Win32LayeredWindow {
             std::ptr::copy_nonoverlapping(
                 buffer.as_ptr(),
                 self.dib_pixels,
-                CANVAS_W * CANVAS_H,
+                self.width * self.height,
             );
 
             let pt_dst = POINT {
@@ -183,8 +716,8 @@ impl Win32LayeredWindow {
                 y: self.win_y,
             };
             let size = SIZE {
-                cx: CANVAS_W as i32,
-                cy: CANVAS_H as i32,
+                cx: self.width as i32,
+                cy: self.height as i32,
             };
             let pt_src = POINT { x: 0, y: 0 };
             let blend = BLENDFUNCTION {
@@ -211,12 +744,62 @@ impl Win32LayeredWindow {
 
 impl Drop for Win32LayeredWindow {
     fn drop(&mut self) {
+        self.gpu.take();
         unsafe {
-            let _ = RevokeDragDrop(self.hwnd);
-            let _ = DeleteObject(self.hbitmap);
-            let _ = DeleteDC(self.hdc_mem);
+            if self.has_ole_drop {
+                let _ = RevokeDragDrop(self.hwnd);
+            }
+            if !self.hbitmap.is_invalid() {
+                let _ = DeleteObject(self.hbitmap);
+            }
+            if !self.hdc_mem.is_invalid() {
+                let _ = DeleteDC(self.hdc_mem);
+            }
             let _ = DestroyWindow(self.hwnd);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_compute_gpu_dirty_rect() {
+        let pill_rect = compute_gpu_dirty_rect(
+            Some((
+                BackdropClipShape::FloatingPill {
+                    x: 292.0,
+                    y: 8.0,
+                    w: 236.0,
+                    h: 32.0,
+                    r: 16.0,
+                },
+                1.0,
+            )),
+            None,
+        );
+        assert_eq!(pill_rect, Some((282, 0, 538, 52)));
+
+        let notch_with_sub_rect = compute_gpu_dirty_rect(
+            Some((
+                BackdropClipShape::TopNotch {
+                    x: 292.0,
+                    w: 236.0,
+                    h: 32.0,
+                    r: 16.0,
+                },
+                1.0,
+            )),
+            Some((300.0, 50.0, 220.0, 34.0, 17.0, 1.0)),
+        );
+        assert_eq!(notch_with_sub_rect, Some((274, 0, 546, 96)));
+
+        assert_eq!(compute_gpu_dirty_rect(None, None), None);
+        assert!(rect_contains(Some((200, 0, 620, 220)), Some((282, 0, 538, 52))));
+        assert!(!rect_contains(Some((282, 0, 538, 52)), Some((274, 0, 546, 96))));
+        assert!(rect_contains(None, None));
+        assert!(!rect_contains(None, Some((282, 0, 538, 52))));
     }
 }
 

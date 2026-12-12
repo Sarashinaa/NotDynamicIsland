@@ -8,6 +8,10 @@ use super::primitives::{draw_circle, draw_rounded_rect, draw_rounded_rect_stroke
 
 /// Renders a Play triangle
 pub fn draw_play_icon(buf: &mut PixelBuffer, x: f32, y: f32, size: f32, color: Color) {
+    let s = buf.scale;
+    let x = x * s;
+    let y = y * s;
+    let size = size * s;
     let min_x = x.floor().max(0.0) as usize;
     let max_x = (x + size).ceil().min(buf.width as f32) as usize;
     let min_y = y.floor().max(0.0) as usize;
@@ -60,8 +64,10 @@ pub fn draw_prev_icon(buf: &mut PixelBuffer, x: f32, y: f32, size: f32, color: C
     draw_rounded_rect(buf, x, y, bar_w, size, 1.0, color);
     let tri_size = size * 0.75;
 
-    let tri_x = x + bar_w + 2.0;
-    let tri_y = y + (size - tri_size) * 0.5;
+    let s = buf.scale;
+    let tri_x = (x + bar_w + 2.0) * s;
+    let tri_y = (y + (size - tri_size) * 0.5) * s;
+    let tri_size = tri_size * s;
 
     let min_x = tri_x.floor().max(0.0) as usize;
     let max_x = (tri_x + tri_size).ceil().min(buf.width as f32) as usize;
@@ -104,12 +110,17 @@ pub fn draw_speaker_icon(
     draw_rounded_rect(buf, x, box_y, box_w, box_h, 1.5, color);
 
     // Speaker cone trapezoid
-    let cone_start_x = x + box_w - 1.0;
-    let cone_w = size * 0.35;
+    let s = buf.scale;
+    let cone_start_x = (x + box_w - 1.0) * s;
+    let cone_w = (size * 0.35) * s;
+    let y_s = y * s;
+    let size_s = size * s;
+    let box_y_s = box_y * s;
+    let box_h_s = box_h * s;
     let min_x = cone_start_x.floor().max(0.0) as usize;
     let max_x = (cone_start_x + cone_w).ceil().min(buf.width as f32) as usize;
-    let min_y = y.floor().max(0.0) as usize;
-    let max_y = (y + size).ceil().min(buf.height as f32) as usize;
+    let min_y = y_s.floor().max(0.0) as usize;
+    let max_y = (y_s + size_s).ceil().min(buf.height as f32) as usize;
 
     for py in min_y..max_y {
         let p_yf = py as f32 + 0.5;
@@ -117,8 +128,8 @@ pub fn draw_speaker_icon(
             let p_xf = px as f32 + 0.5;
             let progress = (p_xf - cone_start_x) / cone_w;
             if progress >= 0.0 && progress <= 1.0 {
-                let top_y = box_y + (y - box_y) * progress;
-                let bot_y = (box_y + box_h) + ((y + size) - (box_y + box_h)) * progress;
+                let top_y = box_y_s + (y_s - box_y_s) * progress;
+                let bot_y = (box_y_s + box_h_s) + ((y_s + size_s) - (box_y_s + box_h_s)) * progress;
                 if p_yf >= top_y && p_yf <= bot_y {
                     buf.blend_pixel(px, py, color.r, color.g, color.b, color.a);
                 }
@@ -814,15 +825,20 @@ pub fn draw_todo_checkbox_ex(
         };
         draw_circle(buf, cx, cy, radius - 1.5, bg);
         // Draw thin border ring with full bounding coverage (no clipping on bottom or right!)
-        let min_x = (cx - radius - 1.5).floor().max(0.0) as usize;
-        let max_x = (cx + radius + 1.5).ceil().min(buf.width as f32 - 1.0) as usize;
-        let min_y = (cy - radius - 1.5).floor().max(0.0) as usize;
-        let max_y = (cy + radius + 1.5).ceil().min(buf.height as f32 - 1.0) as usize;
+        let s = buf.scale;
+        let cx_s = cx * s;
+        let cy_s = cy * s;
+        let rad_s = radius * s;
+        let pad_s = 1.5 * s;
+        let min_x = (cx_s - rad_s - pad_s).floor().max(0.0) as usize;
+        let max_x = (cx_s + rad_s + pad_s).ceil().min(buf.width as f32 - 1.0) as usize;
+        let min_y = (cy_s - rad_s - pad_s).floor().max(0.0) as usize;
+        let max_y = (cy_s + rad_s + pad_s).ceil().min(buf.height as f32 - 1.0) as usize;
         for py in min_y..=max_y {
             for px in min_x..=max_x {
-                let d = ((px as f32 + 0.5 - cx).hypot(py as f32 + 0.5 - cy) - radius).abs();
-                if d < 1.0 {
-                    buf.blend_pixel(px, py, border.r, border.g, border.b, (1.0 - d) * border.a);
+                let d = ((px as f32 + 0.5 - cx_s).hypot(py as f32 + 0.5 - cy_s) - rad_s).abs();
+                if d < s {
+                    buf.blend_pixel(px, py, border.r, border.g, border.b, ((s - d) / s) * border.a);
                 }
             }
         }
@@ -848,11 +864,19 @@ pub fn draw_headphones_badge(buf: &mut PixelBuffer, cx: f32, cy: f32, radius: f3
 
     let ring = Color::rgba(56, 189, 248, 0.5 * opacity);
     // Draw outer subtle cyan ring
-    for py in (cy - radius) as usize..(cy + radius) as usize {
-        for px in (cx - radius) as usize..(cx + radius) as usize {
-            let d = ((px as f32 + 0.5 - cx).hypot(py as f32 + 0.5 - cy) - (radius - 1.5)).abs();
-            if d < 1.0 {
-                buf.blend_pixel(px, py, ring.r, ring.g, ring.b, (1.0 - d) * ring.a);
+    let s = buf.scale;
+    let cx_s = cx * s;
+    let cy_s = cy * s;
+    let rad_s = radius * s;
+    let min_x = (cx_s - rad_s - s).floor().max(0.0) as usize;
+    let max_x = (cx_s + rad_s + s).ceil().min(buf.width as f32 - 1.0) as usize;
+    let min_y = (cy_s - rad_s - s).floor().max(0.0) as usize;
+    let max_y = (cy_s + rad_s + s).ceil().min(buf.height as f32 - 1.0) as usize;
+    for py in min_y..=max_y {
+        for px in min_x..=max_x {
+            let d = ((px as f32 + 0.5 - cx_s).hypot(py as f32 + 0.5 - cy_s) - (rad_s - 1.5 * s)).abs();
+            if d < s {
+                buf.blend_pixel(px, py, ring.r, ring.g, ring.b, ((s - d) / s) * ring.a);
             }
         }
     }
@@ -1065,11 +1089,19 @@ pub fn draw_timer_icon(buf: &mut PixelBuffer, cx: f32, cy: f32, size: f32, color
     draw_rounded_rect(buf, cx - 1.0, cy - r - 3.5, 2.0, 3.5, 0.8, color);
     draw_rounded_rect(buf, cx - 3.0, cy - r - 4.5, 6.0, 1.5, 0.7, color);
     // Outer clock ring
-    for py in (cy - r - 1.0) as usize..=(cy + r + 1.0) as usize {
-        for px in (cx - r - 1.0) as usize..=(cx + r + 1.0) as usize {
-            let d = ((px as f32 + 0.5 - cx).hypot(py as f32 + 0.5 - cy) - r).abs();
-            if d < 1.0 {
-                buf.blend_pixel(px, py, color.r, color.g, color.b, (1.0 - d) * color.a);
+    let s = buf.scale;
+    let cx_s = cx * s;
+    let cy_s = cy * s;
+    let r_s = r * s;
+    let min_x = (cx_s - r_s - s).floor().max(0.0) as usize;
+    let max_x = (cx_s + r_s + s).ceil().min(buf.width as f32 - 1.0) as usize;
+    let min_y = (cy_s - r_s - s).floor().max(0.0) as usize;
+    let max_y = (cy_s + r_s + s).ceil().min(buf.height as f32 - 1.0) as usize;
+    for py in min_y..=max_y {
+        for px in min_x..=max_x {
+            let d = ((px as f32 + 0.5 - cx_s).hypot(py as f32 + 0.5 - cy_s) - r_s).abs();
+            if d < s {
+                buf.blend_pixel(px, py, color.r, color.g, color.b, ((s - d) / s) * color.a);
             }
         }
     }
@@ -1135,6 +1167,10 @@ pub fn draw_refresh_icon(buf: &mut PixelBuffer, cx: f32, cy: f32, r: f32, color:
 
 /// Renders a sharp Crescent Moon Icon 🌙 for Dark mode toggle
 pub fn draw_moon_icon(buf: &mut PixelBuffer, cx: f32, cy: f32, r: f32, color: Color) {
+    let s = buf.scale;
+    let cx = cx * s;
+    let cy = cy * s;
+    let r = r * s;
     let min_x = (cx - r - 1.0).floor().max(0.0) as usize;
     let max_x = (cx + r + 1.0).ceil().min(buf.width as f32) as usize;
     let min_y = (cy - r - 1.0).floor().max(0.0) as usize;
@@ -1383,6 +1419,10 @@ pub fn draw_weather_icon(
 
 /// Renders a beautiful 4-pointed Gemini AI sparkle / star icon
 pub fn draw_gemini_sparkle(buf: &mut PixelBuffer, cx: f32, cy: f32, r: f32, color: Color) {
+    let s = buf.scale;
+    let cx = cx * s;
+    let cy = cy * s;
+    let r = r * s;
     let min_x = (cx - r).floor().max(0.0) as usize;
     let max_x = (cx + r).ceil().min(buf.width as f32 - 1.0) as usize;
     let min_y = (cy - r).floor().max(0.0) as usize;

@@ -1,18 +1,13 @@
 //! Project Nova: High-Performance Dynamic Island for Windows 11
-//! Architecture: 100% Native Rust, mimalloc, CPU Software Renderer, Event-Driven, Zero Polling.
+//! Architecture: 100% Native Rust, Windows Native Heap, CPU Software Renderer, Event-Driven, Zero Polling.
 //! Follows design specification in follow_this_design (Resting, Closed, Music, Lyrics, Shelf, To-do, Notifications)
 
 #![windows_subsystem = "windows"]
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
-
-use mimalloc::MiMalloc;
-
-#[global_allocator]
-static GLOBAL: MiMalloc = MiMalloc;
 
 mod physics;
 mod render;
@@ -24,27 +19,35 @@ use physics::SpringRect;
 use render::{BackdropBlur, PixelBuffer, TextRenderer};
 use system::{
     enable_eco_qos, trim_working_set, AssistantManager, BrightnessListener, DisplayManager,
-    DisplayTarget, KeyboardHook, MediaController, NetworkListener, NotificationListener,
-    PowerListener, PrivacyListener, ScreenshotWatcher, ToastNotificationPayload, VolumeListener,
-    WeatherManager, clear_transition_pending, update_display_hook, WM_APP_ASSISTANT_REPLY,
-    WM_APP_BRIGHTNESS_CHANGED, WM_APP_CALENDAR_UPDATED, WM_APP_CAPSLOCK_CHANGED,
-    WM_APP_DISPLAY_CURSOR_MOVED, WM_APP_MEDIA_CHANGED, WM_APP_NETWORK_CHANGED,
-    WM_APP_NETWORK_TOPOLOGY_CHANGED, WM_APP_NOTIFICATION_ARRIVED, WM_APP_POWER_CHANGED,
-    WM_APP_PRIVACY_CHANGED, WM_APP_SHELF_ITEM_READY, WM_APP_TIME_TICK, WM_APP_TODO_UPDATED,
+    DisplayTarget, KeyboardHook, MediaController, NetworkConnectionKind, NetworkListener,
+    NotificationListener, PowerListener, PrivacyListener, ScreenshotWatcher,
+    ToastNotificationPayload, VolumeListener, WeatherManager, clear_transition_pending,
+    update_display_hook, WM_APP_ASSISTANT_REPLY, WM_APP_BRIGHTNESS_CHANGED,
+    WM_APP_CALENDAR_UPDATED, WM_APP_CAPSLOCK_CHANGED, WM_APP_DISPLAY_CURSOR_MOVED,
+    WM_APP_MEDIA_CHANGED, WM_APP_NETWORK_CHANGED, WM_APP_NETWORK_TOPOLOGY_CHANGED,
+    WM_APP_NOTIFICATION_ARRIVED, WM_APP_POWER_CHANGED, WM_APP_PRIVACY_CHANGED,
+    WM_APP_SHELF_ITEM_READY, WM_APP_TIME_TICK, WM_APP_TODO_UPDATED, WM_APP_TRAY_NETWORK_CHANGED,
     WM_APP_VOLUME_CHANGED, WM_APP_WEATHER_UPDATED,
 };
+use system::dock::WM_APP_DOCK_SHELL_SYNC;
 use ui::{ClickAction, ClipboardKind, ExpandedPage, IslandMode, IslandState, LayoutManager, Rect};
-use window::{Win32LayeredWindow, CANVAS_H, CANVAS_W, TIMER_ANIMATION_ID};
+use window::{
+    BackdropClipShape, GpuWindowMode, Win32LayeredWindow, CANVAS_H, CANVAS_W, TIMER_ANIMATION_ID,
+};
 
 use windows::Win32::Foundation::{
-    GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, WPARAM,
+    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, WAIT_OBJECT_0,
+    WPARAM,
 };
-use windows::Win32::Graphics::Gdi::ScreenToClient;
+use windows::Win32::Graphics::Gdi::{ScreenToClient, ValidateRect};
 use windows::Win32::System::DataExchange::{
     AddClipboardFormatListener, CloseClipboard, GetClipboardData, IsClipboardFormatAvailable,
     OpenClipboard, RemoveClipboardFormatListener,
 };
-use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::System::Threading::{
+    CreateMutexW, CreateWaitableTimerExW, SetWaitableTimer,
+    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, INFINITE, TIMER_ALL_ACCESS,
+};
 use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
@@ -53,28 +56,29 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Shell::{DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, BringWindowToTop, CreatePopupMenu, DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW,
-    FindWindowW, GetCursorPos, GetMessageW, IsIconic, PostQuitMessage, RegisterShellHookWindow, RegisterWindowMessageW,
-    SetForegroundWindow, SetWindowPos, ShowWindow, SetTimer, TrackPopupMenu, TranslateMessage,
-    HTCLIENT, HTTRANSPARENT, HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOPMOST, MF_POPUP, MF_SEPARATOR, MF_STRING,
-    MSG, SC_MINIMIZE, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_SHOWNORMAL, SW_SHOWNOACTIVATE,
-    TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOWPOS, WM_CHAR, WM_DESTROY, WM_DROPFILES,
-    WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCHITTEST, WM_POWERBROADCAST, WM_RBUTTONUP,
-    WM_SETCURSOR, WM_SYSCOMMAND, WM_TIMER, WM_WINDOWPOSCHANGING,
+    BringWindowToTop, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, GetCursorPos,
+    IsIconic, MsgWaitForMultipleObjectsEx, PeekMessageW, PostMessageW, PostQuitMessage,
+    RegisterShellHookWindow, RegisterWindowMessageW, SetForegroundWindow, SetTimer, SetWindowPos,
+    ShowWindow, TranslateMessage, WaitMessage, HTCLIENT, HTTRANSPARENT, HWND_BOTTOM,
+    HWND_NOTOPMOST, HWND_TOPMOST, MSG, MWMO_INPUTAVAILABLE, PM_REMOVE, QS_ALLINPUT, SC_MINIMIZE,
+    SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_SHOWNORMAL, SW_SHOWNOACTIVATE,
+    WINDOWPOS, WM_CHAR, WM_DESTROY, WM_DROPFILES, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCHITTEST, WM_PAINT, WM_POWERBROADCAST, WM_QUIT,
+    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SYSCOMMAND, WM_TIMER, WM_WINDOWPOSCHANGING,
 };
 
+const WM_MBUTTONUP: u32 = 0x0208;
 const WM_MOUSEWHEEL: u32 = 0x020A;
 const WM_MOUSEHWHEEL: u32 = 0x020E;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_CLIPBOARDUPDATE: u32 = 0x031D;
 const WM_HOTKEY: u32 = 0x0312;
+const WM_CAPTURECHANGED: u32 = 0x0215;
+const WM_MOUSEACTIVATE: u32 = 0x0021;
+const WM_SETTINGCHANGE: u32 = 0x001A;
+const WM_APP_RELOCATE_SCALE: u32 = 0x802C;
+const MA_NOACTIVATE: isize = 3;
 const HOTKEY_AI_ASSISTANT_ID: i32 = 1001;
-
-#[link(name = "winmm")]
-unsafe extern "system" {
-    fn timeBeginPeriod(uPeriod: u32) -> u32;
-    fn timeEndPeriod(uPeriod: u32) -> u32;
-}
 
 #[link(name = "user32")]
 unsafe extern "system" {
@@ -88,12 +92,36 @@ struct PowerBroadcastSetting {
     data: [u8; 1],
 }
 
+struct DockRuntime {
+    window: Win32LayeredWindow,
+    ui: ui::DockUiState,
+    pixel_buffer: PixelBuffer,
+    dirty: bool,
+    was_hidden: bool,
+    last_mon_rect: windows::Win32::Foundation::RECT,
+    last_work_rect: windows::Win32::Foundation::RECT,
+    monitor_hz: u32,
+    dpi_scale: f32,
+}
+
+struct TrayRuntime {
+    window: Win32LayeredWindow,
+    ui: ui::TrayUiState,
+    pixel_buffer: PixelBuffer,
+    dirty: bool,
+    was_hidden: bool,
+    last_mon_rect: windows::Win32::Foundation::RECT,
+    last_work_rect: windows::Win32::Foundation::RECT,
+    monitor_hz: u32,
+    dpi_scale: f32,
+}
+
 struct App {
     window: Win32LayeredWindow,
     springs: SpringRect,
     island_state: IslandState,
     layout: LayoutManager,
-    text_renderer: TextRenderer,
+    text_renderer: Arc<TextRenderer>,
     pixel_buffer: PixelBuffer,
     backdrop: BackdropBlur,
     last_backdrop_capture: Instant,
@@ -110,10 +138,35 @@ struct App {
     weather_manager: Option<WeatherManager>,
     assistant_manager: AssistantManager,
     pub display_manager: DisplayManager,
+    ui_scale_pref: system::display::UiScalePref,
+    dpi_scale: f32,
+    dock_config: system::dock::DockConfig,
+    dock_icons: system::dock::DockIconCache,
+    dock: Option<DockRuntime>,
+    tray: Option<TrayRuntime>,
+    tray_network: NetworkConnectionKind,
+    tray_has_battery: bool,
+    tray_unread_notifications: bool,
+    dock_needs_item_sync: bool,
+    dock_last_sync: Instant,
+    dock_switcher_pending: Option<(usize, Instant)>,
+    dock_switcher_close_deadline: Option<Instant>,
     is_animating: bool,
+    island_was_kinetic: bool,
     last_tick: Instant,
     settled_since: Option<Instant>,
     last_trim: Instant,
+    dirty_frame: bool,
+    last_bg_is_light: bool,
+    last_sub_is_light: bool,
+    gpu_trimmed: bool,
+    current_timer_ms: u32,
+    monitor_hz: u32,
+    last_gpu_present: Instant,
+    prev_island_clear_rect: Option<(u32, u32, u32, u32)>,
+    boot_time: Instant,
+    boot_trimmed: bool,
+    last_hover_cursor: Option<(f32, f32)>,
 }
 
 unsafe impl Send for App {}
@@ -121,6 +174,7 @@ unsafe impl Send for App {}
 static APP: Mutex<Option<App>> = Mutex::new(None);
 static SHELL_HOOK_MSG: AtomicU32 = AtomicU32::new(0);
 static IS_MENU_ACTIVE: AtomicBool = AtomicBool::new(false);
+static ISLAND_MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
 
 // Lock-free atomic hit-testing bounds for 0-latency WM_NCHITTEST
 static HIT_MIN_X: AtomicI32 = AtomicI32::new(0);
@@ -131,12 +185,60 @@ static SUB_MIN_X: AtomicI32 = AtomicI32::new(0);
 static SUB_MAX_X: AtomicI32 = AtomicI32::new(0);
 static SUB_MIN_Y: AtomicI32 = AtomicI32::new(0);
 static SUB_MAX_Y: AtomicI32 = AtomicI32::new(0);
+static DOCK_HIT_MIN_X: AtomicI32 = AtomicI32::new(0);
+static DOCK_HIT_MAX_X: AtomicI32 = AtomicI32::new(0);
+static DOCK_HIT_MIN_Y: AtomicI32 = AtomicI32::new(0);
+static DOCK_HIT_MAX_Y: AtomicI32 = AtomicI32::new(0);
+static DOCK_TRACKING_MOUSE: AtomicBool = AtomicBool::new(false);
+static TRAY_HIT_MIN_X: AtomicI32 = AtomicI32::new(0);
+static TRAY_HIT_MAX_X: AtomicI32 = AtomicI32::new(0);
+static TRAY_HIT_MIN_Y: AtomicI32 = AtomicI32::new(0);
+static TRAY_HIT_MAX_Y: AtomicI32 = AtomicI32::new(0);
+static TRAY_TRACKING_MOUSE: AtomicBool = AtomicBool::new(false);
 static IS_DRAGGING_SLIDER: AtomicBool = AtomicBool::new(false);
+static HIGH_FPS_ACTIVE: AtomicBool = AtomicBool::new(false);
+static HIGH_FPS_HZ: AtomicU32 = AtomicU32::new(60);
+static ISLAND_DPI_SCALE_X100: AtomicU32 = AtomicU32::new(100);
+static DOCK_DPI_SCALE_X100: AtomicU32 = AtomicU32::new(100);
+static TRAY_DPI_SCALE_X100: AtomicU32 = AtomicU32::new(100);
+
+#[inline]
+fn frame_period_ns_for_hz(hz: u32) -> u64 {
+    1_000_000_000u64 / (hz.max(60) as u64)
+}
+
+#[inline]
+fn refresh_monitor_hz(hwnd: HWND, app: &mut App) {
+    let hz = system::display::get_monitor_refresh_rate_for_window(hwnd).max(60);
+    app.monitor_hz = hz;
+    HIGH_FPS_HZ.store(hz, Ordering::Relaxed);
+}
+
+fn capture_backdrop_for_mode(app: &mut App) {
+    if app.window.has_gpu_backdrop() {
+        app.backdrop
+            .capture_luminance_only(app.window.win_x, app.window.win_y);
+    } else {
+        app.backdrop.capture(app.window.win_x, app.window.win_y);
+    }
+    app.last_backdrop_capture = Instant::now();
+    app.dirty_frame = true;
+}
+
+#[inline]
+fn set_app_timer(hwnd: HWND, app: &mut App, interval_ms: u32) {
+    if app.current_timer_ms != interval_ms {
+        app.current_timer_ms = interval_ms;
+        unsafe {
+            let _ = SetTimer(hwnd, TIMER_ANIMATION_ID, interval_ms, None);
+        }
+    }
+}
 
 fn wake_animation(hwnd: HWND, app: &mut App) {
     let now = Instant::now();
-    // Self-healing: if the shell ever attempted to minimize or demote the notch, restore and re-pin to topmost (unless context menu is active)
-    if !IS_MENU_ACTIVE.load(Ordering::Relaxed) {
+    // Self-healing: only assert Z-order/iconic restore when awakening from settled idle
+    if !app.is_animating && !IS_MENU_ACTIVE.load(Ordering::Relaxed) {
         unsafe {
             if IsIconic(hwnd).as_bool() {
                 let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
@@ -153,43 +255,43 @@ fn wake_animation(hwnd: HWND, app: &mut App) {
         }
     }
     app.settled_since = None;
-    let anim_interval = system::display::get_optimal_animation_interval_for_window(hwnd);
-    unsafe {
-        let _ = SetTimer(hwnd, TIMER_ANIMATION_ID, anim_interval, None);
-    }
+    app.dirty_frame = true;
+    app.island_was_kinetic = true;
+    app.gpu_trimmed = false;
+    HIGH_FPS_HZ.store(app.monitor_hz.max(60), Ordering::Relaxed);
+    HIGH_FPS_ACTIVE.store(true, Ordering::Release);
+    let timer_ms = if system::shelf::IS_SHELF_DRAG_OUT_ACTIVE.load(Ordering::Acquire) {
+        16
+    } else {
+        250
+    };
+    set_app_timer(hwnd, app, timer_ms);
     if !app.is_animating {
         app.is_animating = true;
         app.last_tick = now;
     }
 }
 
-fn enable_dark_popup_menus(hwnd: HWND) {
-    unsafe {
-        use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
-        use windows::core::{w, PCSTR};
-
-        if let Ok(h_uxtheme) = LoadLibraryW(w!("uxtheme.dll")) {
-            // Ordinal 135: SetPreferredAppMode (2 = ForceDark)
-            if let Some(set_fn) = GetProcAddress(h_uxtheme, PCSTR(135 as _)) {
-                type FnSetPreferredAppMode = unsafe extern "system" fn(i32) -> i32;
-                let set_mode: FnSetPreferredAppMode = std::mem::transmute(set_fn);
-                set_mode(2);
-            }
-
-            // Ordinal 133: AllowDarkModeForWindow(hwnd, true)
-            if let Some(allow_fn) = GetProcAddress(h_uxtheme, PCSTR(133 as _)) {
-                type FnAllowDarkMode = unsafe extern "system" fn(HWND, windows::Win32::Foundation::BOOL) -> windows::Win32::Foundation::BOOL;
-                let allow_mode: FnAllowDarkMode = std::mem::transmute(allow_fn);
-                let _ = allow_mode(hwnd, true.into());
-            }
-
-            // Ordinal 136: FlushMenuThemes
-            if let Some(flush_fn) = GetProcAddress(h_uxtheme, PCSTR(136 as _)) {
-                type FnFlush = unsafe extern "system" fn();
-                let flush: FnFlush = std::mem::transmute(flush_fn);
-                flush();
-            }
-        }
+/// Wakes ONLY the Dock / Tray animation cadence (capped at 60Hz) without dirtiness or Z-order churn on the Notch.
+fn wake_dock_animation(island_hwnd: HWND, app: &mut App) {
+    let now = Instant::now();
+    app.settled_since = None;
+    app.gpu_trimmed = false;
+    let target_hz = if app.island_was_kinetic {
+        app.monitor_hz.max(60)
+    } else {
+        app.dock
+            .as_ref()
+            .map(|d| d.monitor_hz.min(60))
+            .or_else(|| app.tray.as_ref().map(|t| t.monitor_hz.min(60)))
+            .unwrap_or(60)
+    };
+    HIGH_FPS_HZ.store(target_hz, Ordering::Relaxed);
+    HIGH_FPS_ACTIVE.store(true, Ordering::Release);
+    set_app_timer(island_hwnd, app, 250);
+    if !app.is_animating {
+        app.is_animating = true;
+        app.last_tick = now;
     }
 }
 
@@ -324,26 +426,26 @@ fn handle_assistant_local_command_inner(prompt: &str, hwnd: HWND, app: &mut App)
         return true;
     }
 
-    // Music player browser/app mode configuration (e.g. "set musik edge app", "set musik default")
+    // Music player browser/app mode configuration (e.g. "set musik edge app", "set music default")
     if let Some(mode) = system::music::extract_music_player_config_intent(prompt) {
         let saved = system::music::save_music_browser_mode(&mode);
         if saved {
             let reply = match &mode {
                 system::music::MusicBrowserMode::Default => {
-                    "Pemutar musik dikembalikan ke browser default sistem.".to_string()
+                    "Music player reset to system default browser.".to_string()
                 }
                 system::music::MusicBrowserMode::Browser { app_mode: true, .. } => format!(
-                    "Pemutar musik diatur ke {} (1 jendela, tanpa tab menumpuk).",
+                    "Music player set to {} (single window, no tab clutter).",
                     mode.display_label()
                 ),
                 system::music::MusicBrowserMode::Browser {
                     app_mode: false, ..
-                } => format!("Pemutar musik diatur ke {}.", mode.display_label()),
+                } => format!("Music player set to {}.", mode.display_label()),
             };
             app.island_state.assistant.set_action_done(reply, 5);
         } else {
             app.island_state.assistant.set_action_error(
-                "[!] Gagal menyimpan konfigurasi pemutar musik.".to_string(),
+                "[!] Failed to save music player configuration.".to_string(),
                 6,
             );
         }
@@ -355,9 +457,9 @@ fn handle_assistant_local_command_inner(prompt: &str, hwnd: HWND, app: &mut App)
     if let Some(req) = system::music::extract_play_music_intent(prompt) {
         let status_label = match req.platform {
             system::music::MusicPlatform::Spotify => {
-                format!("Membuka \"{}\" di Spotify", req.query)
+                format!("Opening \"{}\" on Spotify", req.query)
             }
-            _ => format!("Mencari \"{}\" di {}", req.query, req.platform.display_name()),
+            _ => format!("Searching \"{}\" on {}", req.query, req.platform.display_name()),
         };
         app.island_state
             .assistant
@@ -373,13 +475,13 @@ fn handle_assistant_local_command_inner(prompt: &str, hwnd: HWND, app: &mut App)
                 system::app_launcher::launch_or_activate_app_async(name);
                 app.island_state
                     .assistant
-                    .set_action_done(format!("Berhasil membuka {}.", friendly_name), 5);
+                    .set_action_done(format!("Opened {}.", friendly_name), 5);
                 return true;
             }
             system::app_launcher::AppLaunchIntent::OpenBrowserProfile { browser, profile } => {
                 system::app_launcher::launch_browser_profile_async(browser.clone(), profile.clone());
                 app.island_state.assistant.set_action_done(
-                    format!("Berhasil membuka {} (Profil: \"{}\").", browser, profile),
+                    format!("Opened {} (Profile: \"{}\").", browser, profile),
                     5,
                 );
                 return true;
@@ -400,10 +502,10 @@ fn handle_assistant_local_command_inner(prompt: &str, hwnd: HWND, app: &mut App)
                     system::app_launcher::open_explorer_path_async(resolved.to_string_lossy().to_string());
                     app.island_state
                         .assistant
-                        .set_action_done(format!("Folder {} dibuka di File Explorer.", friendly), 5);
+                        .set_action_done(format!("Opened {} folder in File Explorer.", friendly), 5);
                 } else {
                     app.island_state.assistant.set_action_error(
-                        format!("[!] Folder \"{}\" tidak ditemukan di PC.", path),
+                        format!("[!] Folder \"{}\" was not found on this PC.", path),
                         6,
                     );
                 }
@@ -413,14 +515,14 @@ fn handle_assistant_local_command_inner(prompt: &str, hwnd: HWND, app: &mut App)
                 match system::app_launcher::create_and_open_new_text_file(&folder, Some(&filename)) {
                     Ok(p) => {
                         app.island_state.assistant.set_action_done(
-                            format!("File baru dibuat dan dibuka di Notepad:\n\"{}\"", p.display()),
+                            format!("Created and opened file in Notepad:\n\"{}\"", p.display()),
                             5,
                         );
                     }
                     Err(e) => {
                         app.island_state
                             .assistant
-                            .set_action_error(format!("[!] Gagal membuat file: {}", e), 6);
+                            .set_action_error(format!("[!] Failed to create file: {}", e), 6);
                     }
                 }
                 return true;
@@ -429,10 +531,80 @@ fn handle_assistant_local_command_inner(prompt: &str, hwnd: HWND, app: &mut App)
                 system::app_launcher::lock_workstation();
                 app.island_state
                     .assistant
-                    .set_action_done("Workstation Windows dikunci.".to_string(), 5);
+                    .set_action_done("Windows workstation locked.".to_string(), 5);
                 return true;
             }
         }
+    }
+
+    // Quick Dock Toggle Commands (English & Indonesian)
+    if matches!(
+        lower.as_str(),
+        "show dock" | "enable dock" | "open dock" | "tampilkan dock" | "nyalakan dock" | "buka dock"
+    ) {
+        if !app.dock_config.enabled {
+            app.dock_config.enabled = true;
+            app.dock_config.ensure_default_pins_if_needed();
+            app.dock_config.save();
+            unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                    hwnd,
+                    WM_APP_DOCK_SHELL_SYNC,
+                    WPARAM(1),
+                    LPARAM(0),
+                );
+            }
+        }
+        app.island_state
+            .assistant
+            .set_action_done("Bottom Dock enabled.".to_string(), 5);
+        return true;
+    }
+    if matches!(
+        lower.as_str(),
+        "hide dock" | "disable dock" | "close dock" | "sembunyikan dock" | "matikan dock" | "tutup dock"
+    ) {
+        if app.dock_config.enabled {
+            app.dock_config.enabled = false;
+            app.dock_config.save();
+            unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                    hwnd,
+                    WM_APP_DOCK_SHELL_SYNC,
+                    WPARAM(1),
+                    LPARAM(0),
+                );
+            }
+        }
+        app.island_state
+            .assistant
+            .set_action_done("Bottom Dock hidden.".to_string(), 5);
+        return true;
+    }
+    if lower == "toggle dock" {
+        let next = !app.dock_config.enabled;
+        app.dock_config.enabled = next;
+        if next {
+            app.dock_config.ensure_default_pins_if_needed();
+        }
+        app.dock_config.save();
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                hwnd,
+                WM_APP_DOCK_SHELL_SYNC,
+                WPARAM(1),
+                LPARAM(0),
+            );
+        }
+        app.island_state.assistant.set_action_done(
+            if next {
+                "Bottom Dock enabled.".to_string()
+            } else {
+                "Bottom Dock hidden.".to_string()
+            },
+            5,
+        );
+        return true;
     }
 
     // Screenshot / Snip
@@ -446,7 +618,7 @@ fn handle_assistant_local_command_inner(prompt: &str, hwnd: HWND, app: &mut App)
         system::snip::trigger_screen_snip();
         app.island_state
             .assistant
-            .set_action_done("Snipping Tool berhasil dibuka!".to_string(), 5);
+            .set_action_done("Snipping Tool opened.".to_string(), 5);
         return true;
     }
 
@@ -463,10 +635,10 @@ fn handle_assistant_local_command_inner(prompt: &str, hwnd: HWND, app: &mut App)
     {
         if let Some(muted) = system::privacy::toggle_default_mic_mute() {
             app.island_state.privacy.mic_muted = muted;
-            let status = if muted { "Dimatikan (Muted)" } else { "Dinyalakan (Unmuted)" };
+            let status = if muted { "Muted" } else { "Unmuted" };
             app.island_state
                 .assistant
-                .set_action_done(format!("Mikrofon {}", status), 5);
+                .set_action_done(format!("Microphone {}", status), 5);
             return true;
         }
     }
@@ -476,7 +648,7 @@ fn handle_assistant_local_command_inner(prompt: &str, hwnd: HWND, app: &mut App)
         if !task.is_empty() {
             app.island_state.todo.add(task.clone());
             app.island_state.assistant.set_action_done(
-                format!("Tugas dicatat ke To-Do List:\n\"{}\"", task),
+                format!("Task added to To-Do List:\n\"{}\"", task),
                 5,
             );
             return true;
@@ -491,7 +663,7 @@ fn handle_assistant_local_command_inner(prompt: &str, hwnd: HWND, app: &mut App)
             app.island_state.focus_timer.toggle();
         }
         app.island_state.assistant.set_action_done(
-            format!("Focus Timer dinyalakan selama {} menit!", clamped),
+            format!("Focus Timer started for {} min.", clamped),
             5,
         );
         return true;
@@ -515,7 +687,7 @@ fn handle_assistant_local_command_inner(prompt: &str, hwnd: HWND, app: &mut App)
         );
         app.island_state
             .assistant
-            .set_action_done("Lokasi cuaca dikembalikan ke deteksi otomatis.".to_string(), 5);
+            .set_action_done("Weather location reset to automatic detection.".to_string(), 5);
         return true;
     }
     for prefix in [
@@ -545,7 +717,7 @@ fn handle_assistant_local_command_inner(prompt: &str, hwnd: HWND, app: &mut App)
                     );
                     app.island_state
                         .assistant
-                        .set_action_done("Lokasi cuaca dikembalikan ke deteksi otomatis.".to_string(), 5);
+                        .set_action_done("Weather location reset to automatic detection.".to_string(), 5);
                 } else {
                     if let Some(wm) = &app.weather_manager {
                         wm.set_manual_location(target);
@@ -556,7 +728,7 @@ fn handle_assistant_local_command_inner(prompt: &str, hwnd: HWND, app: &mut App)
                         format!("Fetching weather for {}...", target),
                     );
                     app.island_state.assistant.set_action_done(
-                        format!("Lokasi cuaca diatur ke {} dan sedang diperbarui.", target),
+                        format!("Weather location set to {} and refreshing.", target),
                         5,
                     );
                 }
@@ -580,7 +752,7 @@ fn handle_assistant_local_command_inner(prompt: &str, hwnd: HWND, app: &mut App)
         let cond = app.island_state.weather.condition_text();
         let city = &app.island_state.weather.city;
         app.island_state.assistant.set_action_done(
-            format!("Cuaca saat ini {}°C, {} di {}.", temp, cond, city),
+            format!("Current weather: {}°C, {} in {}.", temp, cond, city),
             0,
         );
         return true;
@@ -600,7 +772,7 @@ fn process_assistant_actions(response: &str, app: &mut App) -> String {
                 app.island_state.todo.add(task.clone());
                 app.island_state.show_banner(
                     "To-Do List".to_string(),
-                    "Tugas Dicatat ke List".to_string(),
+                    "Task Added".to_string(),
                     task,
                 );
             }
@@ -620,8 +792,8 @@ fn process_assistant_actions(response: &str, app: &mut App) -> String {
                 }
                 app.island_state.show_banner(
                     "Focus Timer".to_string(),
-                    "Timer Dinyalakan".to_string(),
-                    format!("{} Menit", clamped),
+                    "Timer Started".to_string(),
+                    format!("{} min", clamped),
                 );
             }
             clean_text.replace_range(start..start + end + 1, "");
@@ -849,6 +1021,2963 @@ pub fn activate_application(app_name: &str) {
     system::app_launcher::launch_or_activate_app(app_name);
 }
 
+#[inline]
+fn island_phys_dims(scale: f32) -> (usize, usize) {
+    let s = scale.clamp(0.75, 3.0);
+    (
+        ((CANVAS_W as f32) * s).round().max(1.0) as usize,
+        ((CANVAS_H as f32) * s).round().max(1.0) as usize,
+    )
+}
+
+#[inline]
+fn dock_phys_dims(mon: &system::MonitorInfo, scale: f32) -> (usize, usize) {
+    let s = scale.clamp(0.75, 3.0);
+    let mon_w = (mon.rect.right - mon.rect.left).max(320) as usize;
+    let w = (((ui::DOCK_CANVAS_W as f32) * s).round().max(1.0) as usize).min(mon_w);
+    let h = ((ui::DOCK_CANVAS_H as f32) * s).round().max(1.0) as usize;
+    (w, h)
+}
+
+#[inline]
+fn tray_phys_dims(scale: f32) -> (usize, usize) {
+    let s = scale.clamp(0.75, 3.0);
+    (
+        ((ui::TRAY_CANVAS_W as f32) * s).round().max(1.0) as usize,
+        ((ui::TRAY_CANVAS_H as f32) * s).round().max(1.0) as usize,
+    )
+}
+
+#[inline]
+fn compute_island_origin(mon: &system::MonitorInfo, phys_w: usize) -> (i32, i32) {
+    let mon_w = mon.rect.right - mon.rect.left;
+    let x = mon.rect.left + (mon_w - phys_w as i32) / 2;
+    let y = mon.rect.top;
+    (x, y)
+}
+
+#[inline]
+fn compute_dock_origin(mon: &system::MonitorInfo, phys_w: usize, phys_h: usize) -> (i32, i32) {
+    let mon_w = mon.rect.right - mon.rect.left;
+    let x = mon.rect.left + (mon_w - phys_w as i32) / 2;
+    let y = mon.rect.bottom - phys_h as i32;
+    (x, y)
+}
+
+#[inline]
+fn compute_tray_origin(mon: &system::MonitorInfo, phys_w: usize, phys_h: usize) -> (i32, i32) {
+    let x = mon.rect.right - phys_w as i32;
+    let y = mon.rect.bottom - phys_h as i32;
+    (x, y)
+}
+
+fn relocate_and_scale_island(hwnd: HWND, mon: &system::MonitorInfo) {
+    let mut swp_target: Option<(i32, i32, i32, i32)> = None;
+    let mut moved_or_resized = false;
+
+    if let Ok(mut lock) = APP.lock() {
+        if let Some(app) = lock.as_mut() {
+            let scale = system::display::effective_scale_for_monitor(mon, app.ui_scale_pref);
+            let (phys_w, phys_h) = island_phys_dims(scale);
+            let (target_x, target_y) = compute_island_origin(mon, phys_w);
+
+            let pos_changed = app.window.win_x != target_x || app.window.win_y != target_y;
+            let size_changed = app.window.width != phys_w
+                || app.window.height != phys_h
+                || (app.dpi_scale - scale).abs() > 0.01;
+
+            if pos_changed || size_changed {
+                app.window.win_x = target_x;
+                app.window.win_y = target_y;
+                if size_changed {
+                    app.window.resize_buffers(phys_w, phys_h, scale);
+                    app.pixel_buffer.resize_with_phys_and_scale(phys_w, phys_h, scale);
+                    app.backdrop.resize_scaled(phys_w, phys_h, scale);
+                    app.prev_island_clear_rect = None;
+                }
+                app.dpi_scale = scale;
+                ISLAND_DPI_SCALE_X100.store((scale * 100.0).round() as u32, Ordering::Relaxed);
+                swp_target = Some((target_x, target_y, phys_w as i32, phys_h as i32));
+                moved_or_resized = true;
+            }
+        }
+    }
+
+    if let Some((tx, ty, tw, th)) = swp_target {
+        unsafe {
+            let _ = SetWindowPos(hwnd, HWND_TOPMOST, tx, ty, tw, th, SWP_NOACTIVATE);
+        }
+    }
+
+    if moved_or_resized {
+        if let Ok(mut lock) = APP.lock() {
+            if let Some(app) = lock.as_mut() {
+                refresh_monitor_hz(hwnd, app);
+                capture_backdrop_for_mode(app);
+                wake_animation(hwnd, app);
+            }
+        }
+    }
+}
+
+fn relocate_dock_for_monitor(island_hwnd: HWND, mon: &system::MonitorInfo) {
+    let mut dock_move: Option<(HWND, i32, i32, i32, i32)> = None;
+    let mut tray_move: Option<(HWND, i32, i32, i32, i32)> = None;
+
+    if let Ok(mut lock) = APP.lock() {
+        if let Some(app) = lock.as_mut() {
+            let target_scale = system::display::effective_scale_for_monitor(mon, app.ui_scale_pref);
+            let (dw, dh) = dock_phys_dims(mon, target_scale);
+            let (target_dx, target_dy) = compute_dock_origin(mon, dw, dh);
+            let (tw, th) = tray_phys_dims(target_scale);
+            let (target_tx, target_ty) = compute_tray_origin(mon, tw, th);
+
+            let mut moved_any = false;
+            if let Some(dock) = app.dock.as_mut() {
+                dock.last_mon_rect = mon.rect;
+                dock.last_work_rect = mon.work_rect;
+                let pos_changed = dock.window.win_x != target_dx || dock.window.win_y != target_dy;
+                let size_changed = dock.window.width != dw
+                    || dock.window.height != dh
+                    || (dock.dpi_scale - target_scale).abs() > 0.01;
+                if pos_changed || size_changed {
+                    dock.window.win_x = target_dx;
+                    dock.window.win_y = target_dy;
+                    if size_changed {
+                        dock.window.resize_buffers(dw, dh, target_scale);
+                        dock.pixel_buffer.resize_with_phys_and_scale(dw, dh, target_scale);
+                        dock.ui.resize_backdrop(dw, dh, target_scale);
+                    }
+                    dock.dpi_scale = target_scale;
+                    DOCK_DPI_SCALE_X100.store((target_scale * 100.0).round() as u32, Ordering::Relaxed);
+                    dock.ui.invalidate_luminance_cache();
+                    dock.dirty = true;
+                    dock_move = Some((dock.window.hwnd, target_dx, target_dy, dw as i32, dh as i32));
+                    moved_any = true;
+                }
+            }
+            if let Some(tray) = app.tray.as_mut() {
+                tray.last_mon_rect = mon.rect;
+                tray.last_work_rect = mon.work_rect;
+                let pos_changed = tray.window.win_x != target_tx || tray.window.win_y != target_ty;
+                let size_changed = tray.window.width != tw
+                    || tray.window.height != th
+                    || (tray.dpi_scale - target_scale).abs() > 0.01;
+                if pos_changed || size_changed {
+                    tray.window.win_x = target_tx;
+                    tray.window.win_y = target_ty;
+                    if size_changed {
+                        tray.window.resize_buffers(tw, th, target_scale);
+                        tray.pixel_buffer.resize_with_phys_and_scale(tw, th, target_scale);
+                        tray.ui.resize_backdrop(tw, th, target_scale);
+                    }
+                    tray.dpi_scale = target_scale;
+                    TRAY_DPI_SCALE_X100.store((target_scale * 100.0).round() as u32, Ordering::Relaxed);
+                    tray.ui.invalidate_luminance_cache();
+                    tray.dirty = true;
+                    tray_move = Some((tray.window.hwnd, target_tx, target_ty, tw as i32, th as i32));
+                    moved_any = true;
+                }
+            }
+            if moved_any {
+                wake_dock_animation(island_hwnd, app);
+            }
+        }
+    }
+
+    let mut d_hz_opt = None;
+    if let Some((dhwnd, dx, dy, dw, dh)) = dock_move {
+        unsafe {
+            let _ = SetWindowPos(dhwnd, HWND_TOPMOST, dx, dy, dw, dh, SWP_NOACTIVATE);
+        }
+        d_hz_opt = Some(system::display::get_monitor_refresh_rate_for_window(dhwnd).max(60));
+    }
+
+    let mut t_hz_opt = None;
+    if let Some((thwnd, tx, ty, tw, th)) = tray_move {
+        unsafe {
+            let _ = SetWindowPos(thwnd, HWND_TOPMOST, tx, ty, tw, th, SWP_NOACTIVATE);
+        }
+        t_hz_opt = Some(system::display::get_monitor_refresh_rate_for_window(thwnd).max(60));
+    }
+
+    if d_hz_opt.is_some() || t_hz_opt.is_some() {
+        if let Ok(mut lock) = APP.lock() {
+            if let Some(app) = lock.as_mut() {
+                if let (Some(dock), Some(d_hz)) = (app.dock.as_mut(), d_hz_opt) {
+                    dock.monitor_hz = d_hz;
+                }
+                if let (Some(tray), Some(t_hz)) = (app.tray.as_mut(), t_hz_opt) {
+                    tray.monitor_hz = t_hz;
+                }
+            }
+        }
+    }
+}
+
+fn sync_dock_runtime(island_hwnd: HWND) {
+    let mut cursor_pt = POINT::default();
+    let _ = unsafe { GetCursorPos(&mut cursor_pt) };
+
+    let mut dropped_dock: Option<DockRuntime> = None;
+    let mut dropped_tray: Option<TrayRuntime> = None;
+    let mut need_dock_create = false;
+    let mut need_tray_create = false;
+    let mut shared_gpu: Option<window::GpuSharedContext> = None;
+    let mut icon_size = 42u32;
+    let mut show_in_screenshots = true;
+    let mut autohide_taskbar = false;
+    let mut ui_scale_pref = system::display::UiScalePref::Auto;
+
+    if let Ok(mut lock) = APP.lock() {
+        if let Some(app) = lock.as_mut() {
+            ui_scale_pref = app.ui_scale_pref;
+            let enabled = app.dock_config.enabled;
+            let show_tray = enabled && app.dock_config.show_system_tray;
+            // Automatically hide all Windows taskbars (primary + secondary monitors) whenever Dock is shown
+            autohide_taskbar = enabled;
+            if enabled {
+                app.dock_config.ensure_default_pins_if_needed();
+                need_dock_create = app.dock.is_none();
+                need_tray_create = show_tray && app.tray.is_none();
+                if need_dock_create || need_tray_create {
+                    shared_gpu = app.window.shared_gpu_context();
+                    icon_size = app.dock_config.icon_size_px;
+                    show_in_screenshots = app.dock_config.show_in_screenshots;
+                }
+            } else if let Some(old) = app.dock.take() {
+                app.dock_switcher_pending = None;
+                app.dock_switcher_close_deadline = None;
+                dropped_dock = Some(old);
+            }
+            if !show_tray {
+                if let Some(old_tray) = app.tray.take() {
+                    dropped_tray = Some(old_tray);
+                }
+            }
+        }
+    }
+
+    if dropped_dock.is_some() {
+        ui::dock_switcher::close();
+        drop(dropped_dock);
+        DOCK_HIT_MIN_X.store(0, Ordering::Relaxed);
+        DOCK_HIT_MAX_X.store(0, Ordering::Relaxed);
+        DOCK_HIT_MIN_Y.store(0, Ordering::Relaxed);
+        DOCK_HIT_MAX_Y.store(0, Ordering::Relaxed);
+        DOCK_TRACKING_MOUSE.store(false, Ordering::Relaxed);
+    }
+    if dropped_tray.is_some() {
+        drop(dropped_tray);
+        TRAY_HIT_MIN_X.store(0, Ordering::Relaxed);
+        TRAY_HIT_MAX_X.store(0, Ordering::Relaxed);
+        TRAY_HIT_MIN_Y.store(0, Ordering::Relaxed);
+        TRAY_HIT_MAX_Y.store(0, Ordering::Relaxed);
+        TRAY_TRACKING_MOUSE.store(false, Ordering::Relaxed);
+    }
+
+    // Apply or restore Windows Taskbar Auto-Hide OUTSIDE APP.lock()
+    system::dock::set_windows_taskbar_autohide(autohide_taskbar);
+
+    let fallback_mon = system::MonitorInfo {
+        hmonitor: 0,
+        index: 1,
+        is_primary: true,
+        rect: windows::Win32::Foundation::RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        },
+        work_rect: windows::Win32::Foundation::RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        },
+        dpi: 96,
+        name: "Display 1".to_string(),
+    };
+
+    let mon_opt = if let Ok(mut lock) = APP.lock() {
+        lock.as_mut().map(|app| {
+            app.display_manager.refresh();
+            app.display_manager
+                .get_target_monitor(Some(cursor_pt))
+                .unwrap_or_else(|| fallback_mon.clone())
+        })
+    } else {
+        None
+    };
+
+    if need_dock_create || need_tray_create {
+        let mon = mon_opt.unwrap_or(fallback_mon);
+        let scale = system::display::effective_scale_for_monitor(&mon, ui_scale_pref);
+        let make_gpu_mode = || match shared_gpu.as_ref() {
+            Some(ctx) => GpuWindowMode::Shared(ctx),
+            None => GpuWindowMode::GdiOnly,
+        };
+
+        let mut new_dock: Option<DockRuntime> = None;
+        if need_dock_create {
+            let (dw, dh) = dock_phys_dims(&mon, scale);
+            let (dx, dy) = compute_dock_origin(&mon, dw, dh);
+            if let Ok(win) = Win32LayeredWindow::create_with_scale(
+                "NotDynamicIsland Dock",
+                windows::core::w!("NotDynamicIsland_Dock_Class"),
+                dock_window_proc,
+                dx,
+                dy,
+                dw,
+                dh,
+                scale,
+                false,
+                make_gpu_mode(),
+            ) {
+                win.set_exclude_from_capture(!show_in_screenshots);
+                let d_hz = system::display::get_monitor_refresh_rate_for_window(win.hwnd).max(60);
+                let has_gpu = win.has_gpu_backdrop();
+                DOCK_DPI_SCALE_X100.store((scale * 100.0).round() as u32, Ordering::Relaxed);
+                new_dock = Some(DockRuntime {
+                    window: win,
+                    ui: ui::DockUiState::new_scaled(has_gpu, dw, dh, scale, icon_size),
+                    pixel_buffer: PixelBuffer::new_with_phys_and_scale(dw, dh, scale),
+                    dirty: true,
+                    was_hidden: false,
+                    last_mon_rect: mon.rect,
+                    last_work_rect: mon.work_rect,
+                    monitor_hz: d_hz,
+                    dpi_scale: scale,
+                });
+            }
+        }
+
+        let mut new_tray: Option<TrayRuntime> = None;
+        if need_tray_create {
+            let (tw, th) = tray_phys_dims(scale);
+            let (tx, ty) = compute_tray_origin(&mon, tw, th);
+            if let Ok(win) = Win32LayeredWindow::create_with_scale(
+                "NotDynamicIsland Tray",
+                windows::core::w!("NotDynamicIsland_Tray_Class"),
+                tray_window_proc,
+                tx,
+                ty,
+                tw,
+                th,
+                scale,
+                false,
+                make_gpu_mode(),
+            ) {
+                win.set_exclude_from_capture(!show_in_screenshots);
+                let t_hz = system::display::get_monitor_refresh_rate_for_window(win.hwnd).max(60);
+                let has_gpu = win.has_gpu_backdrop();
+                TRAY_DPI_SCALE_X100.store((scale * 100.0).round() as u32, Ordering::Relaxed);
+                new_tray = Some(TrayRuntime {
+                    window: win,
+                    ui: ui::TrayUiState::new_scaled(has_gpu, tw, th, scale),
+                    pixel_buffer: PixelBuffer::new_with_phys_and_scale(tw, th, scale),
+                    dirty: true,
+                    was_hidden: false,
+                    last_mon_rect: mon.rect,
+                    last_work_rect: mon.work_rect,
+                    monitor_hz: t_hz,
+                    dpi_scale: scale,
+                });
+            }
+        }
+
+        if let Ok(mut lock) = APP.lock() {
+            if let Some(app) = lock.as_mut() {
+                let mut attached = false;
+                if let Some(d) = new_dock {
+                    if app.dock_config.enabled && app.dock.is_none() {
+                        app.dock = Some(d);
+                        attached = true;
+                    }
+                }
+                if let Some(t) = new_tray {
+                    if app.dock_config.enabled && app.dock_config.show_system_tray && app.tray.is_none() {
+                        app.tray = Some(t);
+                        attached = true;
+                    }
+                }
+                if attached {
+                    app.dock_needs_item_sync = true;
+                    wake_dock_animation(island_hwnd, app);
+                }
+            }
+        }
+    } else if let Some(mon) = mon_opt {
+        relocate_dock_for_monitor(island_hwnd, &mon);
+    }
+}
+
+#[derive(Clone, Copy)]
+enum DockSettingToggle {
+    SmartAutoHide,
+    Magnification,
+    ReimportPins,
+    ShowInScreenshots,
+    ShowSystemTray,
+    TrayUse24h,
+}
+
+fn apply_dock_setting_toggle(app: &mut App, toggle: DockSettingToggle) -> bool {
+    match toggle {
+        DockSettingToggle::SmartAutoHide => {
+            app.dock_config.smart_autohide = !app.dock_config.smart_autohide;
+            app.dock_config.save();
+            let smart = app.dock_config.smart_autohide;
+            if let Some(d) = app.dock.as_mut() {
+                if !smart {
+                    d.ui.set_auto_hidden(false);
+                }
+                d.dirty = true;
+            }
+            if let Some(t) = app.tray.as_mut() {
+                if !smart {
+                    t.ui.set_auto_hidden(false);
+                }
+                t.dirty = true;
+            }
+            app.dock_needs_item_sync = true;
+            false
+        }
+        DockSettingToggle::Magnification => {
+            app.dock_config.magnification = !app.dock_config.magnification;
+            app.dock_config.save();
+            if let Some(d) = app.dock.as_mut() {
+                d.dirty = true;
+            }
+            false
+        }
+        DockSettingToggle::ReimportPins => {
+            app.dock_config.reimport_windows_pins();
+            app.dock_needs_item_sync = true;
+            false
+        }
+        DockSettingToggle::ShowInScreenshots => {
+            app.dock_config.show_in_screenshots = !app.dock_config.show_in_screenshots;
+            app.dock_config.save();
+            let show = app.dock_config.show_in_screenshots;
+            if let Some(d) = app.dock.as_mut() {
+                d.window.set_exclude_from_capture(!show);
+                d.ui.invalidate_luminance_cache();
+                d.dirty = true;
+            }
+            if let Some(t) = app.tray.as_mut() {
+                t.window.set_exclude_from_capture(!show);
+                t.ui.invalidate_luminance_cache();
+                t.dirty = true;
+            }
+            false
+        }
+        DockSettingToggle::ShowSystemTray => {
+            app.dock_config.show_system_tray = !app.dock_config.show_system_tray;
+            app.dock_config.save();
+            true
+        }
+        DockSettingToggle::TrayUse24h => {
+            app.dock_config.tray_use_24h = !app.dock_config.tray_use_24h;
+            app.dock_config.save();
+            if let Some(t) = app.tray.as_mut() {
+                t.dirty = true;
+            }
+            false
+        }
+    }
+}
+
+fn build_dock_settings_items(
+    show_tray: bool,
+    smart_auto: bool,
+    magnify: bool,
+    show_shots: bool,
+    include_hide_dock: bool,
+) -> Vec<ui::glass_menu::GlassMenuItem> {
+    use ui::glass_menu::GlassMenuItem;
+    let mut items = vec![
+        GlassMenuItem::Action {
+            id: 3016,
+            label: "Show System Tray Island".to_string(),
+            checked: Some(show_tray),
+            radio: false,
+        },
+        GlassMenuItem::Action {
+            id: 3010,
+            label: "Smart Auto-Hide".to_string(),
+            checked: Some(smart_auto),
+            radio: false,
+        },
+        GlassMenuItem::Action {
+            id: 3011,
+            label: "Hover Magnification".to_string(),
+            checked: Some(magnify),
+            radio: false,
+        },
+        GlassMenuItem::Action {
+            id: 3015,
+            label: "Show Dock in Screenshots".to_string(),
+            checked: Some(show_shots),
+            radio: false,
+        },
+        GlassMenuItem::Separator,
+        GlassMenuItem::Action {
+            id: 3013,
+            label: "Re-import Taskbar Pins".to_string(),
+            checked: None,
+            radio: false,
+        },
+    ];
+    if include_hide_dock {
+        items.push(GlassMenuItem::Action {
+            id: 3014,
+            label: "Hide Dock".to_string(),
+            checked: None,
+            radio: false,
+        });
+    }
+    items
+}
+
+fn execute_dock_menu_command(
+    island_hwnd: HWND,
+    cmd_id: u32,
+    clicked_item: Option<system::dock::DockItem>,
+) {
+    let mut need_sync_runtime = false;
+    match cmd_id {
+        3001 => {
+            if let Some(item) = clicked_item {
+                system::dock::spawn_new_dock_instance(item.target_path, item.args);
+            }
+        }
+        3002 => {
+            if let Some(item) = clicked_item {
+                system::dock::spawn_close_dock_windows(item.hwnds);
+            }
+        }
+        4001..=4021 => {
+            use system::dock::WinXAction;
+            let act = match cmd_id {
+                4001 => WinXAction::InstalledApps,
+                4002 => WinXAction::MobilityCenter,
+                4003 => WinXAction::PowerOptions,
+                4004 => WinXAction::EventViewer,
+                4005 => WinXAction::System,
+                4006 => WinXAction::DeviceManager,
+                4007 => WinXAction::NetworkConnections,
+                4008 => WinXAction::DiskManagement,
+                4009 => WinXAction::ComputerManagement,
+                4010 => WinXAction::Terminal,
+                4011 => WinXAction::TerminalAdmin,
+                4012 => WinXAction::TaskManager,
+                4013 => WinXAction::Settings,
+                4014 => WinXAction::FileExplorer,
+                4015 => WinXAction::Search,
+                4016 => WinXAction::Run,
+                4017 => WinXAction::SignOut,
+                4018 => WinXAction::Sleep,
+                4019 => WinXAction::Shutdown,
+                4020 => WinXAction::Restart,
+                _ => WinXAction::Desktop,
+            };
+            system::dock::spawn_winx_action(act);
+        }
+        val @ (3003 | 3006 | 3010 | 3011 | 3013 | 3014 | 3015 | 3016) => {
+            if let Ok(mut lock) = APP.lock() {
+                if let Some(app) = lock.as_mut() {
+                    match val {
+                        3003 => {
+                            if let Some(pi) = clicked_item.as_ref().and_then(|i| i.pinned_index) {
+                                app.dock_config.unpin_app(pi);
+                                app.dock_needs_item_sync = true;
+                            }
+                        }
+                        3006 => {
+                            if let Some(ref item) = clicked_item {
+                                app.dock_config
+                                    .add_pinned_app_from_running(&item.target_path, &item.label);
+                                app.dock_needs_item_sync = true;
+                            }
+                        }
+                        3010 => {
+                            need_sync_runtime =
+                                apply_dock_setting_toggle(app, DockSettingToggle::SmartAutoHide);
+                        }
+                        3011 => {
+                            need_sync_runtime =
+                                apply_dock_setting_toggle(app, DockSettingToggle::Magnification);
+                        }
+                        3013 => {
+                            need_sync_runtime =
+                                apply_dock_setting_toggle(app, DockSettingToggle::ReimportPins);
+                        }
+                        3014 => {
+                            app.dock_config.enabled = false;
+                            app.dock_config.save();
+                            need_sync_runtime = true;
+                        }
+                        3015 => {
+                            need_sync_runtime = apply_dock_setting_toggle(
+                                app,
+                                DockSettingToggle::ShowInScreenshots,
+                            );
+                        }
+                        3016 => {
+                            need_sync_runtime = apply_dock_setting_toggle(
+                                app,
+                                DockSettingToggle::ShowSystemTray,
+                            );
+                        }
+                        _ => {}
+                    }
+                    app.last_tick = Instant::now();
+                    wake_dock_animation(island_hwnd, app);
+                }
+            }
+        }
+        _ => {}
+    }
+
+    if !need_sync_runtime
+        && !matches!(cmd_id, 3003 | 3006 | 3010 | 3011 | 3013 | 3014 | 3015 | 3016)
+    {
+        if let Ok(mut lock) = APP.lock() {
+            if let Some(app) = lock.as_mut() {
+                app.last_tick = Instant::now();
+                wake_dock_animation(island_hwnd, app);
+            }
+        }
+    }
+
+    if need_sync_runtime {
+        sync_dock_runtime(island_hwnd);
+    }
+}
+
+fn execute_tray_menu_command(island_hwnd: HWND, cmd_id: u32) {
+    let mut need_sync_runtime = false;
+    match cmd_id {
+        5001..=5008 => {
+            use system::dock::TraySettingsAction;
+            let act = match cmd_id {
+                5001 => TraySettingsAction::Network,
+                5002 => TraySettingsAction::Sound,
+                5003 => TraySettingsAction::Power,
+                5004 => TraySettingsAction::Bluetooth,
+                5005 => TraySettingsAction::DateAndTime,
+                5006 => TraySettingsAction::Notifications,
+                5007 => TraySettingsAction::TaskbarOverflow,
+                _ => TraySettingsAction::TaskManager,
+            };
+            system::dock::spawn_tray_settings_action(act);
+        }
+        5010 => {
+            unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(
+                    windows::Win32::UI::WindowsAndMessaging::ASFW_ANY,
+                );
+            }
+            system::dock::spawn_open_quick_settings();
+        }
+        5011 => {
+            if let Ok(mut lock) = APP.lock() {
+                if let Some(app) = lock.as_mut() {
+                    if app.tray_unread_notifications {
+                        app.tray_unread_notifications = false;
+                        if let Some(t) = app.tray.as_mut() {
+                            t.dirty = true;
+                        }
+                    }
+                }
+            }
+            unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(
+                    windows::Win32::UI::WindowsAndMessaging::ASFW_ANY,
+                );
+            }
+            system::dock::spawn_open_notification_center();
+        }
+        5012 => {
+            let tray_anchor = APP.lock().ok().and_then(|g| {
+                g.as_ref().and_then(|app| {
+                    app.tray.as_ref().map(|t| {
+                        (
+                            t.window.win_x + t.window.width as i32 - (8.0 * t.dpi_scale).round() as i32,
+                            t.window.win_y + (t.ui.current_bar_y() * t.dpi_scale).round() as i32,
+                        )
+                    })
+                })
+            });
+            unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(
+                    windows::Win32::UI::WindowsAndMessaging::ASFW_ANY,
+                );
+            }
+            system::dock::spawn_toggle_hidden_icons_overflow(tray_anchor);
+        }
+        5020 => {
+            if let Ok(mut lock) = APP.lock() {
+                if let Some(app) = lock.as_mut() {
+                    need_sync_runtime =
+                        apply_dock_setting_toggle(app, DockSettingToggle::TrayUse24h);
+                    app.last_tick = Instant::now();
+                    wake_dock_animation(island_hwnd, app);
+                }
+            }
+        }
+        5021 | 3016 => {
+            if let Ok(mut lock) = APP.lock() {
+                if let Some(app) = lock.as_mut() {
+                    need_sync_runtime =
+                        apply_dock_setting_toggle(app, DockSettingToggle::ShowSystemTray);
+                    app.last_tick = Instant::now();
+                    wake_dock_animation(island_hwnd, app);
+                }
+            }
+        }
+        3010 | 3011 | 3013 | 3014 | 3015 => {
+            execute_dock_menu_command(island_hwnd, cmd_id, None);
+            return;
+        }
+        _ => {}
+    }
+
+    if need_sync_runtime {
+        sync_dock_runtime(island_hwnd);
+    } else if !matches!(cmd_id, 5020 | 5021 | 3016) {
+        if let Ok(mut lock) = APP.lock() {
+            if let Some(app) = lock.as_mut() {
+                app.last_tick = Instant::now();
+                wake_dock_animation(island_hwnd, app);
+            }
+        }
+    }
+}
+
+fn execute_island_menu_command(hwnd: HWND, cmd_id: u32) {
+    if cmd_id == 1099 {
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+        return;
+    }
+    if cmd_id == 1031 {
+        // Non-blocking browser launch detached from the UI thread and outside of APP lock
+        std::thread::spawn(|| unsafe {
+            let _ = windows::Win32::UI::Shell::ShellExecuteW(
+                windows::Win32::Foundation::HWND::default(),
+                windows::core::w!("open"),
+                windows::core::w!("https://github.com/Sarashinaa/NotDynamicIsland"),
+                None,
+                None,
+                SW_SHOWNORMAL,
+            );
+        });
+        return;
+    }
+
+    let mut need_dock_sync = false;
+    let mut relocate_mon: Option<system::MonitorInfo> = None;
+    if let Ok(mut lock) = APP.lock() {
+        if let Some(app) = lock.as_mut() {
+            match cmd_id {
+                1000 => {
+                    if matches!(app.island_state.mode, IslandMode::Expanded(_) | IslandMode::Lyrics) {
+                        app.island_state.mode = IslandMode::Closed;
+                    } else {
+                        app.island_state.mode = IslandMode::Expanded(app.island_state.active_page);
+                    }
+                }
+                1030 => {
+                    app.island_state.toggle_glass_theme();
+                }
+                1032 => {
+                    let s = app.dpi_scale;
+                    let w = app.pixel_buffer.width;
+                    let h = app.pixel_buffer.height;
+                    let pixels = if app.window.has_gpu_backdrop() {
+                        // GPU HostBackdrop lives in DWM, not pixel_buffer; composite via optical GDI backdrop for PNG export
+                        let mut snap_bd = BackdropBlur::new_scaled(w, h, s);
+                        snap_bd.capture(app.window.win_x, app.window.win_y);
+                        let mut snap_buf = PixelBuffer::new_with_phys_and_scale(w, h, s);
+                        let snap_lyrics = if matches!(app.island_state.mode, IslandMode::Lyrics) {
+                            app.media_ctrl
+                                .as_ref()
+                                .map(|m| m.get_lyrics())
+                                .unwrap_or_default()
+                        } else {
+                            system::lyrics::SyncedLyrics::default()
+                        };
+                        app.layout.use_gpu_backdrop = false;
+                        app.layout.render(
+                            &mut snap_buf,
+                            &app.text_renderer,
+                            &app.springs,
+                            &app.island_state,
+                            &snap_lyrics,
+                            None,
+                            Some(&snap_bd),
+                        );
+                        app.layout.use_gpu_backdrop = true;
+                        snap_buf.data
+                    } else {
+                        app.pixel_buffer.data.clone()
+                    };
+                    let hwnd_val = hwnd.0 as usize;
+                    std::thread::spawn(move || {
+                        if let Some(path) = system::screenshot::save_island_screenshot(&pixels, w, h)
+                        {
+                            system::shelf::enqueue_shelf_image_file(
+                                HWND(hwnd_val as *mut _),
+                                path,
+                                false,
+                            );
+                        }
+                    });
+                }
+                1033 => {
+                    if let Some(wm) = &app.weather_manager {
+                        wm.trigger_refresh();
+                        app.island_state.show_banner(
+                            "Weather".to_string(),
+                            "Refreshing Weather".to_string(),
+                            "Fetching live forecast for current location...".to_string(),
+                        );
+                    }
+                }
+                1035 => {
+                    if let Some(wm) = &app.weather_manager {
+                        wm.clear_manual_location();
+                        app.island_state.show_banner(
+                            "Weather".to_string(),
+                            "Auto Location Enabled".to_string(),
+                            "Detecting weather for current location...".to_string(),
+                        );
+                    }
+                }
+                1040 => {
+                    app.island_state.set_shape(ui::IslandShape::TopNotch);
+                    app.settled_since = None;
+                }
+                1041 => {
+                    app.island_state.set_shape(ui::IslandShape::FloatingPill);
+                    app.settled_since = None;
+                }
+                1050 => {
+                    app.dock_config.enabled = !app.dock_config.enabled;
+                    if app.dock_config.enabled {
+                        app.dock_config.ensure_default_pins_if_needed();
+                    }
+                    app.dock_config.save();
+                    need_dock_sync = true;
+                }
+                1051 => {
+                    need_dock_sync =
+                        apply_dock_setting_toggle(app, DockSettingToggle::SmartAutoHide);
+                }
+                1052 => {
+                    need_dock_sync =
+                        apply_dock_setting_toggle(app, DockSettingToggle::Magnification);
+                }
+                1054 => {
+                    need_dock_sync =
+                        apply_dock_setting_toggle(app, DockSettingToggle::ReimportPins);
+                }
+                1055 => {
+                    need_dock_sync =
+                        apply_dock_setting_toggle(app, DockSettingToggle::ShowInScreenshots);
+                }
+                1056 => {
+                    need_dock_sync =
+                        apply_dock_setting_toggle(app, DockSettingToggle::ShowSystemTray);
+                }
+                1057 => {
+                    app.island_state.toggle_resting_lyrics();
+                    app.dirty_frame = true;
+                }
+                2000 => {
+                    app.display_manager.set_target(DisplayTarget::FollowCursor);
+                    update_display_hook(hwnd, true);
+                    let mut cursor_pt = POINT::default();
+                    let _ = unsafe { GetCursorPos(&mut cursor_pt) };
+                    relocate_mon = app.display_manager.get_target_monitor(Some(cursor_pt));
+                }
+                val if val > 2000 && val <= 2099 => {
+                    let target_idx = (val - 2000) as usize;
+                    app.display_manager
+                        .set_target(DisplayTarget::Specific(target_idx));
+                    update_display_hook(hwnd, false);
+                    relocate_mon = app.display_manager.get_target_monitor(None);
+                }
+                val @ (2100..=2105) => {
+                    use system::display::UiScalePref;
+                    let next_pref = match val {
+                        2101 => UiScalePref::Fixed(100),
+                        2102 => UiScalePref::Fixed(125),
+                        2103 => UiScalePref::Fixed(150),
+                        2104 => UiScalePref::Fixed(175),
+                        2105 => UiScalePref::Fixed(200),
+                        _ => UiScalePref::Auto,
+                    };
+                    app.ui_scale_pref = next_pref;
+                    next_pref.save();
+                    let mut cursor_pt = POINT::default();
+                    let _ = unsafe { GetCursorPos(&mut cursor_pt) };
+                    relocate_mon = app.display_manager.get_target_monitor(Some(cursor_pt));
+                }
+                _ => {}
+            }
+            app.last_tick = Instant::now();
+            wake_animation(hwnd, app);
+        }
+    }
+    if need_dock_sync {
+        sync_dock_runtime(hwnd);
+    }
+    if let Some(mon) = relocate_mon {
+        relocate_and_scale_island(hwnd, &mon);
+        relocate_dock_for_monitor(hwnd, &mon);
+    }
+}
+
+pub unsafe extern "system" fn dock_window_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let island_hwnd = HWND(ISLAND_MAIN_HWND.load(Ordering::Relaxed) as *mut _);
+
+    match msg {
+        WM_NCHITTEST => {
+            let sx = ((lparam.0 & 0xFFFF) as i16) as i32;
+            let sy = (((lparam.0 >> 16) & 0xFFFF) as i16) as i32;
+            let mut pt = POINT { x: sx, y: sy };
+            let _ = unsafe { ScreenToClient(hwnd, &mut pt) };
+            let lx = pt.x;
+            let ly = pt.y;
+            let in_bar = lx >= DOCK_HIT_MIN_X.load(Ordering::Relaxed)
+                && lx <= DOCK_HIT_MAX_X.load(Ordering::Relaxed)
+                && ly >= DOCK_HIT_MIN_Y.load(Ordering::Relaxed)
+                && ly <= DOCK_HIT_MAX_Y.load(Ordering::Relaxed);
+            if in_bar {
+                LRESULT(HTCLIENT as isize)
+            } else {
+                LRESULT(HTTRANSPARENT as isize)
+            }
+        }
+
+        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE),
+
+        WM_LBUTTONDOWN => {
+            if ui::glass_menu::is_open() {
+                ui::glass_menu::close_active_menu();
+                IS_MENU_ACTIVE.store(false, Ordering::Relaxed);
+            }
+            let ds = DOCK_DPI_SCALE_X100.load(Ordering::Relaxed) as f32 / 100.0;
+            let lx = (((lparam.0 & 0xFFFF) as i16) as f32) / ds;
+            let ly = ((((lparam.0 >> 16) & 0xFFFF) as i16) as f32) / ds;
+            let mut capture = false;
+            if let Ok(mut lock) = APP.lock() {
+                if let Some(app) = lock.as_mut() {
+                    if let Some(dock) = app.dock.as_mut() {
+                        capture = dock.ui.begin_pointer_down(lx, ly);
+                    }
+                }
+            }
+            if capture {
+                unsafe {
+                    let _ = SetCapture(hwnd);
+                }
+            }
+            LRESULT(0)
+        }
+
+        WM_RBUTTONDOWN => {
+            if ui::glass_menu::is_open() {
+                ui::glass_menu::close_active_menu();
+                IS_MENU_ACTIVE.store(false, Ordering::Relaxed);
+            }
+            LRESULT(0)
+        }
+
+        WM_MOUSEMOVE => {
+            if !DOCK_TRACKING_MOUSE.swap(true, Ordering::SeqCst) {
+                system::dock::enforce_hidden_taskbar_if_enabled();
+                let mut tme = TRACKMOUSEEVENT {
+                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                unsafe {
+                    let _ = TrackMouseEvent(&mut tme);
+                }
+            }
+            let ds = DOCK_DPI_SCALE_X100.load(Ordering::Relaxed) as f32 / 100.0;
+            let lx = (((lparam.0 & 0xFFFF) as i16) as f32) / ds;
+            let ly = ((((lparam.0 >> 16) & 0xFFFF) as i16) as f32) / ds;
+            let cur_open_id = ui::dock_switcher::open_for_item_id();
+            let mut close_switcher = false;
+            let mut open_switcher_spec: Option<(
+                String,
+                String,
+                i32,
+                i32,
+                Vec<system::dock::DockWindowEntry>,
+                Option<(Vec<u32>, usize, usize)>,
+                system::display::UiScalePref,
+                f32,
+                Option<window::GpuSharedContext>,
+                Arc<TextRenderer>,
+            )> = None;
+
+            if let Ok(mut lock) = APP.lock() {
+                if let Some(app) = lock.as_mut() {
+                    let scale_pref = app.ui_scale_pref;
+                    let cfg = &mut app.dock_config;
+                    let (changed, _) = if let Some(dock) = app.dock.as_mut() {
+                        dock.ui.update_pointer_move(lx, ly, cfg)
+                    } else {
+                        (false, false)
+                    };
+
+                    let mut need_wake = changed;
+                    let is_dragging = app
+                        .dock
+                        .as_ref()
+                        .map(|d| d.ui.dragging_index.is_some())
+                        .unwrap_or(false);
+                    if is_dragging {
+                        app.dock_switcher_pending = None;
+                        app.dock_switcher_close_deadline = None;
+                        if cur_open_id.is_some() {
+                            close_switcher = true;
+                        }
+                    } else if let Some(dock) = app.dock.as_ref() {
+                        let multi_idx = match dock.ui.hovered_target {
+                            Some(ui::DockHitTarget::App(idx))
+                                if dock
+                                    .ui
+                                    .items
+                                    .get(idx)
+                                    .map(|i| i.windows.len() >= 2)
+                                    .unwrap_or(false) =>
+                            {
+                                Some(idx)
+                            }
+                            _ => None,
+                        };
+                        if let Some(idx) = multi_idx {
+                            let item = &dock.ui.items[idx];
+                            if cur_open_id.as_deref() == Some(item.id.as_str()) {
+                                app.dock_switcher_pending = None;
+                                app.dock_switcher_close_deadline = None;
+                            } else if cur_open_id.is_some() {
+                                app.dock_switcher_pending = None;
+                                app.dock_switcher_close_deadline = None;
+                                if let Some((ax, ay)) = dock.ui.hovered_slot_anchor_screen(
+                                    dock.window.win_x,
+                                    dock.window.win_y,
+                                    idx,
+                                ) {
+                                    open_switcher_spec = Some((
+                                        item.id.clone(),
+                                        item.label.clone(),
+                                        ax,
+                                        ay,
+                                        item.windows.clone(),
+                                        app.dock_icons.get_cached(&item.icon_key),
+                                        scale_pref,
+                                        app.island_state.theme_spring.current,
+                                        app.window.shared_gpu_context(),
+                                        Arc::clone(&app.text_renderer),
+                                    ));
+                                }
+                            } else {
+                                if app.dock_switcher_pending.map(|(i, _)| i) != Some(idx) {
+                                    app.dock_switcher_pending = Some((idx, Instant::now()));
+                                }
+                                app.dock_switcher_close_deadline = None;
+                                need_wake = true;
+                            }
+                        } else {
+                            app.dock_switcher_pending = None;
+                            if cur_open_id.is_some() && app.dock_switcher_close_deadline.is_none() {
+                                app.dock_switcher_close_deadline =
+                                    Some(Instant::now() + std::time::Duration::from_millis(200));
+                                need_wake = true;
+                            }
+                        }
+                    }
+
+                    if changed {
+                        if let Some(dock) = app.dock.as_mut() {
+                            dock.dirty = true;
+                        }
+                    }
+                    if need_wake {
+                        wake_dock_animation(island_hwnd, app);
+                    }
+                }
+            }
+            if close_switcher {
+                ui::dock_switcher::close();
+            } else if let Some((iid, lbl, ax, ay, wins, icon_opt, spref, tp, sg, tr)) = open_switcher_spec {
+                ui::dock_switcher::open_or_update_with_assets(
+                    island_hwnd,
+                    iid,
+                    lbl,
+                    ax,
+                    ay,
+                    wins,
+                    icon_opt,
+                    spref,
+                    tp,
+                    sg,
+                    tr,
+                );
+            }
+            LRESULT(0)
+        }
+
+        WM_MOUSELEAVE => {
+            DOCK_TRACKING_MOUSE.store(false, Ordering::SeqCst);
+            if let Ok(mut lock) = APP.lock() {
+                if let Some(app) = lock.as_mut() {
+                    app.dock_switcher_pending = None;
+                    let switcher_open = ui::dock_switcher::is_open();
+                    if switcher_open && app.dock_switcher_close_deadline.is_none() {
+                        app.dock_switcher_close_deadline =
+                            Some(Instant::now() + std::time::Duration::from_millis(260));
+                    }
+                    let cfg = &app.dock_config;
+                    let changed = if let Some(dock) = app.dock.as_mut() {
+                        let c = dock.ui.clear_hover(cfg);
+                        if c {
+                            dock.dirty = true;
+                        }
+                        c
+                    } else {
+                        false
+                    };
+                    if changed || switcher_open {
+                        wake_dock_animation(island_hwnd, app);
+                    }
+                }
+            }
+            LRESULT(0)
+        }
+
+        WM_CAPTURECHANGED => {
+            if let Ok(mut lock) = APP.lock() {
+                if let Some(app) = lock.as_mut() {
+                    if let Some(dock) = app.dock.as_mut() {
+                        if dock.ui.dragging_index.is_some() {
+                            if dock.ui.cancel_drag() {
+                                app.dock_config.save();
+                            }
+                            dock.dirty = true;
+                            wake_dock_animation(island_hwnd, app);
+                        }
+                    }
+                }
+            }
+            LRESULT(0)
+        }
+
+        WM_LBUTTONUP => {
+            let ds = DOCK_DPI_SCALE_X100.load(Ordering::Relaxed) as f32 / 100.0;
+            let lx = (((lparam.0 & 0xFFFF) as i16) as f32) / ds;
+            let ly = ((((lparam.0 >> 16) & 0xFFFF) as i16) as f32) / ds;
+            let mut action = ui::DockReleaseAction::None;
+            let mut clicked_item: Option<system::dock::DockItem> = None;
+            let mut switcher_toggle_spec: Option<(
+                String,
+                String,
+                i32,
+                i32,
+                Vec<system::dock::DockWindowEntry>,
+                Option<(Vec<u32>, usize, usize)>,
+                system::display::UiScalePref,
+                f32,
+                Option<window::GpuSharedContext>,
+                Arc<TextRenderer>,
+            )> = None;
+            let mut close_switcher_now = false;
+            if let Ok(mut lock) = APP.lock() {
+                if let Some(app) = lock.as_mut() {
+                    let scale_pref = app.ui_scale_pref;
+                    app.dock_switcher_pending = None;
+                    app.dock_switcher_close_deadline = None;
+                    if let Some(dock) = app.dock.as_mut() {
+                        action = dock.ui.end_pointer_up(lx, ly);
+                        match action {
+                            ui::DockReleaseAction::CommittedDrag => {
+                                app.dock_config.save();
+                                dock.dirty = true;
+                                close_switcher_now = true;
+                            }
+                            ui::DockReleaseAction::ActivateItem(idx) => {
+                                let item_opt = dock.ui.items.get(idx).cloned();
+                                if let Some(ref item) = item_opt {
+                                    if item.windows.len() >= 2 && item.is_focused {
+                                        if ui::dock_switcher::open_for_item_id().as_deref()
+                                            == Some(item.id.as_str())
+                                        {
+                                            close_switcher_now = true;
+                                        } else if let Some((ax, ay)) = dock
+                                            .ui
+                                            .hovered_slot_anchor_screen(dock.window.win_x, dock.window.win_y, idx)
+                                        {
+                                            switcher_toggle_spec = Some((
+                                                item.id.clone(),
+                                                item.label.clone(),
+                                                ax,
+                                                ay,
+                                                item.windows.clone(),
+                                                app.dock_icons.get_cached(&item.icon_key),
+                                                scale_pref,
+                                                app.island_state.theme_spring.current,
+                                                app.window.shared_gpu_context(),
+                                                Arc::clone(&app.text_renderer),
+                                            ));
+                                        }
+                                        dock.dirty = true;
+                                    } else {
+                                        dock.ui.trigger_bounce(idx);
+                                        dock.dirty = true;
+                                        clicked_item = item_opt;
+                                        close_switcher_now = true;
+                                    }
+                                }
+                            }
+                            ui::DockReleaseAction::ClickStart => {
+                                dock.dirty = true;
+                                close_switcher_now = true;
+                            }
+                            ui::DockReleaseAction::None => {}
+                        }
+                    }
+                    wake_dock_animation(island_hwnd, app);
+                }
+            }
+            // Release capture AFTER end_pointer_up so synchronous WM_CAPTURECHANGED cannot cancel drag prematurely
+            unsafe {
+                let _ = ReleaseCapture();
+            }
+            if close_switcher_now {
+                ui::dock_switcher::close();
+            } else if let Some((iid, lbl, ax, ay, wins, icon_opt, spref, tp, sg, tr)) = switcher_toggle_spec {
+                ui::dock_switcher::open_or_update_with_assets(
+                    island_hwnd,
+                    iid,
+                    lbl,
+                    ax,
+                    ay,
+                    wins,
+                    icon_opt,
+                    spref,
+                    tp,
+                    sg,
+                    tr,
+                );
+            }
+            match action {
+                ui::DockReleaseAction::ActivateItem(_) => {
+                    if let Some(item) = clicked_item {
+                        unsafe {
+                            let _ = windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(
+                                windows::Win32::UI::WindowsAndMessaging::ASFW_ANY,
+                            );
+                        }
+                        system::dock::spawn_activate_or_launch_dock_item(item);
+                    }
+                }
+                ui::DockReleaseAction::ClickStart => {
+                    unsafe {
+                        let _ = windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(
+                            windows::Win32::UI::WindowsAndMessaging::ASFW_ANY,
+                        );
+                    }
+                    system::dock::spawn_open_start_menu();
+                }
+                _ => {}
+            }
+            LRESULT(0)
+        }
+
+        WM_RBUTTONUP => {
+            ui::dock_switcher::close();
+            let mut pt = POINT::default();
+            let _ = unsafe { GetCursorPos(&mut pt) };
+            let mut client_pt = pt;
+            let _ = unsafe { ScreenToClient(hwnd, &mut client_pt) };
+            let ds = DOCK_DPI_SCALE_X100.load(Ordering::Relaxed) as f32 / 100.0;
+
+            let snapshot = if let Ok(lock) = APP.lock() {
+                lock.as_ref().map(|app| {
+                    let target = app.dock.as_ref().and_then(|dock| {
+                        dock.ui
+                            .hit_test_target(client_pt.x as f32 / ds, client_pt.y as f32 / ds)
+                    });
+                    let item = match (target, app.dock.as_ref()) {
+                        (Some(ui::DockHitTarget::App(idx)), Some(dock)) => dock.ui.items.get(idx).cloned(),
+                        _ => None,
+                    };
+                    (
+                        target,
+                        item,
+                        app.dock_config.show_system_tray,
+                        app.dock_config.smart_autohide,
+                        app.dock_config.magnification,
+                        app.dock_config.show_in_screenshots,
+                        app.ui_scale_pref,
+                        app.island_state.theme_spring.current,
+                        app.window.shared_gpu_context(),
+                        Arc::clone(&app.text_renderer),
+                    )
+                })
+            } else {
+                None
+            };
+
+            if let Some((
+                hit_target,
+                clicked_item,
+                show_tray,
+                smart_auto,
+                magnify,
+                show_shots,
+                scale_pref,
+                theme_progress,
+                shared_gpu,
+                text_renderer,
+            )) = snapshot
+            {
+                use ui::glass_menu::GlassMenuItem;
+                let action_item = |id: u32, label: &str| GlassMenuItem::Action {
+                    id,
+                    label: label.to_string(),
+                    checked: None,
+                    radio: false,
+                };
+                let items = if matches!(hit_target, Some(ui::DockHitTarget::StartButton)) {
+                    vec![
+                        action_item(4001, "Installed apps"),
+                        action_item(4002, "Mobility Center"),
+                        action_item(4003, "Power Options"),
+                        action_item(4004, "Event Viewer"),
+                        action_item(4005, "System"),
+                        action_item(4006, "Device Manager"),
+                        action_item(4007, "Network Connections"),
+                        action_item(4008, "Disk Management"),
+                        action_item(4009, "Computer Management"),
+                        action_item(4010, "Terminal"),
+                        action_item(4011, "Terminal (Admin)"),
+                        GlassMenuItem::Separator,
+                        action_item(4012, "Task Manager"),
+                        action_item(4013, "Settings"),
+                        action_item(4014, "File Explorer"),
+                        action_item(4015, "Search"),
+                        action_item(4016, "Run"),
+                        GlassMenuItem::Separator,
+                        GlassMenuItem::Submenu {
+                            label: "Shut down or sign out".to_string(),
+                            items: vec![
+                                action_item(4017, "Sign out"),
+                                GlassMenuItem::Separator,
+                                action_item(4018, "Sleep"),
+                                action_item(4019, "Shut down"),
+                                action_item(4020, "Restart"),
+                            ],
+                        },
+                        action_item(4021, "Desktop"),
+                    ]
+                } else if let Some(ref item) = clicked_item {
+                    let mut m = Vec::new();
+                    if !item.target_path.is_empty() {
+                        m.push(action_item(3001, &format!("Open New {}", item.label)));
+                    }
+                    if !item.hwnds.is_empty() {
+                        m.push(action_item(3002, "Close Window(s)"));
+                    }
+                    if item.pinned_index.is_some() {
+                        m.push(action_item(3003, "Unpin from Dock"));
+                    } else if !item.target_path.is_empty() {
+                        m.push(action_item(3006, "Pin to Dock"));
+                    }
+                    m.push(GlassMenuItem::Separator);
+                    m.push(GlassMenuItem::Submenu {
+                        label: "Dock Settings".to_string(),
+                        items: build_dock_settings_items(
+                            show_tray,
+                            smart_auto,
+                            magnify,
+                            show_shots,
+                            true,
+                        ),
+                    });
+                    m
+                } else {
+                    build_dock_settings_items(show_tray, smart_auto, magnify, show_shots, true)
+                };
+
+                IS_MENU_ACTIVE.store(true, Ordering::Relaxed);
+                if !ui::glass_menu::open_context_menu_with_pref(
+                    island_hwnd,
+                    pt,
+                    items,
+                    ui::glass_menu::GlassMenuOrigin::Dock { clicked_item },
+                    theme_progress,
+                    scale_pref,
+                    shared_gpu,
+                    text_renderer,
+                ) {
+                    IS_MENU_ACTIVE.store(false, Ordering::Relaxed);
+                }
+            }
+            LRESULT(0)
+        }
+
+        WM_DROPFILES => {
+            let hdrop = HDROP(wparam.0 as *mut _);
+            unsafe {
+                let count = DragQueryFileW(hdrop, 0xFFFFFFFF, None);
+                let mut added = false;
+                if let Ok(mut lock) = APP.lock() {
+                    if let Some(app) = lock.as_mut() {
+                        for i in 0..count {
+                            let mut buf = vec![0u16; 1024];
+                            let len = DragQueryFileW(hdrop, i, Some(&mut buf));
+                            if len > 0 {
+                                let p = PathBuf::from(String::from_utf16_lossy(&buf[..len as usize]));
+                                if app.dock_config.add_pinned_path(&p) {
+                                    added = true;
+                                }
+                            }
+                        }
+                        if added {
+                            app.dock_needs_item_sync = true;
+                            wake_dock_animation(island_hwnd, app);
+                        }
+                    }
+                }
+                DragFinish(hdrop);
+            }
+            LRESULT(0)
+        }
+
+        WM_ERASEBKGND => LRESULT(1),
+
+        WM_PAINT => {
+            unsafe {
+                let _ = ValidateRect(hwnd, None);
+            }
+            LRESULT(0)
+        }
+
+        windows::Win32::UI::WindowsAndMessaging::WM_DPICHANGED => {
+            unsafe {
+                let _ = PostMessageW(island_hwnd, WM_APP_RELOCATE_SCALE, WPARAM(0), LPARAM(0));
+            }
+            LRESULT(0)
+        }
+
+        WM_DESTROY => LRESULT(0), // Never PostQuitMessage when secondary Dock closes
+
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+pub unsafe extern "system" fn tray_window_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let island_hwnd = HWND(ISLAND_MAIN_HWND.load(Ordering::Relaxed) as *mut _);
+
+    match msg {
+        WM_NCHITTEST => {
+            let sx = ((lparam.0 & 0xFFFF) as i16) as i32;
+            let sy = (((lparam.0 >> 16) & 0xFFFF) as i16) as i32;
+            let mut pt = POINT { x: sx, y: sy };
+            let _ = unsafe { ScreenToClient(hwnd, &mut pt) };
+            let lx = pt.x;
+            let ly = pt.y;
+            let in_bar = lx >= TRAY_HIT_MIN_X.load(Ordering::Relaxed)
+                && lx <= TRAY_HIT_MAX_X.load(Ordering::Relaxed)
+                && ly >= TRAY_HIT_MIN_Y.load(Ordering::Relaxed)
+                && ly <= TRAY_HIT_MAX_Y.load(Ordering::Relaxed);
+            if in_bar {
+                LRESULT(HTCLIENT as isize)
+            } else {
+                LRESULT(HTTRANSPARENT as isize)
+            }
+        }
+
+        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE),
+
+        WM_MOUSEMOVE => {
+            if !TRAY_TRACKING_MOUSE.swap(true, Ordering::SeqCst) {
+                system::dock::enforce_hidden_taskbar_if_enabled();
+                let mut tme = TRACKMOUSEEVENT {
+                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                unsafe {
+                    let _ = TrackMouseEvent(&mut tme);
+                }
+            }
+            let ts = TRAY_DPI_SCALE_X100.load(Ordering::Relaxed) as f32 / 100.0;
+            let lx = (((lparam.0 & 0xFFFF) as i16) as f32) / ts;
+            let ly = ((((lparam.0 >> 16) & 0xFFFF) as i16) as f32) / ts;
+            if let Ok(mut lock) = APP.lock() {
+                if let Some(app) = lock.as_mut() {
+                    let smart = app.dock_config.smart_autohide;
+                    let changed = app
+                        .tray
+                        .as_mut()
+                        .map(|t| t.ui.update_pointer_move(lx, ly, smart))
+                        .unwrap_or(false);
+                    if changed {
+                        if let Some(t) = app.tray.as_mut() {
+                            t.dirty = true;
+                        }
+                        wake_dock_animation(island_hwnd, app);
+                    }
+                }
+            }
+            LRESULT(0)
+        }
+
+        WM_MOUSELEAVE => {
+            TRAY_TRACKING_MOUSE.store(false, Ordering::SeqCst);
+            if let Ok(mut lock) = APP.lock() {
+                if let Some(app) = lock.as_mut() {
+                    let smart = app.dock_config.smart_autohide;
+                    let changed = app
+                        .tray
+                        .as_mut()
+                        .map(|t| t.ui.clear_hover(smart))
+                        .unwrap_or(false);
+                    if changed {
+                        if let Some(t) = app.tray.as_mut() {
+                            t.dirty = true;
+                        }
+                        wake_dock_animation(island_hwnd, app);
+                    }
+                }
+            }
+            LRESULT(0)
+        }
+
+        WM_LBUTTONDOWN => {
+            if ui::glass_menu::is_open() {
+                ui::glass_menu::close_active_menu();
+                IS_MENU_ACTIVE.store(false, Ordering::Relaxed);
+            }
+            let ts = TRAY_DPI_SCALE_X100.load(Ordering::Relaxed) as f32 / 100.0;
+            let lx = (((lparam.0 & 0xFFFF) as i16) as f32) / ts;
+            let ly = ((((lparam.0 >> 16) & 0xFFFF) as i16) as f32) / ts;
+            if let Ok(mut lock) = APP.lock() {
+                if let Some(app) = lock.as_mut() {
+                    let zone = app
+                        .tray
+                        .as_ref()
+                        .and_then(|t| t.ui.hit_test_zone(lx, ly));
+                    let changed = app
+                        .tray
+                        .as_mut()
+                        .map(|t| t.ui.set_pressed(zone))
+                        .unwrap_or(false);
+                    if changed {
+                        if let Some(t) = app.tray.as_mut() {
+                            t.dirty = true;
+                        }
+                        wake_dock_animation(island_hwnd, app);
+                    }
+                }
+            }
+            LRESULT(0)
+        }
+
+        WM_LBUTTONUP => {
+            let ts = TRAY_DPI_SCALE_X100.load(Ordering::Relaxed) as f32 / 100.0;
+            let lx = (((lparam.0 & 0xFFFF) as i16) as f32) / ts;
+            let ly = ((((lparam.0 >> 16) & 0xFFFF) as i16) as f32) / ts;
+            let mut clicked_zone: Option<ui::TrayZone> = None;
+            let mut tray_anchor: Option<(i32, i32)> = None;
+            if let Ok(mut lock) = APP.lock() {
+                if let Some(app) = lock.as_mut() {
+                    clicked_zone = app
+                        .tray
+                        .as_ref()
+                        .and_then(|t| t.ui.hit_test_zone(lx, ly));
+                    tray_anchor = app.tray.as_ref().map(|t| {
+                        (
+                            t.window.win_x + t.window.width as i32 - (8.0 * t.dpi_scale).round() as i32,
+                            t.window.win_y + (t.ui.current_bar_y() * t.dpi_scale).round() as i32,
+                        )
+                    });
+                    let pressed_cleared = app
+                        .tray
+                        .as_mut()
+                        .map(|t| t.ui.set_pressed(None))
+                        .unwrap_or(false);
+                    let mut unread_cleared = false;
+                    if clicked_zone == Some(ui::TrayZone::NotificationCenter)
+                        && app.tray_unread_notifications
+                    {
+                        app.tray_unread_notifications = false;
+                        unread_cleared = true;
+                    }
+                    if pressed_cleared || unread_cleared {
+                        if let Some(t) = app.tray.as_mut() {
+                            t.dirty = true;
+                        }
+                        wake_dock_animation(island_hwnd, app);
+                    }
+                }
+            }
+
+            if let Some(zone) = clicked_zone {
+                unsafe {
+                    let _ = windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(
+                        windows::Win32::UI::WindowsAndMessaging::ASFW_ANY,
+                    );
+                }
+                match zone {
+                    ui::TrayZone::HiddenIcons => {
+                        system::dock::spawn_toggle_hidden_icons_overflow(tray_anchor);
+                    }
+                    ui::TrayZone::ControlCenter => {
+                        system::dock::spawn_open_quick_settings();
+                    }
+                    ui::TrayZone::NotificationCenter => {
+                        system::dock::spawn_open_notification_center();
+                    }
+                }
+            }
+            LRESULT(0)
+        }
+
+        WM_MBUTTONUP => {
+            let ts = TRAY_DPI_SCALE_X100.load(Ordering::Relaxed) as f32 / 100.0;
+            let lx = (((lparam.0 & 0xFFFF) as i16) as f32) / ts;
+            let ly = ((((lparam.0 >> 16) & 0xFFFF) as i16) as f32) / ts;
+            let zone = APP
+                .lock()
+                .ok()
+                .and_then(|g| g.as_ref().and_then(|a| a.tray.as_ref().and_then(|t| t.ui.hit_test_zone(lx, ly))));
+            if zone == Some(ui::TrayZone::ControlCenter) {
+                system::dock::spawn_toggle_volume_mute();
+            }
+            LRESULT(0)
+        }
+
+        WM_MOUSEWHEEL => {
+            let sx = ((lparam.0 & 0xFFFF) as i16) as i32;
+            let sy = (((lparam.0 >> 16) & 0xFFFF) as i16) as i32;
+            let mut pt = POINT { x: sx, y: sy };
+            let _ = unsafe { ScreenToClient(hwnd, &mut pt) };
+            let ts = TRAY_DPI_SCALE_X100.load(Ordering::Relaxed) as f32 / 100.0;
+            let zone = APP.lock().ok().and_then(|g| {
+                g.as_ref().and_then(|a| {
+                    a.tray
+                        .as_ref()
+                        .and_then(|t| t.ui.hit_test_zone(pt.x as f32 / ts, pt.y as f32 / ts))
+                })
+            });
+            if zone == Some(ui::TrayZone::ControlCenter) {
+                let delta = ((wparam.0 >> 16) & 0xFFFF) as i16;
+                if delta != 0 {
+                    system::dock::spawn_adjust_volume_step(delta > 0);
+                }
+            }
+            LRESULT(0)
+        }
+
+        WM_RBUTTONDOWN => {
+            if ui::glass_menu::is_open() {
+                ui::glass_menu::close_active_menu();
+                IS_MENU_ACTIVE.store(false, Ordering::Relaxed);
+            }
+            LRESULT(0)
+        }
+
+        WM_RBUTTONUP => {
+            let mut pt = POINT::default();
+            let _ = unsafe { GetCursorPos(&mut pt) };
+            let mut client_pt = pt;
+            let _ = unsafe { ScreenToClient(hwnd, &mut client_pt) };
+            let ts = TRAY_DPI_SCALE_X100.load(Ordering::Relaxed) as f32 / 100.0;
+
+            let snapshot = if let Ok(lock) = APP.lock() {
+                lock.as_ref().map(|app| {
+                    let zone = app.tray.as_ref().and_then(|t| {
+                        t.ui.hit_test_zone(client_pt.x as f32 / ts, client_pt.y as f32 / ts)
+                    });
+                    (
+                        zone,
+                        app.dock_config.tray_use_24h,
+                        app.dock_config.show_system_tray,
+                        app.dock_config.smart_autohide,
+                        app.dock_config.magnification,
+                        app.dock_config.show_in_screenshots,
+                        app.ui_scale_pref,
+                        app.island_state.theme_spring.current,
+                        app.window.shared_gpu_context(),
+                        Arc::clone(&app.text_renderer),
+                    )
+                })
+            } else {
+                None
+            };
+
+            if let Some((
+                zone,
+                use_24h,
+                show_tray,
+                smart_auto,
+                magnify,
+                show_shots,
+                scale_pref,
+                theme_progress,
+                shared_gpu,
+                text_renderer,
+            )) = snapshot
+            {
+                use ui::glass_menu::GlassMenuItem;
+                let action_item = |id: u32, label: &str| GlassMenuItem::Action {
+                    id,
+                    label: label.to_string(),
+                    checked: None,
+                    radio: false,
+                };
+                let chk_item = |id: u32, label: &str, on: bool| GlassMenuItem::Action {
+                    id,
+                    label: label.to_string(),
+                    checked: Some(on),
+                    radio: false,
+                };
+
+                let mut items = Vec::new();
+                match zone {
+                    Some(ui::TrayZone::HiddenIcons) => {
+                        items.push(action_item(5012, "Show Hidden Icons"));
+                        items.push(action_item(5007, "System Tray Icon Settings"));
+                        items.push(action_item(5008, "Task Manager"));
+                    }
+                    Some(ui::TrayZone::ControlCenter) => {
+                        items.push(action_item(5010, "Open Quick Settings (Win+A)"));
+                        items.push(GlassMenuItem::Separator);
+                        items.push(action_item(5001, "Network & Internet Settings"));
+                        items.push(action_item(5002, "Sound Settings"));
+                        items.push(action_item(5004, "Bluetooth & Devices"));
+                        items.push(action_item(5003, "Power & Battery Settings"));
+                    }
+                    Some(ui::TrayZone::NotificationCenter) => {
+                        items.push(action_item(5011, "Open Notification Center (Win+N)"));
+                        items.push(GlassMenuItem::Separator);
+                        items.push(action_item(5005, "Date & Time Settings"));
+                        items.push(action_item(5006, "Notification Settings"));
+                    }
+                    None => {
+                        items.push(action_item(5010, "Open Quick Settings (Win+A)"));
+                        items.push(action_item(5011, "Open Notification Center (Win+N)"));
+                        items.push(action_item(5012, "Show Hidden Icons"));
+                    }
+                }
+                items.push(GlassMenuItem::Separator);
+                items.push(chk_item(5020, "24-Hour Clock", use_24h));
+                items.push(action_item(5021, "Hide System Tray Island"));
+                items.push(GlassMenuItem::Submenu {
+                    label: "Dock Settings".to_string(),
+                    items: build_dock_settings_items(
+                        show_tray,
+                        smart_auto,
+                        magnify,
+                        show_shots,
+                        true,
+                    ),
+                });
+
+                IS_MENU_ACTIVE.store(true, Ordering::Relaxed);
+                if !ui::glass_menu::open_context_menu_with_pref(
+                    island_hwnd,
+                    pt,
+                    items,
+                    ui::glass_menu::GlassMenuOrigin::Tray,
+                    theme_progress,
+                    scale_pref,
+                    shared_gpu,
+                    text_renderer,
+                ) {
+                    IS_MENU_ACTIVE.store(false, Ordering::Relaxed);
+                }
+            }
+            LRESULT(0)
+        }
+
+        WM_ERASEBKGND => LRESULT(1),
+
+        WM_PAINT => {
+            unsafe {
+                let _ = ValidateRect(hwnd, None);
+            }
+            LRESULT(0)
+        }
+
+        windows::Win32::UI::WindowsAndMessaging::WM_DPICHANGED => {
+            unsafe {
+                let _ = PostMessageW(island_hwnd, WM_APP_RELOCATE_SCALE, WPARAM(0), LPARAM(0));
+            }
+            LRESULT(0)
+        }
+
+        WM_DESTROY => LRESULT(0), // Never PostQuitMessage when secondary Tray closes
+
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+pub(crate) fn is_modal_drag_animation_needed() -> bool {
+    HIGH_FPS_ACTIVE.load(Ordering::Acquire)
+}
+
+pub(crate) fn pump_animation_during_modal_drag(hwnd: HWND) {
+    tick_animation_frame_impl(hwnd, true);
+}
+
+fn tick_animation_frame(hwnd: HWND) {
+    tick_animation_frame_impl(hwnd, false);
+}
+
+fn tick_animation_frame_impl(hwnd: HWND, try_only: bool) {
+    let lock_res = if try_only {
+        APP.try_lock().ok()
+    } else {
+        APP.lock().ok()
+    };
+    if let Some(mut lock) = lock_res {
+        if let Some(app) = lock.as_mut() {
+            let now = Instant::now();
+            let raw_dt = (now - app.last_tick).as_secs_f32().min(1.0);
+            let dt = raw_dt.min(0.05);
+            app.last_tick = now;
+            app.island_state.anim_time += raw_dt;
+
+            let prev_media_sec = app.island_state.media_info.position_secs;
+            let prev_call_sec = app.island_state.active_call.duration_secs;
+            let prev_timer_sec = app.island_state.focus_timer.remaining_seconds.ceil() as u32;
+            let mut time_display_changed = false;
+
+            // Synchronize displayed integer playback second from monotonic high-res clock
+            if app.island_state.media_info.is_playing {
+                let cur_play_secs = app
+                    .island_state
+                    .get_current_playback_time()
+                    .floor()
+                    .max(0.0) as u32;
+                let dur = app.island_state.media_info.duration_secs;
+                app.island_state.media_info.position_secs = if dur > 0 {
+                    cur_play_secs.min(dur)
+                } else {
+                    cur_play_secs
+                };
+            }
+
+            // Advance active call timer if running
+            if app.island_state.active_call.is_active {
+                app.island_state.active_call.duration_accum += raw_dt;
+                if app.island_state.active_call.duration_accum >= 1.0 {
+                    let full_secs = app.island_state.active_call.duration_accum.floor() as u32;
+                    app.island_state.active_call.duration_accum -= full_secs as f32;
+                    app.island_state.active_call.duration_secs += full_secs;
+                }
+            }
+
+            // Advance focus timer simulation if running
+            if let Some(crate::system::timer::TimerEvent::Completed(mode)) =
+                app.island_state.focus_timer.tick(now)
+            {
+                time_display_changed = true;
+                let msg = match mode {
+                    crate::system::timer::TimerMode::Focus => {
+                        "Focus session complete! Take a break.".to_string()
+                    }
+                    crate::system::timer::TimerMode::ShortBreak
+                    | crate::system::timer::TimerMode::LongBreak => {
+                        "Break finished! Ready to focus.".to_string()
+                    }
+                    crate::system::timer::TimerMode::Stopwatch => "Stopwatch stopped.".to_string(),
+                };
+                app.island_state
+                    .show_notification(ui::NotificationKind::TimerCompleted { message: msg }, 4500);
+                unsafe {
+                    let _ = MessageBeep(0x00000040);
+                }
+            }
+
+            if app.island_state.media_info.position_secs != prev_media_sec
+                || app.island_state.active_call.duration_secs != prev_call_sec
+                || (app.island_state.focus_timer.is_running
+                    && !matches!(
+                        app.island_state.focus_timer.mode,
+                        crate::system::timer::TimerMode::Stopwatch
+                    )
+                    && app.island_state.focus_timer.remaining_seconds.ceil() as u32
+                        != prev_timer_sec)
+                || time_display_changed
+            {
+                app.dirty_frame = true;
+            }
+
+            // Check timeout transitions (pause auto-collapse while right-click modal menu is active)
+            let timed_out = if IS_MENU_ACTIVE.load(Ordering::Relaxed) {
+                false
+            } else {
+                app.island_state.check_timeouts()
+            };
+            if timed_out {
+                app.settled_since = None;
+            }
+
+            // Step Shelf & resting lyric transition animations
+            let is_shelf_items_moving = app.island_state.shelf.step_animations(dt);
+            let is_shelf_drop_hover_moving = app.island_state.shelf_drop_hover_spring.update(dt);
+            let is_shelf_drop_flash_moving = app.island_state.shelf_drop_flash_spring.update(dt);
+            let is_shelf_drag_out_moving = app.island_state.shelf_drag_out_spring.update(dt);
+            let is_resting_lyric_fading = app.island_state.resting_lyric_fade.update(dt);
+
+            // Live resting lyrics sync (hysteresis width update runs before target geometry!)
+            if matches!(app.island_state.mode, IslandMode::Closed)
+                && app.island_state.media_info.is_playing
+                && app.island_state.show_resting_lyrics
+                && !app.island_state.active_call.is_active
+            {
+                let cur_t = app.island_state.get_current_playback_time();
+                if let Some(mc) = app.media_ctrl.as_ref() {
+                    if let Some((ver, active_opt)) = mc.get_active_lyric_if_changed(
+                        cur_t,
+                        app.island_state.show_romaji,
+                        app.island_state.resting_lyrics_version,
+                        app.island_state.resting_lyric_idx,
+                    ) {
+                        app.island_state.resting_lyrics_version = ver;
+                        match active_opt {
+                            Some((idx, line_text)) => {
+                                app.island_state.resting_lyric_idx = Some(idx);
+                                if line_text != app.island_state.resting_lyric_text {
+                                    app.island_state.resting_lyric_text = line_text;
+                                    app.island_state.resting_lyric_fade.snap_to(0.15);
+                                    app.island_state.resting_lyric_fade.set_target(1.0);
+                                    let (tw, _) = app.text_renderer.measure_text(
+                                        &app.island_state.resting_lyric_text,
+                                        11.2,
+                                        true,
+                                    );
+                                    let max_pill_w = ((CANVAS_W as f32) - 64.0).min(540.0);
+                                    let can_shrink = app
+                                        .island_state
+                                        .resting_lyric_last_shrink
+                                        .map(|t| {
+                                            now.duration_since(t)
+                                                >= std::time::Duration::from_millis(1200)
+                                        })
+                                        .unwrap_or(true);
+                                    let next_w = ui::state::compute_resting_lyric_width(
+                                        app.island_state.resting_lyric_target_w,
+                                        tw,
+                                        max_pill_w,
+                                        can_shrink,
+                                    );
+                                    if (next_w - app.island_state.resting_lyric_target_w).abs()
+                                        > 0.5
+                                    {
+                                        if next_w < app.island_state.resting_lyric_target_w {
+                                            app.island_state.resting_lyric_last_shrink = Some(now);
+                                        }
+                                        app.island_state.resting_lyric_target_w = next_w;
+                                    }
+                                    app.dirty_frame = true;
+                                }
+                            }
+                            None => {
+                                app.island_state.resting_lyric_idx = None;
+                                if !app.island_state.resting_lyric_text.is_empty() {
+                                    app.island_state.resting_lyric_text.clear();
+                                    app.island_state.resting_lyric_target_w = 256.0;
+                                    app.dirty_frame = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Compute target geometry anchored at top bezel (y = 0)
+            let (tx, ty, tw, th, tr) = app
+                .layout
+                .compute_target_geometry(CANVAS_W as f32, &app.island_state);
+            app.springs.set_target(tx, ty, tw, th, tr, 1.0);
+
+            // Advance spring simulation
+            let is_spring_moving = app.springs.update(dt);
+            let is_theme_moving = app.island_state.theme_spring.update(dt);
+            let is_sub_notif_moving = app.island_state.sub_notif_spring.update(dt);
+            let is_dock_moving = app.island_state.dock_pos.update(dt);
+
+            let island_scale = app.dpi_scale;
+
+            // Update lock-free atomic hit-testing bounds (client physical pixels)
+            let cur_x = app.springs.x.current;
+            let cur_y = app.springs.y.current;
+            let cur_w = app.springs.width.current;
+            let cur_h = app.springs.height.current;
+            let cur_r = app.springs.corner_radius.current;
+            let r_top = cur_r.min(cur_w * 0.5).min(cur_h * 0.5);
+            let hit_margin = 6.0;
+            let mut hit_l = cur_x - r_top - hit_margin;
+            let mut hit_r = cur_x + cur_w + r_top + hit_margin;
+            let mut hit_b = cur_y + cur_h + hit_margin;
+            if app.island_state.is_external_drag_over {
+                let target_r = tr.min(tw * 0.5).min(th * 0.5);
+                hit_l = hit_l.min(tx - target_r - hit_margin);
+                hit_r = hit_r.max(tx + tw + target_r + hit_margin);
+                hit_b = hit_b.max(ty + th + hit_margin);
+            }
+            HIT_MIN_X.store((hit_l * island_scale).floor() as i32, Ordering::Relaxed);
+            HIT_MAX_X.store((hit_r * island_scale).ceil() as i32, Ordering::Relaxed);
+            HIT_MIN_Y.store(0, Ordering::Relaxed);
+            HIT_MAX_Y.store((hit_b * island_scale).ceil() as i32, Ordering::Relaxed);
+
+            if let Some(sub) = &app.island_state.sub_notification {
+                let progress = app.island_state.sub_notif_spring.current;
+                if progress > 0.3 && !sub.is_dismissing {
+                    let sub_w = 340.0 + (400.0 - 340.0) * progress.min(1.0);
+                    let sub_h = 44.0;
+                    let sub_x = (CANVAS_W as f32 - sub_w) * 0.5;
+                    let sub_y = (cur_y + cur_h + 8.0) - (1.0 - progress.min(1.0)) * 18.0;
+                    SUB_MIN_X.store(((sub_x - hit_margin) * island_scale).floor() as i32, Ordering::Relaxed);
+                    SUB_MAX_X.store(((sub_x + sub_w + hit_margin) * island_scale).ceil() as i32, Ordering::Relaxed);
+                    SUB_MIN_Y.store(((sub_y - hit_margin) * island_scale).floor() as i32, Ordering::Relaxed);
+                    SUB_MAX_Y.store(((sub_y + sub_h + hit_margin) * island_scale).ceil() as i32, Ordering::Relaxed);
+                } else {
+                    SUB_MIN_X.store(0, Ordering::Relaxed);
+                    SUB_MAX_X.store(0, Ordering::Relaxed);
+                }
+            } else {
+                SUB_MIN_X.store(0, Ordering::Relaxed);
+                SUB_MAX_X.store(0, Ordering::Relaxed);
+            }
+
+            IS_DRAGGING_SLIDER.store(app.island_state.is_dragging_slider, Ordering::Relaxed);
+
+            // Get cursor position in logical DIPs for hover states
+            let mut cursor_pt = POINT::default();
+            let cursor_pos = unsafe {
+                if GetCursorPos(&mut cursor_pt).is_ok() {
+                    let _ = ScreenToClient(hwnd, &mut cursor_pt);
+                    Some((cursor_pt.x as f32 / island_scale, cursor_pt.y as f32 / island_scale))
+                } else {
+                    None
+                }
+            };
+
+            // Query & lay out synced lyrics only while Lyrics view is active
+            let (lyrics, lyric_dist) = if matches!(app.island_state.mode, IslandMode::Lyrics) {
+                let lyrics = app
+                    .media_ctrl
+                    .as_ref()
+                    .map(|m| m.get_lyrics())
+                    .unwrap_or_default();
+
+                // Smooth lyrics manual scroll & recenter
+                if let Some(until) = app.island_state.lyrics_manual_until {
+                    if now >= until {
+                        app.island_state.lyrics_manual_until = None;
+                    }
+                }
+                if app.island_state.lyrics_manual_until.is_none() {
+                    app.island_state.lyrics_manual_scroll +=
+                        (0.0 - app.island_state.lyrics_manual_scroll) * (dt * 6.0).min(1.0);
+                }
+
+                // High-resolution active index & bounded spring translation
+                let playback_time = app.island_state.get_current_playback_time();
+                let active_idx = lyrics.get_active_index(playback_time);
+                let lyric_layouts = LayoutManager::compute_lyric_layouts(
+                    &app.text_renderer,
+                    &lyrics,
+                    304.0,
+                    app.island_state.show_romaji,
+                );
+                let active_y = LayoutManager::get_lyric_target_y(&lyric_layouts, active_idx);
+
+                // Strict boundary clamping: cannot scroll above line 0 or below the last line!
+                let max_scroll = lyric_layouts.last().map(|l| l.y_offset).unwrap_or(0.0);
+                let bounded_target =
+                    (active_y + app.island_state.lyrics_manual_scroll).clamp(0.0, max_scroll);
+                app.island_state.lyrics_manual_scroll = bounded_target - active_y;
+
+                let target_lyric_y = bounded_target;
+                let lyric_dist = (target_lyric_y - app.island_state.lyrics_scroll_y).abs();
+                app.island_state.lyrics_scroll_y +=
+                    (target_lyric_y - app.island_state.lyrics_scroll_y) * (dt * 12.0).min(1.0);
+                (lyrics, lyric_dist)
+            } else {
+                (system::lyrics::SyncedLyrics::default(), 0.0)
+            };
+
+            // Real-time backdrop synchronization:
+            // Skip foreground polling & desktop luminance BitBlt during modal Shelf OLE drag-out
+            // so dragging items across desktop windows produces zero CPU/DWM stalls.
+            let in_modal_shelf_drag =
+                try_only || system::shelf::IS_SHELF_DRAG_OUT_ACTIVE.load(Ordering::Acquire);
+            let menu_active_now = IS_MENU_ACTIVE.load(Ordering::Relaxed);
+            let mut cur_fg = app.last_foreground_hwnd;
+            let mut fg_changed = false;
+            let mut reassert_topmost_hwnds: Vec<HWND> = Vec::with_capacity(2);
+            if !in_modal_shelf_drag {
+                cur_fg = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
+                fg_changed = cur_fg != app.last_foreground_hwnd;
+                if fg_changed {
+                    app.last_foreground_hwnd = cur_fg;
+                }
+                if fg_changed && !menu_active_now {
+                    if let Some(ref dock) = app.dock {
+                        reassert_topmost_hwnds.push(dock.window.hwnd);
+                    }
+                    if let Some(ref tray) = app.tray {
+                        if !system::dock::is_tray_overflow_visible() {
+                            reassert_topmost_hwnds.push(tray.window.hwnd);
+                        }
+                    }
+                }
+            }
+
+            let is_open_or_hovered = app.island_state.is_hovered || app.island_state.is_pinned_open;
+            let is_animating_kinetics = is_spring_moving
+                || is_theme_moving
+                || is_sub_notif_moving
+                || is_dock_moving
+                || is_shelf_items_moving
+                || is_shelf_drop_hover_moving
+                || is_shelf_drop_flash_moving
+                || is_shelf_drag_out_moving
+                || is_resting_lyric_fading;
+
+            let is_kinetic = is_animating_kinetics
+                || app.island_state.is_dragging_slider
+                || app.island_state.pending_shelf_drag.is_some()
+                || app.island_state.is_color_picker_active
+                || lyric_dist > 0.05
+                || app.island_state.lyrics_manual_scroll.abs() > 0.05;
+
+            let switcher_open = ui::dock_switcher::is_open();
+            let switcher_hovered = ui::dock_switcher::is_pointer_inside();
+            let (ambient_timer_ms, ambient_needs_render): (Option<u32>, bool) = if app
+                .island_state
+                .media_info
+                .is_playing
+                && matches!(
+                    app.island_state.mode,
+                    IslandMode::Expanded(ExpandedPage::Music) | IslandMode::Lyrics
+                )
+                || app.island_state.assistant.is_thinking
+            {
+                (Some(33), true)
+            } else if app.island_state.is_external_drag_over {
+                (Some(16), true)
+            } else if app.island_state.media_info.is_playing
+                && matches!(app.island_state.mode, IslandMode::Closed)
+            {
+                (Some(33), true)
+            } else if app.island_state.focus_timer.is_running
+                && matches!(
+                    app.island_state.focus_timer.mode,
+                    crate::system::timer::TimerMode::Stopwatch
+                )
+            {
+                (Some(100), true)
+            } else if app.island_state.todo.is_input_active
+                || app.island_state.calendar.is_input_active
+                || app.island_state.assistant.is_input_active
+            {
+                let interval = if app.island_state.active_call.is_active
+                    || app.island_state.focus_timer.is_running
+                {
+                    200
+                } else {
+                    500
+                };
+                (Some(interval), true)
+            } else if app.island_state.active_call.is_active
+                || app.island_state.focus_timer.is_running
+            {
+                (Some(200), false)
+            } else if app.island_state.unhover_deadline.is_some()
+                || app.island_state.sub_notification.is_some()
+                || matches!(app.island_state.mode, IslandMode::Notification(_))
+                || app
+                    .dock
+                    .as_ref()
+                    .and_then(|d| d.ui.hide_grace_deadline)
+                    .is_some()
+                || app
+                    .tray
+                    .as_ref()
+                    .and_then(|t| t.ui.hide_grace_deadline)
+                    .is_some()
+                || app.dock_switcher_pending.is_some()
+                || app.dock_switcher_close_deadline.is_some()
+                || switcher_open
+            {
+                (Some(60), false)
+            } else {
+                (None, false)
+            };
+
+            let is_busy = is_kinetic || ambient_timer_ms.is_some();
+
+            if !is_kinetic && app.island_was_kinetic {
+                app.dirty_frame = true;
+            }
+            app.island_was_kinetic = is_kinetic;
+
+            if app.window.has_gpu_backdrop() {
+                // GPU HostBackdropBlur path: DWM blurs live 60-240Hz desktop/video natively in GPU.
+                // CPU only runs a coarse 8x luminance probe for Background-Adaptive text contrast
+                // and skips re-rendering / SwapChain uploads completely when idle!
+                let cur_opacity = app.springs.opacity.current.clamp(0.0, 1.0);
+                let sub_geom = app.island_state.sub_notification.as_ref().and_then(|sub| {
+                    LayoutManager::compute_sub_notification_rect(
+                        CANVAS_W as f32,
+                        cur_y + cur_h + 8.0,
+                        sub,
+                        app.island_state.sub_notif_spring.current,
+                        cur_opacity,
+                    )
+                });
+
+                let min_interval = if fg_changed {
+                    std::time::Duration::from_millis(0)
+                } else if is_animating_kinetics {
+                    std::time::Duration::from_secs(3600)
+                } else if is_open_or_hovered {
+                    std::time::Duration::from_millis(750)
+                } else {
+                    std::time::Duration::from_millis(1500)
+                };
+
+                if !in_modal_shelf_drag && now.duration_since(app.last_backdrop_capture) >= min_interval {
+                    app.backdrop
+                        .capture_luminance_only(app.window.win_x, app.window.win_y);
+                    app.last_backdrop_capture = now;
+                    let bg_is_light =
+                        app.backdrop.get_region_luminance(cur_x, cur_y, cur_w, cur_h) > 135.0;
+                    let sub_is_light = sub_geom
+                        .map(|(sx, sy, sw, sh, _, _)| {
+                            app.backdrop.get_region_luminance(sx, sy, sw, sh) > 135.0
+                        })
+                        .unwrap_or(app.last_sub_is_light);
+                    if bg_is_light != app.last_bg_is_light || sub_is_light != app.last_sub_is_light
+                    {
+                        app.last_bg_is_light = bg_is_light;
+                        app.last_sub_is_light = sub_is_light;
+                        app.dirty_frame = true;
+                    }
+                }
+
+                let kinetic_ready = is_kinetic;
+                let gate_ms = ambient_timer_ms.unwrap_or(33).saturating_sub(10).max(16);
+                let ambient_ready = !is_kinetic
+                    && ambient_needs_render
+                    && now.duration_since(app.last_gpu_present)
+                        >= std::time::Duration::from_millis(gate_ms as u64);
+                let should_render = kinetic_ready || ambient_ready || app.dirty_frame || timed_out;
+
+                if should_render {
+                    let make_clip = |x: f32, y: f32, w: f32, h: f32, r: f32| {
+                        if w > 10.0 && h > 10.0 && cur_opacity > 0.01 {
+                            let shape = match app.island_state.shape {
+                                ui::IslandShape::TopNotch => {
+                                    BackdropClipShape::TopNotch { x, w, h, r }
+                                }
+                                ui::IslandShape::FloatingPill => {
+                                    BackdropClipShape::FloatingPill { x, y, w, h, r }
+                                }
+                            };
+                            Some((shape, cur_opacity))
+                        } else {
+                            None
+                        }
+                    };
+                    let main_clip = make_clip(cur_x, cur_y, cur_w, cur_h, cur_r)
+                        .map(|(sh, a)| (sh.scaled(island_scale), a));
+                    let target_main_clip = make_clip(tx, ty, tw, th, tr)
+                        .map(|(sh, a)| (sh.scaled(island_scale), a));
+                    let sub_geom_phys = sub_geom.map(|(sx, sy, sw, sh, sr, sa)| {
+                        (
+                            sx * island_scale,
+                            sy * island_scale,
+                            sw * island_scale,
+                            sh * island_scale,
+                            sr * island_scale,
+                            sa,
+                        )
+                    });
+
+                    let dirty_rect = app.window.update_gpu_backdrop_shapes(
+                        main_clip,
+                        sub_geom_phys,
+                        target_main_clip,
+                        is_spring_moving || is_sub_notif_moving,
+                    );
+                    let padded_dirty = dirty_rect.map(|(l, t, r, b)| {
+                        (
+                            l.saturating_sub(8),
+                            t.saturating_sub(8),
+                            (r + 8).min(app.pixel_buffer.width as u32),
+                            (b + 16).min(app.pixel_buffer.height as u32),
+                        )
+                    });
+                    if let Some(cur) = padded_dirty {
+                        if let Some(prev) = app.prev_island_clear_rect {
+                            app.pixel_buffer
+                                .clear_rect(window::gpu_backdrop::union_dirty_rect(prev, cur));
+                        } else {
+                            app.pixel_buffer.clear();
+                        }
+                        app.prev_island_clear_rect = Some(cur);
+                    } else if let Some(prev) = app.prev_island_clear_rect.take() {
+                        app.pixel_buffer.clear_rect(prev);
+                    }
+                    app.layout.render(
+                        &mut app.pixel_buffer,
+                        &app.text_renderer,
+                        &app.springs,
+                        &app.island_state,
+                        &lyrics,
+                        cursor_pos,
+                        Some(&app.backdrop),
+                    );
+                    app.window
+                        .update_layered_surface(&app.pixel_buffer.data, padded_dirty);
+                    app.last_gpu_present = now;
+                    app.dirty_frame = false;
+                }
+            } else {
+                // GDI Fallback path: StretchBlt readback + CPU optical blur + UpdateLayeredWindow
+                let min_interval = if fg_changed {
+                    std::time::Duration::from_millis(0)
+                } else if is_animating_kinetics {
+                    std::time::Duration::from_secs(3600)
+                } else if is_open_or_hovered {
+                    std::time::Duration::from_millis(33)
+                } else {
+                    std::time::Duration::from_millis(120)
+                };
+
+                if !in_modal_shelf_drag && now.duration_since(app.last_backdrop_capture) >= min_interval {
+                    app.backdrop.capture(app.window.win_x, app.window.win_y);
+                    app.last_backdrop_capture = now;
+                }
+
+                if is_busy || app.dirty_frame || timed_out || app.is_animating {
+                    app.pixel_buffer.clear();
+                    app.prev_island_clear_rect = None;
+                    app.layout.render(
+                        &mut app.pixel_buffer,
+                        &app.text_renderer,
+                        &app.springs,
+                        &app.island_state,
+                        &lyrics,
+                        cursor_pos,
+                        Some(&app.backdrop),
+                    );
+                    app.window
+                        .update_layered_surface(&app.pixel_buffer.data, None);
+                    app.dirty_frame = false;
+                }
+            }
+
+            // One-shot post-boot stabilization trim (~12s) + periodic working set & DXGI staging flush every 120s
+            if !app.boot_trimmed
+                && now.duration_since(app.boot_time) >= std::time::Duration::from_secs(12)
+            {
+                app.boot_trimmed = true;
+                app.window.trim_gpu_memory();
+                if let Some(dock) = &app.dock {
+                    dock.window.trim_gpu_memory();
+                }
+                if let Some(tray) = &app.tray {
+                    tray.window.trim_gpu_memory();
+                }
+                trim_working_set();
+            }
+
+            if now.duration_since(app.last_trim) > std::time::Duration::from_secs(120) {
+                app.last_trim = now;
+                app.window.trim_gpu_memory();
+                if let Some(dock) = &app.dock {
+                    dock.window.trim_gpu_memory();
+                }
+                if let Some(tray) = &app.tray {
+                    tray.window.trim_gpu_memory();
+                }
+                trim_working_set();
+            }
+
+            enum SwitcherTickCmd {
+                None,
+                Close,
+                OpenOrUpdate {
+                    item_id: String,
+                    app_label: String,
+                    anchor_cx: i32,
+                    anchor_bottom_y: i32,
+                    windows: Vec<system::dock::DockWindowEntry>,
+                    app_icon: Option<(Vec<u32>, usize, usize)>,
+                    scale_pref: system::display::UiScalePref,
+                    theme_progress: f32,
+                    shared_gpu: Option<window::GpuSharedContext>,
+                    text_renderer: Arc<render::TextRenderer>,
+                },
+            }
+
+            // Built-in Toggleable Dock & Separate Bottom-Right System Tray Island:
+            // single-pass scan when settled, grace check, wave physics, single SetWindowRgn
+            let mut dock_is_kinetic = false;
+            let mut tray_is_kinetic = false;
+            let mut enforce_taskbars_on_sync = false;
+            let mut switcher_cmd = SwitcherTickCmd::None;
+            let scale_pref = app.ui_scale_pref;
+            if !in_modal_shelf_drag && (app.dock.is_some() || app.tray.is_some()) {
+                let dock_kinetic_now = app
+                    .dock
+                    .as_ref()
+                    .map(|d| d.ui.is_kinetic())
+                    .unwrap_or(false);
+                let tray_kinetic_now = app
+                    .tray
+                    .as_ref()
+                    .map(|t| t.ui.is_kinetic())
+                    .unwrap_or(false);
+                let is_currently_kinetic = dock_kinetic_now || tray_kinetic_now;
+                if !menu_active_now {
+                    if let Some(dock) = app.dock.as_mut() {
+                        if switcher_hovered {
+                            if dock.ui.auto_hidden && !dock.ui.peek_active {
+                                dock.ui.peek_active = true;
+                                dock.dirty = true;
+                            }
+                            dock.ui.hide_grace_deadline = None;
+                        } else {
+                            if dock.ui.auto_hidden
+                                && dock.ui.peek_active
+                                && !dock.ui.pointer_inside
+                                && dock.ui.hide_grace_deadline.is_none()
+                            {
+                                dock.ui.hide_grace_deadline =
+                                    Some(now + std::time::Duration::from_millis(180));
+                            }
+                            if dock.ui.check_hide_grace(now) {
+                                dock.dirty = true;
+                            }
+                        }
+                    }
+                    if let Some(tray) = app.tray.as_mut() {
+                        if tray.ui.check_hide_grace(now) {
+                            tray.dirty = true;
+                        }
+                    }
+                }
+                if switcher_open {
+                    let mut s_pt = POINT::default();
+                    let _ = unsafe { GetCursorPos(&mut s_pt) };
+                    let in_switcher_or_bridge =
+                        ui::dock_switcher::is_cursor_inside_card_or_bridge(s_pt);
+                    let open_id = ui::dock_switcher::open_for_item_id();
+                    let on_owner_slot = app
+                        .dock
+                        .as_ref()
+                        .map(|d| {
+                            d.ui.pointer_inside
+                                && match (d.ui.hovered_target, open_id.as_deref()) {
+                                    (Some(ui::DockHitTarget::App(idx)), Some(oid)) => d
+                                        .ui
+                                        .items
+                                        .get(idx)
+                                        .map(|it| it.id == oid)
+                                        .unwrap_or(false),
+                                    _ => false,
+                                }
+                        })
+                        .unwrap_or(false);
+                    if !in_switcher_or_bridge && !on_owner_slot {
+                        let clicked_outside = unsafe {
+                            (windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(0x01)
+                                as i16)
+                                < 0
+                                || (windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(
+                                    0x02,
+                                ) as i16)
+                                    < 0
+                        };
+                        if clicked_outside {
+                            app.dock_switcher_close_deadline = Some(now);
+                        } else if app.dock_switcher_close_deadline.is_none() {
+                            app.dock_switcher_close_deadline =
+                                Some(now + std::time::Duration::from_millis(160));
+                        }
+                    } else {
+                        app.dock_switcher_close_deadline = None;
+                    }
+                }
+                let dock_scale = app
+                    .dock
+                    .as_ref()
+                    .map(|d| d.dpi_scale)
+                    .unwrap_or(island_scale);
+                let need_sync = !is_kinetic
+                    && !is_currently_kinetic
+                    && (app.dock_needs_item_sync
+                        || now.duration_since(app.dock_last_sync) >= std::time::Duration::from_millis(3000));
+                let mut items_changed = false;
+                if need_sync {
+                    app.dock_needs_item_sync = false;
+                    app.dock_last_sync = now;
+                    enforce_taskbars_on_sync = true;
+                    let mut exclude = Vec::with_capacity(3);
+                    exclude.push(hwnd.0 as isize);
+                    if let Some(ref d) = app.dock {
+                        exclude.push(d.window.hwnd.0 as isize);
+                    }
+                    if let Some(ref t) = app.tray {
+                        exclude.push(t.window.hwnd.0 as isize);
+                    }
+                    let (mon_rect, work_rect) = app
+                        .dock
+                        .as_ref()
+                        .map(|d| (d.last_mon_rect, d.last_work_rect))
+                        .or_else(|| app.tray.as_ref().map(|t| (t.last_mon_rect, t.last_work_rect)))
+                        .unwrap_or_default();
+                    let (new_items, hidden) = system::dock::scan_dock_state(
+                        &app.dock_config,
+                        mon_rect,
+                        work_rect.bottom - (52.0 * dock_scale).round() as i32,
+                        app.dock_config.smart_autohide,
+                        &exclude,
+                    );
+                    let base_px = app.dock_config.icon_size_px as f32;
+                    let mag = app.dock_config.magnification;
+                    if let Some(dock) = app.dock.as_mut() {
+                        if dock.ui.items != new_items {
+                            dock.ui.sync_items(new_items, base_px, mag);
+                            dock.dirty = true;
+                            items_changed = true;
+                        }
+                        let prev_hidden = dock.ui.auto_hidden;
+                        if prev_hidden != hidden {
+                            dock.ui.set_auto_hidden(hidden);
+                            dock.dirty = true;
+                        }
+                        if !menu_active_now
+                            && (prev_hidden != hidden
+                                || system::dock::is_hwnd_behind_foreground(dock.window.hwnd, cur_fg))
+                            && !reassert_topmost_hwnds.contains(&dock.window.hwnd)
+                        {
+                            reassert_topmost_hwnds.push(dock.window.hwnd);
+                        }
+                    }
+                    if let Some(tray) = app.tray.as_mut() {
+                        let prev_hidden = tray.ui.auto_hidden;
+                        if prev_hidden != hidden {
+                            tray.ui.set_auto_hidden(hidden);
+                            tray.dirty = true;
+                        }
+                        if !menu_active_now
+                            && !system::dock::is_tray_overflow_visible()
+                            && (prev_hidden != hidden
+                                || system::dock::is_hwnd_behind_foreground(tray.window.hwnd, cur_fg))
+                            && !reassert_topmost_hwnds.contains(&tray.window.hwnd)
+                        {
+                            reassert_topmost_hwnds.push(tray.window.hwnd);
+                        }
+                    }
+                }
+
+                let theme_progress = app.island_state.theme_spring.current;
+                let dock_cfg_ref = &app.dock_config;
+                if let Some(dock) = app.dock.as_mut() {
+                    let step_moved = dock.ui.step_physics(dt, dock_cfg_ref);
+                    dock_is_kinetic = step_moved || dock.ui.is_kinetic();
+                    let should_render_dock =
+                        dock_is_kinetic || dock.dirty || (is_theme_moving && !dock.was_hidden);
+                    if should_render_dock {
+                        let has_gpu = dock.window.has_gpu_backdrop();
+                        let out = dock.ui.render_frame(
+                            &mut dock.pixel_buffer,
+                            &mut app.dock_icons,
+                            &app.text_renderer,
+                            dock_cfg_ref,
+                            dock.window.win_x,
+                            dock.window.win_y,
+                            has_gpu,
+                            theme_progress,
+                            dock_is_kinetic,
+                        );
+                        dock.was_hidden = dock.ui.was_hidden_last_frame;
+                        if let Some((l, t, r, b)) = out.hit_rgn {
+                            DOCK_HIT_MIN_X.store(l, Ordering::Relaxed);
+                            DOCK_HIT_MAX_X.store(r, Ordering::Relaxed);
+                            DOCK_HIT_MIN_Y.store(t, Ordering::Relaxed);
+                            DOCK_HIT_MAX_Y.store(b, Ordering::Relaxed);
+                        } else {
+                            DOCK_HIT_MIN_X.store(0, Ordering::Relaxed);
+                            DOCK_HIT_MAX_X.store(0, Ordering::Relaxed);
+                            DOCK_HIT_MIN_Y.store(0, Ordering::Relaxed);
+                            DOCK_HIT_MAX_Y.store(0, Ordering::Relaxed);
+                        }
+                        if has_gpu {
+                            dock.window.update_gpu_backdrop_shapes_with_rgn(
+                                out.main_clip,
+                                None,
+                                out.target_clip,
+                                out.is_animating_geom,
+                                Some(out.hit_rgn),
+                            );
+                        }
+                        dock.window
+                            .update_layered_surface(&dock.pixel_buffer.data, out.dirty_rect);
+                        dock.dirty = false;
+                    }
+                }
+
+                if menu_active_now
+                    || app
+                        .dock
+                        .as_ref()
+                        .map(|d| d.ui.dragging_index.is_some() || d.ui.reveal_spring.current <= 0.25)
+                        .unwrap_or(true)
+                {
+                    app.dock_switcher_pending = None;
+                    app.dock_switcher_close_deadline = None;
+                    if ui::dock_switcher::is_open() {
+                        switcher_cmd = SwitcherTickCmd::Close;
+                    }
+                } else if let Some((idx, start)) = app.dock_switcher_pending {
+                    let valid_hover = app
+                        .dock
+                        .as_ref()
+                        .map(|d| {
+                            d.ui.hovered_target == Some(ui::DockHitTarget::App(idx))
+                                && d.ui
+                                    .items
+                                    .get(idx)
+                                    .map(|it| it.windows.len() >= 2)
+                                    .unwrap_or(false)
+                        })
+                        .unwrap_or(false);
+                    if !valid_hover {
+                        app.dock_switcher_pending = None;
+                    } else if now.duration_since(start) >= std::time::Duration::from_millis(180) {
+                        app.dock_switcher_pending = None;
+                        let shared_gpu = app.window.shared_gpu_context();
+                        let text_renderer = Arc::clone(&app.text_renderer);
+                        let mut found_spec = None;
+                        if let Some(dock) = app.dock.as_mut() {
+                            if let Some(item) = dock.ui.items.get(idx) {
+                                if let Some((ax, ay)) = dock.ui.hovered_slot_anchor_screen(
+                                    dock.window.win_x,
+                                    dock.window.win_y,
+                                    idx,
+                                ) {
+                                    found_spec = Some((
+                                        item.id.clone(),
+                                        item.label.clone(),
+                                        ax,
+                                        ay,
+                                        item.windows.clone(),
+                                        item.icon_key.clone(),
+                                    ));
+                                    dock.dirty = true;
+                                }
+                            }
+                        }
+                        if let Some((item_id, app_label, ax, ay, windows, icon_key)) = found_spec {
+                            switcher_cmd = SwitcherTickCmd::OpenOrUpdate {
+                                item_id,
+                                app_label,
+                                anchor_cx: ax,
+                                anchor_bottom_y: ay,
+                                windows,
+                                app_icon: app.dock_icons.get_cached(&icon_key),
+                                scale_pref,
+                                theme_progress,
+                                shared_gpu,
+                                text_renderer,
+                            };
+                        }
+                    }
+                } else if let Some(dl) = app.dock_switcher_close_deadline {
+                    if now >= dl {
+                        app.dock_switcher_close_deadline = None;
+                        switcher_cmd = SwitcherTickCmd::Close;
+                    }
+                } else if items_changed {
+                    if let Some(open_id) = ui::dock_switcher::open_for_item_id() {
+                        let shared_gpu = app.window.shared_gpu_context();
+                        let text_renderer = Arc::clone(&app.text_renderer);
+                        let mut refresh_spec = None;
+                        let mut should_close = false;
+                        if let Some(dock) = app.dock.as_ref() {
+                            if let Some((idx, item)) = dock
+                                .ui
+                                .items
+                                .iter()
+                                .enumerate()
+                                .find(|(_, it)| it.id == open_id)
+                            {
+                                if item.windows.len() >= 2 {
+                                    if let Some((ax, ay)) = dock.ui.hovered_slot_anchor_screen(
+                                        dock.window.win_x,
+                                        dock.window.win_y,
+                                        idx,
+                                    ) {
+                                        refresh_spec = Some((
+                                            item.id.clone(),
+                                            item.label.clone(),
+                                            ax,
+                                            ay,
+                                            item.windows.clone(),
+                                            item.icon_key.clone(),
+                                        ));
+                                    }
+                                } else {
+                                    should_close = true;
+                                }
+                            } else {
+                                should_close = true;
+                            }
+                        }
+                        if should_close {
+                            switcher_cmd = SwitcherTickCmd::Close;
+                        } else if let Some((item_id, app_label, ax, ay, windows, icon_key)) =
+                            refresh_spec
+                        {
+                            switcher_cmd = SwitcherTickCmd::OpenOrUpdate {
+                                item_id,
+                                app_label,
+                                anchor_cx: ax,
+                                anchor_bottom_y: ay,
+                                windows,
+                                app_icon: app.dock_icons.get_cached(&icon_key),
+                                scale_pref,
+                                theme_progress,
+                                shared_gpu,
+                                text_renderer,
+                            };
+                        }
+                    }
+                }
+
+                let tray_telemetry = ui::TrayTelemetry {
+                    network: app.tray_network,
+                    volume_level: app.island_state.volume_level,
+                    is_muted: app.island_state.is_muted,
+                    battery_percent: app.island_state.battery_percent,
+                    is_charging: app.island_state.is_charging,
+                    is_energy_saver: app.island_state.is_energy_saver,
+                    has_battery: app.tray_has_battery,
+                    unread_notifications: app.tray_unread_notifications,
+                    use_24h: app.dock_config.tray_use_24h,
+                };
+                let tray_shots = app.dock_config.show_in_screenshots;
+                if let Some(tray) = app.tray.as_mut() {
+                    let step_moved = tray.ui.step_physics(dt);
+                    tray_is_kinetic = step_moved || tray.ui.is_kinetic();
+                    let should_render_tray =
+                        tray_is_kinetic || tray.dirty || (is_theme_moving && !tray.was_hidden);
+                    if should_render_tray {
+                        let has_gpu = tray.window.has_gpu_backdrop();
+                        let (time_str, date_str) =
+                            ui::tray_ui::current_local_clock_strings(tray_telemetry.use_24h);
+                        let out = tray.ui.render_frame(
+                            &mut tray.pixel_buffer,
+                            &app.text_renderer,
+                            &tray_telemetry,
+                            time_str,
+                            date_str,
+                            tray.window.win_x,
+                            tray.window.win_y,
+                            has_gpu,
+                            tray_shots,
+                            theme_progress,
+                            tray_is_kinetic,
+                        );
+                        tray.was_hidden = tray.ui.was_hidden_last_frame;
+                        if let Some((l, t, r, b)) = out.hit_rgn {
+                            TRAY_HIT_MIN_X.store(l, Ordering::Relaxed);
+                            TRAY_HIT_MAX_X.store(r, Ordering::Relaxed);
+                            TRAY_HIT_MIN_Y.store(t, Ordering::Relaxed);
+                            TRAY_HIT_MAX_Y.store(b, Ordering::Relaxed);
+                        } else {
+                            TRAY_HIT_MIN_X.store(0, Ordering::Relaxed);
+                            TRAY_HIT_MAX_X.store(0, Ordering::Relaxed);
+                            TRAY_HIT_MIN_Y.store(0, Ordering::Relaxed);
+                            TRAY_HIT_MAX_Y.store(0, Ordering::Relaxed);
+                        }
+                        if has_gpu {
+                            tray.window.update_gpu_backdrop_shapes_with_rgn(
+                                out.main_clip,
+                                None,
+                                out.target_clip,
+                                out.is_animating_geom,
+                                Some(out.hit_rgn),
+                            );
+                        }
+                        tray.window
+                            .update_layered_surface(&tray.pixel_buffer.data, out.dirty_rect);
+                        tray.dirty = false;
+                    }
+                }
+            }
+
+            let any_kinetic = is_kinetic || dock_is_kinetic || tray_is_kinetic;
+            if !any_kinetic {
+                HIGH_FPS_ACTIVE.store(false, Ordering::Release);
+                app.is_animating = false;
+                let any_dirty_pending = app.dirty_frame
+                    || app.dock.as_ref().map(|d| d.dirty).unwrap_or(false)
+                    || app.tray.as_ref().map(|t| t.dirty).unwrap_or(false);
+                let next_interval = if any_dirty_pending {
+                    16
+                } else if app.window.has_gpu_backdrop() {
+                    ambient_timer_ms.unwrap_or(if is_open_or_hovered { 250 } else { 1000 })
+                } else if let Some(amb) = ambient_timer_ms {
+                    amb.min(if is_open_or_hovered { 66 } else { 120 })
+                } else if is_open_or_hovered {
+                    33
+                } else {
+                    120
+                };
+                set_app_timer(hwnd, app, next_interval);
+                if app.settled_since.is_none() {
+                    app.settled_since = Some(now);
+                } else if let Some(settled_time) = app.settled_since {
+                    let settled_for = now - settled_time;
+                    let idle_trim = ambient_timer_ms.is_none()
+                        && settled_for >= std::time::Duration::from_millis(500);
+                    let closed_trim = matches!(app.island_state.mode, IslandMode::Closed)
+                        && settled_for >= std::time::Duration::from_millis(1500);
+                    if !app.gpu_trimmed && (idle_trim || closed_trim) {
+                        if idle_trim {
+                            app.window.release_staging_and_trim();
+                            if let Some(dock) = app.dock.as_mut() {
+                                dock.window.release_staging_and_trim();
+                            }
+                            if let Some(tray) = app.tray.as_mut() {
+                                tray.window.release_staging_and_trim();
+                            }
+                        } else {
+                            app.window.trim_gpu_memory();
+                            if let Some(dock) = &app.dock {
+                                dock.window.trim_gpu_memory();
+                            }
+                            if let Some(tray) = &app.tray {
+                                tray.window.trim_gpu_memory();
+                            }
+                        }
+                        trim_working_set();
+                        app.gpu_trimmed = true;
+                    }
+                }
+            } else {
+                app.settled_since = None;
+                let target_hz = if is_kinetic {
+                    app.monitor_hz.max(60)
+                } else {
+                    app.dock
+                        .as_ref()
+                        .map(|d| d.monitor_hz.min(60))
+                        .or_else(|| app.tray.as_ref().map(|t| t.monitor_hz.min(60)))
+                        .unwrap_or(60)
+                };
+                HIGH_FPS_HZ.store(target_hz, Ordering::Relaxed);
+                HIGH_FPS_ACTIVE.store(true, Ordering::Release);
+                let timer_ms = if menu_active_now {
+                    10
+                } else if in_modal_shelf_drag {
+                    16
+                } else {
+                    250
+                };
+                set_app_timer(hwnd, app, timer_ms);
+            }
+            drop(lock);
+            match switcher_cmd {
+                SwitcherTickCmd::None => {}
+                SwitcherTickCmd::Close => {
+                    ui::dock_switcher::close();
+                }
+                SwitcherTickCmd::OpenOrUpdate {
+                    item_id,
+                    app_label,
+                    anchor_cx,
+                    anchor_bottom_y,
+                    windows,
+                    app_icon,
+                    scale_pref,
+                    theme_progress,
+                    shared_gpu,
+                    text_renderer,
+                } => {
+                    ui::dock_switcher::open_or_update_with_assets(
+                        hwnd,
+                        item_id,
+                        app_label,
+                        anchor_cx,
+                        anchor_bottom_y,
+                        windows,
+                        app_icon,
+                        scale_pref,
+                        theme_progress,
+                        shared_gpu,
+                        text_renderer,
+                    );
+                }
+            }
+            if !menu_active_now {
+                for thwnd in reassert_topmost_hwnds {
+                    unsafe {
+                        let _ = SetWindowPos(
+                            thwnd,
+                            HWND_TOPMOST,
+                            0,
+                            0,
+                            0,
+                            0,
+                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                        );
+                    }
+                }
+            }
+            if enforce_taskbars_on_sync {
+                system::dock::enforce_hidden_taskbar_if_enabled();
+            }
+        }
+    }
+}
+
 pub unsafe extern "system" fn window_proc(
     hwnd: HWND,
     msg: u32,
@@ -858,8 +3987,13 @@ pub unsafe extern "system" fn window_proc(
     let shell_msg = SHELL_HOOK_MSG.load(Ordering::Relaxed);
     if shell_msg != 0 && msg == shell_msg {
         let code = wparam.0 as u32;
-        // HSHELL_WINDOWACTIVATED (4) | HSHELL_RUDEAPPACTIVATED (0x8004) | HSHELL_WINDOWCREATED (1) | HSHELL_WINDOWDESTROYED (2)
-        if code == 4 || code == 0x8004 || code == 1 || code == 2 {
+        // HSHELL_WINDOWACTIVATED (4) | HSHELL_RUDEAPPACTIVATED (0x8004) | HSHELL_WINDOWCREATED (1) | HSHELL_WINDOWDESTROYED (2) | HSHELL_REDRAW (6)
+        if code == 4 || code == 0x8004 || code == 1 || code == 2 || code == 6 {
+            let mut dock_hwnd_opt: Option<HWND> = None;
+            let mut tray_hwnd_opt: Option<HWND> = None;
+            let mut island_mon_relocate: Option<system::MonitorInfo> = None;
+            let mut dock_mon_relocate: Option<system::MonitorInfo> = None;
+            let mut close_switcher_on_fg = false;
             // Re-assert topmost Z-order so Dynamic Island is never pushed behind newly active windows (unless context menu is active)
             if !IS_MENU_ACTIVE.load(Ordering::Relaxed) {
                 unsafe {
@@ -879,27 +4013,65 @@ pub unsafe extern "system" fn window_proc(
             }
             if let Ok(mut lock) = APP.lock() {
                 if let Some(app) = lock.as_mut() {
+                    if let Some(ref dock) = app.dock {
+                        dock_hwnd_opt = Some(dock.window.hwnd);
+                        app.dock_needs_item_sync = true;
+                    }
+                    if let Some(ref tray) = app.tray {
+                        tray_hwnd_opt = Some(tray.window.hwnd);
+                        app.dock_needs_item_sync = true;
+                    }
                     let cur_fg = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
                     if cur_fg != app.last_foreground_hwnd {
                         app.last_foreground_hwnd = cur_fg;
+                        if ui::dock_switcher::is_open() && !ui::dock_switcher::is_pointer_inside() {
+                            close_switcher_on_fg = true;
+                            app.dock_switcher_pending = None;
+                            app.dock_switcher_close_deadline = None;
+                        }
 
-                        // In FollowCursor mode: if user focused an app on another monitor, relocate island immediately
+                        // In FollowCursor mode: if user focused an app on another monitor, relocate island & dock immediately
                         if app.display_manager.target == DisplayTarget::FollowCursor {
                             let mut cursor_pt = POINT::default();
                             let _ = unsafe { GetCursorPos(&mut cursor_pt) };
-                            if let Some(rect) = app.display_manager.get_target_rect(Some(cursor_pt)) {
-                                let monitor_w = rect.right - rect.left;
-                                let target_x = rect.left + (monitor_w - CANVAS_W as i32) / 2;
-                                let target_y = rect.top;
-                                app.window.move_to(target_x, target_y);
+                            if let Some(mon) = app.display_manager.get_target_monitor(Some(cursor_pt)) {
+                                island_mon_relocate = Some(mon.clone());
+                                dock_mon_relocate = Some(mon);
                             }
                         }
 
-                        app.backdrop.capture(app.window.win_x, app.window.win_y);
-                        app.last_backdrop_capture = Instant::now();
+                        refresh_monitor_hz(hwnd, app);
+                        capture_backdrop_for_mode(app);
+                        wake_animation(hwnd, app);
+                    } else if app.dock.is_some() || app.tray.is_some() {
                         wake_animation(hwnd, app);
                     }
                 }
+            }
+            if close_switcher_on_fg {
+                ui::dock_switcher::close();
+            }
+            if let Some(mon) = island_mon_relocate {
+                relocate_and_scale_island(hwnd, &mon);
+            }
+            if !IS_MENU_ACTIVE.load(Ordering::Relaxed) && !system::dock::is_tray_overflow_visible()
+            {
+                for thwnd in [dock_hwnd_opt, tray_hwnd_opt].into_iter().flatten() {
+                    unsafe {
+                        let _ = SetWindowPos(
+                            thwnd,
+                            HWND_TOPMOST,
+                            0,
+                            0,
+                            0,
+                            0,
+                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                        );
+                    }
+                }
+            }
+            if let Some(mon) = dock_mon_relocate {
+                relocate_dock_for_monitor(hwnd, &mon);
             }
         }
         return LRESULT(0);
@@ -1010,8 +4182,13 @@ pub unsafe extern "system" fn window_proc(
         }
 
         WM_LBUTTONDOWN => {
-            let cx = (lparam.0 & 0xFFFF) as i16 as f32;
-            let cy = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+            if ui::glass_menu::is_open() {
+                ui::glass_menu::close_active_menu();
+                IS_MENU_ACTIVE.store(false, Ordering::Relaxed);
+            }
+            let s = ISLAND_DPI_SCALE_X100.load(Ordering::Relaxed) as f32 / 100.0;
+            let cx = ((lparam.0 & 0xFFFF) as i16 as f32) / s;
+            let cy = (((lparam.0 >> 16) & 0xFFFF) as i16 as f32) / s;
 
             if let Ok(mut lock) = APP.lock() {
                 if let Some(app) = lock.as_mut() {
@@ -1105,9 +4282,21 @@ pub unsafe extern "system" fn window_proc(
             LRESULT(0)
         }
 
+        WM_CAPTURECHANGED => {
+            if let Ok(mut lock) = APP.try_lock() {
+                if let Some(app) = lock.as_mut() {
+                    app.island_state.pending_shelf_drag = None;
+                    app.island_state.is_dragging_slider = false;
+                    app.island_state.is_color_picker_active = false;
+                }
+            }
+            LRESULT(0)
+        }
+
         WM_MOUSEMOVE => {
-            let cx = (lparam.0 & 0xFFFF) as i16 as f32;
-            let cy = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+            let s = ISLAND_DPI_SCALE_X100.load(Ordering::Relaxed) as f32 / 100.0;
+            let cx = ((lparam.0 & 0xFFFF) as i16 as f32) / s;
+            let cy = (((lparam.0 >> 16) & 0xFFFF) as i16 as f32) / s;
 
             // Non-blocking try_lock avoids stalling the OS mouse input thread
             let mut shelf_drag_item: Option<system::shelf::ShelfItem> = None;
@@ -1121,8 +4310,13 @@ pub unsafe extern "system" fn window_proc(
                             unsafe {
                                 let _ = ReleaseCapture();
                             }
-                            if let Some(item) = app.island_state.shelf.items.get(idx) {
-                                shelf_drag_item = Some(item.clone());
+                            if let Some(item) = app.island_state.shelf.items.get(idx).cloned() {
+                                app.island_state.dragging_shelf_index = Some(idx);
+                                app.island_state.shelf_drag_out_spring.snap_to(0.0);
+                                app.island_state.shelf_drag_out_spring.set_target(1.0);
+                                wake_animation(hwnd, app);
+                                set_app_timer(hwnd, app, 16);
+                                shelf_drag_item = Some(item);
                             }
                         }
                     }
@@ -1140,6 +4334,7 @@ pub unsafe extern "system" fn window_proc(
                             app.island_state.drag_seek_secs = Some(seek_secs);
                             wake_animation(hwnd, app);
                         } else if !app.island_state.is_hovered {
+                            app.last_hover_cursor = Some((cx, cy));
                             app.island_state.on_mouse_enter();
                             wake_animation(hwnd, app);
 
@@ -1152,18 +4347,52 @@ pub unsafe extern "system" fn window_proc(
                             unsafe {
                                 let _ = TrackMouseEvent(&mut tme);
                             }
-                        } else if !app.is_animating {
-                            // While hovering, awaken animation if settled for interactive button hover highlighting
-                            wake_animation(hwnd, app);
+                        } else {
+                            let moved_enough = app
+                                .last_hover_cursor
+                                .map(|(lx, ly)| (cx - lx).abs() >= 1.5 || (cy - ly).abs() >= 1.5)
+                                .unwrap_or(true);
+                            if moved_enough {
+                                app.last_hover_cursor = Some((cx, cy));
+                                if !app.is_animating {
+                                    // While hovering, awaken animation if settled for interactive button hover highlighting
+                                    wake_animation(hwnd, app);
+                                } else {
+                                    app.dirty_frame = true;
+                                    HIGH_FPS_ACTIVE.store(true, Ordering::Release);
+                                }
+                            }
                         }
                     }
                 }
             }
 
             if let Some(item) = shelf_drag_item {
-                system::shelf::start_drag_drop(&item);
-                if let Ok(mut lock) = APP.try_lock() {
+                system::shelf::start_drag_drop(hwnd, &item);
+                let mut cur_pt = POINT::default();
+                let has_pt = unsafe { GetCursorPos(&mut cur_pt) }.is_ok();
+                if has_pt {
+                    unsafe {
+                        let _ = ScreenToClient(hwnd, &mut cur_pt);
+                    }
+                }
+                if let Ok(mut lock) = APP.lock() {
                     if let Some(app) = lock.as_mut() {
+                        app.island_state.dragging_shelf_index = None;
+                        app.island_state.shelf_drag_out_spring.set_target(0.0);
+                        app.island_state.pending_shelf_drag = None;
+                        if has_pt {
+                            let s = app.dpi_scale;
+                            let lx = cur_pt.x as f32 / s;
+                            let ly = cur_pt.y as f32 / s;
+                            let inside = lx >= app.springs.x.current
+                                && lx <= app.springs.x.current + app.springs.width.current
+                                && ly >= 0.0
+                                && ly <= app.springs.y.current + app.springs.height.current + 6.0;
+                            if !inside {
+                                app.island_state.on_mouse_leave();
+                            }
+                        }
                         wake_animation(hwnd, app);
                     }
                 }
@@ -1174,6 +4403,7 @@ pub unsafe extern "system" fn window_proc(
         WM_MOUSELEAVE => {
             if let Ok(mut lock) = APP.lock() {
                 if let Some(app) = lock.as_mut() {
+                    app.last_hover_cursor = None;
                     if !app.island_state.is_dragging_slider && !app.island_state.todo.is_input_active {
                         app.island_state.assistant.is_input_active = false;
                         app.island_state.on_mouse_leave();
@@ -1185,8 +4415,9 @@ pub unsafe extern "system" fn window_proc(
         }
 
         WM_LBUTTONUP => {
-            let cx = (lparam.0 & 0xFFFF) as i16 as f32;
-            let cy = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+            let s = ISLAND_DPI_SCALE_X100.load(Ordering::Relaxed) as f32 / 100.0;
+            let cx = ((lparam.0 & 0xFFFF) as i16 as f32) / s;
+            let cy = (((lparam.0 >> 16) & 0xFFFF) as i16 as f32) / s;
             let mut app_to_activate: Option<String> = None;
             let mut open_screenshot_markup: Option<Option<std::path::PathBuf>> = None;
 
@@ -1214,7 +4445,7 @@ pub unsafe extern "system" fn window_proc(
                             if let Some(mc) = &app.media_ctrl {
                                 mc.seek_to(seek_secs);
                             }
-                            app.island_state.media_info.position_secs = seek_secs;
+                            app.island_state.seek_clock(seek_secs as f64);
                         }
                         wake_animation(hwnd, app);
                         return LRESULT(0);
@@ -1300,8 +4531,7 @@ pub unsafe extern "system" fn window_proc(
                             if let Some(mc) = &app.media_ctrl {
                                 mc.seek_to(new_pos);
                             }
-                            app.island_state.media_info.position_secs = new_pos;
-                            app.island_state.media_progress_accum = 0.0;
+                            app.island_state.seek_clock(new_pos as f64);
                             app.island_state.reset_lyrics_manual_scroll();
                             wake_animation(hwnd, app);
                         }
@@ -1327,8 +4557,7 @@ pub unsafe extern "system" fn window_proc(
                             if let Some(mc) = &app.media_ctrl {
                                 mc.seek_to(secs);
                             }
-                            app.island_state.media_info.position_secs = secs;
-                            app.island_state.media_progress_accum = 0.0;
+                            app.island_state.seek_clock(secs as f64);
                             app.island_state.reset_lyrics_manual_scroll();
                             wake_animation(hwnd, app);
                         }
@@ -1612,6 +4841,14 @@ pub unsafe extern "system" fn window_proc(
             LRESULT(0)
         }
 
+        WM_RBUTTONDOWN => {
+            if ui::glass_menu::is_open() {
+                ui::glass_menu::close_active_menu();
+                IS_MENU_ACTIVE.store(false, Ordering::Relaxed);
+            }
+            LRESULT(0)
+        }
+
         WM_RBUTTONUP => {
             if let Ok(mut lock) = APP.lock() {
                 if let Some(app) = lock.as_mut() {
@@ -1626,283 +4863,177 @@ pub unsafe extern "system" fn window_proc(
                 }
             }
 
-            // Right-click context menu (Modern Fluent Dark Mode)
             let mut pt = POINT::default();
-            unsafe {
-                if GetCursorPos(&mut pt).is_ok() {
-                    if let Ok(hmenu) = CreatePopupMenu() {
-                        let is_expanded = if let Ok(lock) = APP.lock() {
-                            lock.as_ref()
-                                .map(|a| matches!(a.island_state.mode, IslandMode::Expanded(_) | IslandMode::Lyrics))
-                                .unwrap_or(false)
-                        } else {
-                            false
-                        };
+            if unsafe { GetCursorPos(&mut pt) }.is_ok() {
+                let snapshot = if let Ok(lock) = APP.lock() {
+                    lock.as_ref().map(|app| {
+                        (
+                            matches!(
+                                app.island_state.mode,
+                                IslandMode::Expanded(_) | IslandMode::Lyrics
+                            ),
+                            app.display_manager.target,
+                            app.display_manager.monitors.clone(),
+                            app.island_state.shape,
+                            app.dock_config.enabled,
+                            app.dock_config.show_system_tray,
+                            app.dock_config.smart_autohide,
+                            app.dock_config.magnification,
+                            app.dock_config.show_in_screenshots,
+                            app.island_state.glass_theme == ui::GlassTheme::DarkObsidian,
+                            app.island_state.show_resting_lyrics,
+                            app.ui_scale_pref,
+                            app.weather_manager
+                                .as_ref()
+                                .map(|wm| wm.is_manual_location())
+                                .unwrap_or(false),
+                            app.island_state.theme_spring.current,
+                            app.window.shared_gpu_context(),
+                            Arc::clone(&app.text_renderer),
+                        )
+                    })
+                } else {
+                    None
+                };
 
-                        let expand_label = if is_expanded {
-                            windows::core::w!("🏝️  Collapse to Notch")
-                        } else {
-                            windows::core::w!("🏝️  Expand Dynamic Island")
-                        };
-                        let _ = AppendMenuW(hmenu, MF_STRING, 1000, expand_label);
+                if let Some((
+                    is_expanded,
+                    target,
+                    monitors,
+                    cur_shape,
+                    d_on,
+                    d_tray,
+                    d_auto,
+                    d_mag,
+                    d_shots,
+                    is_dark,
+                    show_resting_lyrics,
+                    scale_pref,
+                    is_manual_loc,
+                    theme_progress,
+                    shared_gpu,
+                    text_renderer,
+                )) = snapshot
+                {
+                    use system::display::UiScalePref;
+                    use ui::glass_menu::GlassMenuItem;
+                    let item = |id: u32, label: &str| GlassMenuItem::Action {
+                        id,
+                        label: label.to_string(),
+                        checked: None,
+                        radio: false,
+                    };
+                    let chk = |id: u32, label: &str, active: bool| GlassMenuItem::Action {
+                        id,
+                        label: label.to_string(),
+                        checked: Some(active),
+                        radio: false,
+                    };
+                    let rad = |id: u32, label: &str, active: bool| GlassMenuItem::Action {
+                        id,
+                        label: label.to_string(),
+                        checked: Some(active),
+                        radio: true,
+                    };
 
-                        // Submenu: Switch Page
-                        if let Ok(h_pages) = CreatePopupMenu() {
-                            let _ = AppendMenuW(h_pages, MF_STRING, 1001, windows::core::w!("🎵  Music Player"));
-                            let _ = AppendMenuW(h_pages, MF_STRING, 1029, windows::core::w!("🌤️  Live Weather"));
-                            let _ = AppendMenuW(h_pages, MF_STRING, 1002, windows::core::w!("📁  File Shelf"));
-                            let _ = AppendMenuW(h_pages, MF_STRING, 1028, windows::core::w!("📅  Calendar & Agenda"));
-                            let _ = AppendMenuW(h_pages, MF_STRING, 1003, windows::core::w!("📋  To-Do List"));
-                            let _ = AppendMenuW(h_pages, MF_STRING, 1022, windows::core::w!("🛠️  Quick Tools"));
-                            let _ = AppendMenuW(h_pages, MF_STRING, 1015, windows::core::w!("⏱️  Focus Timer"));
-                            let _ = AppendMenuW(h_pages, MF_STRING, 1034, windows::core::w!("✦  Gemini AI Assistant"));
-                            let _ = AppendMenuW(h_pages, MF_SEPARATOR, 0, None);
-                            let _ = AppendMenuW(h_pages, MF_STRING, 1004, windows::core::w!("💬  Toggle Synced Lyrics"));
-                            let _ = AppendMenuW(hmenu, MF_POPUP, h_pages.0 as usize, windows::core::w!("📄  Switch Page"));
-                        }
+                    let mut display_items = vec![
+                        rad(2000, "Follow Active Cursor", target == DisplayTarget::FollowCursor),
+                        GlassMenuItem::Separator,
+                    ];
+                    for mon in &monitors {
+                        display_items.push(rad(
+                            2000 + mon.index as u32,
+                            &mon.name,
+                            target == DisplayTarget::Specific(mon.index),
+                        ));
+                    }
 
-                        // Submenu: Quick Utilities
-                        if let Ok(h_tools) = CreatePopupMenu() {
-                            let _ = AppendMenuW(h_tools, MF_STRING, 1017, windows::core::w!("✂️  Screen Snip (Snipping Tool)"));
-                            let _ = AppendMenuW(h_tools, MF_STRING, 1016, windows::core::w!("🎯  Pick Screen Color (Eyedropper)"));
-                            let _ = AppendMenuW(h_tools, MF_STRING, 1018, windows::core::w!("🎙️  Toggle Microphone Mute"));
-                            let _ = AppendMenuW(hmenu, MF_POPUP, h_tools.0 as usize, windows::core::w!("⚡  Quick Tools"));
-                        }
+                    let scale_items = vec![
+                        rad(2100, "Auto (Recommended)", scale_pref == UiScalePref::Auto),
+                        GlassMenuItem::Separator,
+                        rad(2101, "100% (Compact)", scale_pref == UiScalePref::Fixed(100)),
+                        rad(2102, "125% (2K Balanced)", scale_pref == UiScalePref::Fixed(125)),
+                        rad(2103, "150% (Large)", scale_pref == UiScalePref::Fixed(150)),
+                        rad(2104, "175%", scale_pref == UiScalePref::Fixed(175)),
+                        rad(2105, "200% (4K Crisp)", scale_pref == UiScalePref::Fixed(200)),
+                    ];
 
-                        // Submenu: Universal Multi-Monitor Target
-                        if let Ok(h_display) = CreatePopupMenu() {
-                            let (target, monitors) = if let Ok(lock) = APP.lock() {
-                                if let Some(app) = lock.as_ref() {
-                                    (app.display_manager.target, app.display_manager.monitors.clone())
-                                } else {
-                                    (DisplayTarget::FollowCursor, Vec::new())
-                                }
+                    let mut items = vec![
+                        item(
+                            1000,
+                            if is_expanded {
+                                "Collapse to Notch"
                             } else {
-                                (DisplayTarget::FollowCursor, Vec::new())
-                            };
-
-                            let is_follow = target == DisplayTarget::FollowCursor;
-                            let follow_str = if is_follow { "●  Follow Active Cursor" } else { "    Follow Active Cursor" };
-                            let follow_w: Vec<u16> = follow_str.encode_utf16().chain(std::iter::once(0)).collect();
-                            let _ = AppendMenuW(h_display, MF_STRING, 2000, windows::core::PCWSTR(follow_w.as_ptr()));
-                            let _ = AppendMenuW(h_display, MF_SEPARATOR, 0, None);
-
-                            for mon in &monitors {
-                                let is_selected = target == DisplayTarget::Specific(mon.index);
-                                let check = if is_selected { "●  " } else { "    " };
-                                let item_str = format!("{}{}", check, mon.name);
-                                let item_w: Vec<u16> = item_str.encode_utf16().chain(std::iter::once(0)).collect();
-                                let _ = AppendMenuW(h_display, MF_STRING, 2000 + mon.index, windows::core::PCWSTR(item_w.as_ptr()));
-                            }
-                            let _ = AppendMenuW(hmenu, MF_POPUP, h_display.0 as usize, windows::core::w!("🖥️  Display Target"));
-                        }
-
-                        // Submenu: Island Shape (Top Notch vs Floating Pill)
-                        if let Ok(h_shape) = CreatePopupMenu() {
-                            let cur_shape = if let Ok(lock) = APP.lock() {
-                                lock.as_ref().map(|a| a.island_state.shape).unwrap_or(ui::IslandShape::FloatingPill)
+                                "Expand Dynamic Island"
+                            },
+                        ),
+                        GlassMenuItem::Submenu {
+                            label: "Display Target".to_string(),
+                            items: display_items,
+                        },
+                        GlassMenuItem::Submenu {
+                            label: "UI Scale".to_string(),
+                            items: scale_items,
+                        },
+                        GlassMenuItem::Submenu {
+                            label: "Island Shape".to_string(),
+                            items: vec![
+                                rad(
+                                    1040,
+                                    "Top Notch (Bezel Attached)",
+                                    cur_shape == ui::IslandShape::TopNotch,
+                                ),
+                                rad(
+                                    1041,
+                                    "Floating Pill (Capsule)",
+                                    cur_shape == ui::IslandShape::FloatingPill,
+                                ),
+                            ],
+                        },
+                        chk(1057, "Resting Live Lyrics", show_resting_lyrics),
+                        GlassMenuItem::Submenu {
+                            label: "Dock (Bottom Bar)".to_string(),
+                            items: vec![
+                                chk(1050, "Show Dock (Bottom Bar)", d_on),
+                                chk(1056, "Show System Tray Island", d_tray),
+                                chk(1051, "Smart Auto-Hide (Maximized Windows)", d_auto),
+                                chk(1052, "Hover Magnification", d_mag),
+                                chk(1055, "Show Dock in Screenshots", d_shots),
+                                GlassMenuItem::Separator,
+                                item(1054, "Re-import Taskbar Pins"),
+                            ],
+                        },
+                        item(
+                            1030,
+                            if is_dark {
+                                "Switch to Light Glass"
                             } else {
-                                ui::IslandShape::FloatingPill
-                            };
-                            let is_notch = cur_shape == ui::IslandShape::TopNotch;
-                            let notch_str = if is_notch { "●  Top Notch (Bezel Attached)" } else { "    Top Notch (Bezel Attached)" };
-                            let notch_w: Vec<u16> = notch_str.encode_utf16().chain(std::iter::once(0)).collect();
-                            let _ = AppendMenuW(h_shape, MF_STRING, 1040, windows::core::PCWSTR(notch_w.as_ptr()));
+                                "Switch to Dark Obsidian"
+                            },
+                        ),
+                        item(1032, "Save Screenshot (PNG)"),
+                        item(1033, "Refresh Weather Data"),
+                    ];
+                    if is_manual_loc {
+                        items.push(item(1035, "Use Auto Weather Location"));
+                    }
+                    items.push(GlassMenuItem::Separator);
+                    items.push(item(1031, "GitHub Repository"));
+                    items.push(GlassMenuItem::Separator);
+                    items.push(item(1099, "Exit NotDynamicIsland"));
 
-                            let is_pill = cur_shape == ui::IslandShape::FloatingPill;
-                            let pill_str = if is_pill { "●  Floating Pill (Capsule)" } else { "    Floating Pill (Capsule)" };
-                            let pill_w: Vec<u16> = pill_str.encode_utf16().chain(std::iter::once(0)).collect();
-                            let _ = AppendMenuW(h_shape, MF_STRING, 1041, windows::core::PCWSTR(pill_w.as_ptr()));
-
-                            let _ = AppendMenuW(hmenu, MF_POPUP, h_shape.0 as usize, windows::core::w!("🎛️  Island Shape"));
-                        }
-
-                        // Theme Switcher & Weather Location Status
-                        let (is_dark, is_manual_loc) = if let Ok(lock) = APP.lock() {
-                            lock.as_ref()
-                                .map(|a| {
-                                    (
-                                        a.island_state.glass_theme == ui::GlassTheme::DarkObsidian,
-                                        a.weather_manager
-                                            .as_ref()
-                                            .map(|wm| wm.is_manual_location())
-                                            .unwrap_or(false),
-                                    )
-                                })
-                                .unwrap_or((false, false))
-                        } else {
-                            (false, false)
-                        };
-                        let theme_label = if is_dark {
-                            windows::core::w!("☀️  Switch to Light Glass")
-                        } else {
-                            windows::core::w!("🌙  Switch to Dark Obsidian")
-                        };
-                        let _ = AppendMenuW(hmenu, MF_STRING, 1030, theme_label);
-                        let _ = AppendMenuW(hmenu, MF_STRING, 1032, windows::core::w!("📸  Save Screenshot (PNG)"));
-                        let _ = AppendMenuW(hmenu, MF_STRING, 1033, windows::core::w!("🌤️  Refresh Weather Data"));
-                        if is_manual_loc {
-                            let _ = AppendMenuW(hmenu, MF_STRING, 1035, windows::core::w!("📍  Use Auto Weather Location"));
-                        }
-
-                        let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, None);
-                        let _ = AppendMenuW(hmenu, MF_STRING, 1031, windows::core::w!("🌐  GitHub Repository"));
-                        let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, None);
-                        let _ = AppendMenuW(hmenu, MF_STRING, 1099, windows::core::w!("❌  Exit NotDynamicIsland"));
-
-                        let _ = SetForegroundWindow(hwnd);
-                        IS_MENU_ACTIVE.store(true, Ordering::Relaxed);
-                        let cmd = TrackPopupMenu(
-                            hmenu,
-                            TPM_RETURNCMD | TPM_RIGHTBUTTON,
-                            pt.x,
-                            pt.y,
-                            0,
-                            hwnd,
-                            None,
-                        );
+                    IS_MENU_ACTIVE.store(true, Ordering::Relaxed);
+                    if !ui::glass_menu::open_context_menu_with_pref(
+                        hwnd,
+                        pt,
+                        items,
+                        ui::glass_menu::GlassMenuOrigin::Island,
+                        theme_progress,
+                        scale_pref,
+                        shared_gpu,
+                        text_renderer,
+                    ) {
                         IS_MENU_ACTIVE.store(false, Ordering::Relaxed);
-                        let _ = DestroyMenu(hmenu);
-
-                        if cmd.0 == 1099 {
-                            let _ = DestroyWindow(hwnd);
-                        } else if cmd.0 == 1031 {
-                            // Non-blocking browser launch detached from the UI thread and outside of APP lock
-                            std::thread::spawn(|| {
-                                let _ = windows::Win32::UI::Shell::ShellExecuteW(
-                                    windows::Win32::Foundation::HWND::default(),
-                                    windows::core::w!("open"),
-                                    windows::core::w!("https://github.com/Sarashinaa/NotDynamicIsland"),
-                                    None,
-                                    None,
-                                    SW_SHOWNORMAL,
-                                );
-                            });
-                        } else if cmd.0 != 0 {
-                            if let Ok(mut lock) = APP.lock() {
-                                if let Some(app) = lock.as_mut() {
-                                    match cmd.0 {
-                                        1000 => {
-                                            if matches!(app.island_state.mode, IslandMode::Expanded(_) | IslandMode::Lyrics) {
-                                                app.island_state.mode = IslandMode::Closed;
-                                            } else {
-                                                app.island_state.mode = IslandMode::Expanded(app.island_state.active_page);
-                                            }
-                                        }
-                                        1001 => app.island_state.select_page(ExpandedPage::Music),
-                                        1029 => {
-                                            if app.island_state.weather.is_stale() {
-                                                if let Some(wm) = &app.weather_manager {
-                                                    wm.trigger_refresh();
-                                                }
-                                            }
-                                            app.island_state.select_page(ExpandedPage::Weather);
-                                        }
-                                        1002 => app.island_state.select_page(ExpandedPage::Shelf),
-                                        1028 => app.island_state.select_page(ExpandedPage::Calendar),
-                                        1003 => app.island_state.select_page(ExpandedPage::ToDo),
-                                        1022 => app.island_state.select_page(ExpandedPage::Tools),
-                                        1015 => app.island_state.select_page(ExpandedPage::Timer),
-                                        1034 => app.island_state.select_page(ExpandedPage::Assistant),
-                                        1004 => app.island_state.toggle_lyrics(),
-                                        1016 => {
-                                            app.island_state.is_color_picker_active = true;
-                                            let _ = SetCapture(hwnd);
-                                            app.island_state.show_banner(
-                                                "Eyedropper".to_string(),
-                                                "Color Picker Active".to_string(),
-                                                "Click anywhere on screen to copy hex color".to_string(),
-                                            );
-                                        }
-                                        1017 => {
-                                            system::snip::trigger_screen_snip();
-                                        }
-                                        1018 => {
-                                            if let Some(muted) = system::privacy::toggle_default_mic_mute() {
-                                                app.island_state.privacy.mic_muted = muted;
-                                            }
-                                        }
-                                        1030 => {
-                                            app.island_state.toggle_glass_theme();
-                                        }
-                                        1032 => {
-                                            let pixels = app.pixel_buffer.data.clone();
-                                            let w = app.pixel_buffer.width;
-                                            let h = app.pixel_buffer.height;
-                                            let hwnd_val = hwnd.0 as usize;
-                                            std::thread::spawn(move || {
-                                                if let Some(path) = system::screenshot::save_island_screenshot(&pixels, w, h) {
-                                                    system::shelf::enqueue_shelf_image_file(
-                                                        HWND(hwnd_val as *mut _),
-                                                        path,
-                                                        false,
-                                                    );
-                                                }
-                                            });
-                                        }
-                                        1033 => {
-                                            if let Some(wm) = &app.weather_manager {
-                                                wm.trigger_refresh();
-                                                app.island_state.show_banner(
-                                                    "Weather".to_string(),
-                                                    "Refreshing Weather".to_string(),
-                                                    "Fetching live forecast for current location...".to_string(),
-                                                );
-                                            }
-                                        }
-                                        1035 => {
-                                            if let Some(wm) = &app.weather_manager {
-                                                wm.clear_manual_location();
-                                                app.island_state.show_banner(
-                                                    "Weather".to_string(),
-                                                    "Auto Location Enabled".to_string(),
-                                                    "Detecting weather for current location...".to_string(),
-                                                );
-                                            }
-                                        }
-                                        1040 => {
-                                            app.island_state.set_shape(ui::IslandShape::TopNotch);
-                                            app.settled_since = None;
-                                            wake_animation(hwnd, app);
-                                        }
-                                        1041 => {
-                                            app.island_state.set_shape(ui::IslandShape::FloatingPill);
-                                            app.settled_since = None;
-                                            wake_animation(hwnd, app);
-                                        }
-                                        2000 => {
-                                            app.display_manager.set_target(DisplayTarget::FollowCursor);
-                                            update_display_hook(hwnd, true);
-                                            let mut cursor_pt = POINT::default();
-                                            let _ = GetCursorPos(&mut cursor_pt);
-                                            if let Some(rect) = app.display_manager.get_target_rect(Some(cursor_pt)) {
-                                                let monitor_w = rect.right - rect.left;
-                                                let target_x = rect.left + (monitor_w - CANVAS_W as i32) / 2;
-                                                let target_y = rect.top;
-                                                app.window.move_to(target_x, target_y);
-                                                app.backdrop.capture(target_x, target_y);
-                                                app.last_backdrop_capture = Instant::now();
-                                            }
-                                        }
-                                        val if val > 2000 && val <= 2099 => {
-                                            let target_idx = (val - 2000) as usize;
-                                            app.display_manager.set_target(DisplayTarget::Specific(target_idx));
-                                            update_display_hook(hwnd, false);
-                                            if let Some(rect) = app.display_manager.get_target_rect(None) {
-                                                let monitor_w = rect.right - rect.left;
-                                                let target_x = rect.left + (monitor_w - CANVAS_W as i32) / 2;
-                                                let target_y = rect.top;
-                                                app.window.move_to(target_x, target_y);
-                                                app.backdrop.capture(target_x, target_y);
-                                                app.last_backdrop_capture = Instant::now();
-                                            }
-                                        }
-                                        _ => {}
-                                    }
-                                    wake_animation(hwnd, app);
-                                }
-                            }
-                        }
                     }
                 }
             }
@@ -1924,7 +5055,9 @@ pub unsafe extern "system" fn window_proc(
                         if let Some(file) = system::shelf::ShelfFile::from_path(path) {
                             if let Ok(mut lock) = APP.lock() {
                                 if let Some(app) = lock.as_mut() {
-                                    app.island_state.shelf.add(file);
+                                    app.island_state.shelf.add(file.with_enter_anim());
+                                    app.island_state.shelf_drop_flash_spring.snap_to(0.0);
+                                    app.island_state.shelf_drop_flash_spring.set_target(1.0);
                                     app.island_state.select_page(ExpandedPage::Shelf);
                                     added_any = true;
                                 }
@@ -2210,11 +5343,12 @@ pub unsafe extern "system" fn window_proc(
             }
             if let Ok(mut lock) = APP.lock() {
                 if let Some(app) = lock.as_mut() {
+                    let s = app.dpi_scale;
                     let cur_x = app.springs.x.current;
                     let cur_y = app.springs.y.current;
                     let cur_w = app.springs.width.current;
-                    let mouse_x = pt.x as f32;
-                    let mouse_y = pt.y as f32;
+                    let mouse_x = pt.x as f32 / s;
+                    let mouse_y = pt.y as f32 / s;
 
                     macro_rules! do_page_nav {
                         ($delta:expr) => {
@@ -2403,12 +5537,15 @@ pub unsafe extern "system" fn window_proc(
                             unsafe {
                                 let _ = ScreenToClient(hwnd, &mut pt);
                             }
+                            let s = app.dpi_scale;
+                            let lpx = pt.x as f32 / s;
+                            let lpy = pt.y as f32 / s;
                             let cur_x = app.springs.x.current;
                             let cur_y = app.springs.y.current;
                             let cur_w = app.springs.width.current;
                             let cur_h = app.springs.height.current;
                             let min_y = if cur_y > 2.0 { cur_y - 4.0 } else { 0.0 };
-                            let in_island = (pt.x as f32) >= cur_x && (pt.x as f32) <= (cur_x + cur_w) && (pt.y as f32) >= min_y && (pt.y as f32) <= (cur_y + cur_h);
+                            let in_island = lpx >= cur_x && lpx <= (cur_x + cur_w) && lpy >= min_y && lpy <= (cur_y + cur_h);
                             let in_sub = if let Some(sub) = &app.island_state.sub_notification {
                                 let progress = app.island_state.sub_notif_spring.current;
                                 if progress > 0.2 && !sub.is_dismissing {
@@ -2416,7 +5553,7 @@ pub unsafe extern "system" fn window_proc(
                                     let sub_h = 44.0;
                                     let sub_x = (CANVAS_W as f32 - sub_w) * 0.5;
                                     let sub_y = (cur_y + cur_h + 8.0) - (1.0 - progress.min(1.0)) * 18.0;
-                                    (pt.x as f32) >= sub_x - 4.0 && (pt.x as f32) <= sub_x + sub_w + 4.0 && (pt.y as f32) >= sub_y - 4.0 && (pt.y as f32) <= sub_y + sub_h + 4.0
+                                    lpx >= sub_x - 4.0 && lpx <= sub_x + sub_w + 4.0 && lpy >= sub_y - 4.0 && lpy <= sub_y + sub_h + 4.0
                                 } else {
                                     false
                                 }
@@ -2562,6 +5699,9 @@ pub unsafe extern "system" fn window_proc(
             if let Ok(mut lock) = APP.lock() {
                 if let Some(app) = lock.as_mut() {
                     app.island_state.set_volume(level, muted);
+                    if let Some(t) = app.tray.as_mut() {
+                        t.dirty = true;
+                    }
                     wake_animation(hwnd, app);
                 }
             }
@@ -2614,13 +5754,18 @@ pub unsafe extern "system" fn window_proc(
                         if let Some(app) = lock.as_mut() {
                             let changed = app.island_state.battery_percent != status.battery_percent
                                 || app.island_state.is_charging != status.is_charging
-                                || app.island_state.is_energy_saver != status.is_energy_saver;
+                                || app.island_state.is_energy_saver != status.is_energy_saver
+                                || app.tray_has_battery != status.has_battery;
+                            app.tray_has_battery = status.has_battery;
                             if changed {
                                 app.island_state.set_power_status(
                                     status.is_charging,
                                     status.is_energy_saver,
                                     status.battery_percent,
                                 );
+                                if let Some(t) = app.tray.as_mut() {
+                                    t.dirty = true;
+                                }
                                 wake_animation(hwnd, app);
                             }
                         }
@@ -2632,13 +5777,18 @@ pub unsafe extern "system" fn window_proc(
                     if let Some(app) = lock.as_mut() {
                         let changed = app.island_state.battery_percent != status.battery_percent
                             || app.island_state.is_charging != status.is_charging
-                            || app.island_state.is_energy_saver != status.is_energy_saver;
+                            || app.island_state.is_energy_saver != status.is_energy_saver
+                            || app.tray_has_battery != status.has_battery;
+                        app.tray_has_battery = status.has_battery;
                         if changed {
                             app.island_state.set_power_status(
                                 status.is_charging,
                                 status.is_energy_saver,
                                 status.battery_percent,
                             );
+                            if let Some(t) = app.tray.as_mut() {
+                                t.dirty = true;
+                            }
                             wake_animation(hwnd, app);
                         }
 
@@ -2662,13 +5812,18 @@ pub unsafe extern "system" fn window_proc(
                 if let Some(app) = lock.as_mut() {
                     let changed = app.island_state.battery_percent != status.battery_percent
                         || app.island_state.is_charging != status.is_charging
-                        || app.island_state.is_energy_saver != status.is_energy_saver;
+                        || app.island_state.is_energy_saver != status.is_energy_saver
+                        || app.tray_has_battery != status.has_battery;
+                    app.tray_has_battery = status.has_battery;
                     if changed {
                         app.island_state.set_power_status(
                             status.is_charging,
                             status.is_energy_saver,
                             status.battery_percent,
                         );
+                        if let Some(t) = app.tray.as_mut() {
+                            t.dirty = true;
+                        }
                         wake_animation(hwnd, app);
                     }
                 }
@@ -2694,6 +5849,12 @@ pub unsafe extern "system" fn window_proc(
                 if let Ok(mut lock) = APP.lock() {
                     if let Some(app) = lock.as_mut() {
                         app.island_state.show_banner(payload.app_name, payload.title, payload.message);
+                        if !app.tray_unread_notifications {
+                            app.tray_unread_notifications = true;
+                            if let Some(t) = app.tray.as_mut() {
+                                t.dirty = true;
+                            }
+                        }
                         wake_animation(hwnd, app);
                     }
                 }
@@ -2827,7 +5988,26 @@ pub unsafe extern "system" fn window_proc(
                         app.island_state.calendar.trigger_sync(hwnd);
                     }
                     app.island_state.calendar.update_today();
+                    if let Some(t) = app.tray.as_mut() {
+                        t.dirty = true;
+                    }
                     wake_animation(hwnd, app);
+                }
+            }
+            LRESULT(0)
+        }
+
+        WM_APP_TRAY_NETWORK_CHANGED => {
+            let kind = NetworkConnectionKind::from_u8(wparam.0 as u8);
+            if let Ok(mut lock) = APP.lock() {
+                if let Some(app) = lock.as_mut() {
+                    if app.tray_network != kind {
+                        app.tray_network = kind;
+                        if let Some(t) = app.tray.as_mut() {
+                            t.dirty = true;
+                            wake_dock_animation(hwnd, app);
+                        }
+                    }
                 }
             }
             LRESULT(0)
@@ -2906,7 +6086,7 @@ pub unsafe extern "system" fn window_proc(
                                 } else {
                                     pending.item.name.clone()
                                 };
-                                app.island_state.shelf.add(pending.item);
+                                app.island_state.shelf.add(pending.item.with_enter_anim());
                                 app.island_state.show_clipboard_pulse(preview, 1, ClipboardKind::Screenshot);
                                 wake_animation(hwnd, app);
                             }
@@ -2924,361 +6104,235 @@ pub unsafe extern "system" fn window_proc(
             LRESULT(0)
         }
 
-        WM_APP_DISPLAY_CURSOR_MOVED => {
-            let mut cursor_pt = POINT::default();
-            let _ = unsafe { GetCursorPos(&mut cursor_pt) };
-            let mut move_coords: Option<(i32, i32)> = None;
-
-            if let Ok(mut lock) = APP.lock() {
+        WM_APP_DOCK_SHELL_SYNC => {
+            if wparam.0 == 1 {
+                sync_dock_runtime(hwnd);
+            } else if let Ok(mut lock) = APP.lock() {
                 if let Some(app) = lock.as_mut() {
-                    if app.display_manager.target == DisplayTarget::FollowCursor {
-                        if let Some(rect) = app.display_manager.get_target_rect(Some(cursor_pt)) {
-                            let monitor_w = rect.right - rect.left;
-                            let target_x = rect.left + (monitor_w - CANVAS_W as i32) / 2;
-                            let target_y = rect.top;
-
-                            if app.window.win_x != target_x || app.window.win_y != target_y {
-                                app.window.win_x = target_x;
-                                app.window.win_y = target_y;
-                                move_coords = Some((target_x, target_y));
-                            }
-                        }
-                    }
-                }
-            }
-            clear_transition_pending();
-
-            if let Some((target_x, target_y)) = move_coords {
-                // Relocate window OUTSIDE the lock to prevent re-entrant deadlock with WM_DPICHANGED
-                unsafe {
-                    let _ = windows::Win32::UI::WindowsAndMessaging::SetWindowPos(
-                        hwnd,
-                        windows::Win32::UI::WindowsAndMessaging::HWND_TOPMOST,
-                        target_x,
-                        target_y,
-                        CANVAS_W as i32,
-                        CANVAS_H as i32,
-                        windows::Win32::UI::WindowsAndMessaging::SWP_NOACTIVATE
-                            | windows::Win32::UI::WindowsAndMessaging::SWP_NOSIZE,
-                    );
-                }
-
-                if let Ok(mut lock) = APP.lock() {
-                    if let Some(app) = lock.as_mut() {
-                        app.backdrop.capture(target_x, target_y);
-                        app.last_backdrop_capture = Instant::now();
-                        wake_animation(hwnd, app);
-                    }
-                }
-            }
-            LRESULT(0)
-        }
-
-        windows::Win32::UI::WindowsAndMessaging::WM_DISPLAYCHANGE => {
-            let mut cursor_pt = POINT::default();
-            let _ = unsafe { GetCursorPos(&mut cursor_pt) };
-            let mut move_coords: Option<(i32, i32)> = None;
-
-            if let Ok(mut lock) = APP.try_lock() {
-                if let Some(app) = lock.as_mut() {
-                    app.display_manager.refresh();
-                    if let Some(rect) = app.display_manager.get_target_rect(Some(cursor_pt)) {
-                        let monitor_w = rect.right - rect.left;
-                        let target_x = rect.left + (monitor_w - CANVAS_W as i32) / 2;
-                        let target_y = rect.top;
-                        if app.window.win_x != target_x || app.window.win_y != target_y {
-                            app.window.win_x = target_x;
-                            app.window.win_y = target_y;
-                            move_coords = Some((target_x, target_y));
-                        }
-                    }
-                }
-            }
-
-            if let Some((target_x, target_y)) = move_coords {
-                unsafe {
-                    let _ = windows::Win32::UI::WindowsAndMessaging::SetWindowPos(
-                        hwnd,
-                        windows::Win32::UI::WindowsAndMessaging::HWND_TOPMOST,
-                        target_x,
-                        target_y,
-                        CANVAS_W as i32,
-                        CANVAS_H as i32,
-                        windows::Win32::UI::WindowsAndMessaging::SWP_NOACTIVATE
-                            | windows::Win32::UI::WindowsAndMessaging::SWP_NOSIZE,
-                    );
-                }
-
-                if let Ok(mut lock) = APP.try_lock() {
-                    if let Some(app) = lock.as_mut() {
-                        app.backdrop.capture(target_x, target_y);
-                        app.last_backdrop_capture = Instant::now();
-                        wake_animation(hwnd, app);
-                    }
-                }
-            } else {
-                // Refresh rate or display resolution changed without position change (e.g. 60Hz <-> 180Hz)
-                if let Ok(mut lock) = APP.try_lock() {
-                    if let Some(app) = lock.as_mut() {
-                        app.backdrop.capture(app.window.win_x, app.window.win_y);
-                        app.last_backdrop_capture = Instant::now();
-                        wake_animation(hwnd, app);
-                    }
-                }
-            }
-            LRESULT(0)
-        }
-
-        windows::Win32::UI::WindowsAndMessaging::WM_DPICHANGED => {
-            // Must use try_lock to safely avoid deadlocks when SetWindowPos triggers WM_DPICHANGED synchronously
-            if let Ok(mut lock) = APP.try_lock() {
-                if let Some(app) = lock.as_mut() {
-                    app.backdrop.capture(app.window.win_x, app.window.win_y);
-                    app.last_backdrop_capture = Instant::now();
+                    app.dock_needs_item_sync = true;
                     wake_animation(hwnd, app);
                 }
             }
             LRESULT(0)
         }
 
-        WM_TIMER => {
-            if wparam.0 == TIMER_ANIMATION_ID {
-                if let Ok(mut lock) = APP.lock() {
-                    if let Some(app) = lock.as_mut() {
-                        let now = Instant::now();
-                        let dt = (now - app.last_tick).as_secs_f32().min(0.05);
-                        app.last_tick = now;
-                        app.island_state.anim_time += dt;
+        ui::glass_menu::WM_APP_GLASS_MENU_DISMISS => {
+            ui::glass_menu::close_active_menu();
+            IS_MENU_ACTIVE.store(false, Ordering::Relaxed);
+            if let Ok(mut lock) = APP.lock() {
+                if let Some(app) = lock.as_mut() {
+                    app.last_tick = Instant::now();
+                    wake_animation(hwnd, app);
+                }
+            }
+            LRESULT(0)
+        }
 
-                        // Advance playback slider continuously in real-time while playing
-                        if app.island_state.media_info.is_playing {
-                            app.island_state.media_progress_accum += dt;
-                            if app.island_state.media_progress_accum >= 1.0 {
-                                let full_secs = app.island_state.media_progress_accum.floor() as u32;
-                                app.island_state.media_progress_accum -= full_secs as f32;
-                                if app.island_state.media_info.duration_secs > 0 {
-                                    app.island_state.media_info.position_secs = (app.island_state.media_info.position_secs + full_secs).min(app.island_state.media_info.duration_secs);
-                                }
-                            }
-                        }
+        ui::glass_menu::WM_APP_GLASS_MENU_COMMAND => {
+            let cmd_id = wparam.0 as u32;
+            let origin = ui::glass_menu::take_origin_and_close();
+            IS_MENU_ACTIVE.store(false, Ordering::Relaxed);
+            match origin {
+                Some(ui::glass_menu::GlassMenuOrigin::Island) => {
+                    execute_island_menu_command(hwnd, cmd_id);
+                }
+                Some(ui::glass_menu::GlassMenuOrigin::Dock { clicked_item }) => {
+                    execute_dock_menu_command(hwnd, cmd_id, clicked_item);
+                }
+                Some(ui::glass_menu::GlassMenuOrigin::Tray) => {
+                    execute_tray_menu_command(hwnd, cmd_id);
+                }
+                None => {}
+            }
+            LRESULT(0)
+        }
 
-                        // Advance active call timer if running
-                        if app.island_state.active_call.is_active {
-                            app.island_state.active_call.duration_accum += dt;
-                            if app.island_state.active_call.duration_accum >= 1.0 {
-                                let full_secs = app.island_state.active_call.duration_accum.floor() as u32;
-                                app.island_state.active_call.duration_accum -= full_secs as f32;
-                                app.island_state.active_call.duration_secs += full_secs;
-                            }
-                        }
+        ui::dock_switcher::WM_APP_DOCK_SWITCHER_ACTIVATE => {
+            let target_hwnd = wparam.0 as isize;
+            ui::dock_switcher::close();
+            let mut launch_spec: Option<(String, String, String)> = None;
+            if let Ok(mut lock) = APP.lock() {
+                if let Some(app) = lock.as_mut() {
+                    app.dock_switcher_pending = None;
+                    app.dock_switcher_close_deadline = None;
+                    if let Some(ref dock) = app.dock {
+                        launch_spec = dock
+                            .ui
+                            .items
+                            .iter()
+                            .find(|it| it.hwnds.contains(&target_hwnd))
+                            .map(|it| {
+                                (
+                                    it.target_path.clone(),
+                                    it.args.clone(),
+                                    it.resolved_exe.clone(),
+                                )
+                            });
+                        app.dock_needs_item_sync = true;
+                        wake_dock_animation(hwnd, app);
+                    }
+                }
+            }
+            let (target_path, args, resolved_exe) = launch_spec.unwrap_or_default();
+            unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(
+                    windows::Win32::UI::WindowsAndMessaging::ASFW_ANY,
+                );
+            }
+            system::dock::spawn_activate_specific_window(
+                target_hwnd,
+                target_path,
+                args,
+                resolved_exe,
+            );
+            LRESULT(0)
+        }
 
-                        // Advance focus timer simulation if running
-                        if let Some(crate::system::timer::TimerEvent::Completed(mode)) = app.island_state.focus_timer.tick(now) {
-                            let msg = match mode {
-                                crate::system::timer::TimerMode::Focus => "Focus session complete! Take a break.".to_string(),
-                                crate::system::timer::TimerMode::ShortBreak | crate::system::timer::TimerMode::LongBreak => "Break finished! Ready to focus.".to_string(),
-                                crate::system::timer::TimerMode::Stopwatch => "Stopwatch stopped.".to_string(),
-                            };
-                            app.island_state.show_notification(ui::NotificationKind::TimerCompleted { message: msg }, 4500);
-                            unsafe { let _ = MessageBeep(0x00000040); }
-                        }
-
-                        // Check timeout transitions (grace period unhover & notifications)
-                        let timed_out = app.island_state.check_timeouts();
-                        if timed_out {
-                            app.settled_since = None;
-                        }
-
-                        // Compute target geometry anchored at top bezel (y = 0)
-                        let (tx, ty, tw, th, tr) = app
-                            .layout
-                            .compute_target_geometry(CANVAS_W as f32, &app.island_state);
-                        app.springs.set_target(tx, ty, tw, th, tr, 1.0);
-
-                        // Advance spring simulation
-                        let is_spring_moving = app.springs.update(dt);
-                        let is_theme_moving = app.island_state.theme_spring.update(dt);
-                        let is_sub_notif_moving = app.island_state.sub_notif_spring.update(dt);
-                        let is_dock_moving = app.island_state.dock_pos.update(dt);
-
-                        // Update lock-free atomic hit-testing bounds
-                        let cur_x = app.springs.x.current;
-                        let cur_y = app.springs.y.current;
-                        let cur_w = app.springs.width.current;
-                        let cur_h = app.springs.height.current;
-                        let cur_r = app.springs.corner_radius.current;
-                        let r_top = cur_r.min(cur_w * 0.5).min(cur_h * 0.5);
-                        let hit_margin = 6.0;
-                        let min_hit_y = if cur_y > 2.0 { cur_y - hit_margin } else { 0.0 };
-                        HIT_MIN_X.store((cur_x - r_top - hit_margin) as i32, Ordering::Relaxed);
-                        HIT_MAX_X.store((cur_x + cur_w + r_top + hit_margin) as i32, Ordering::Relaxed);
-                        HIT_MIN_Y.store(min_hit_y as i32, Ordering::Relaxed);
-                        HIT_MAX_Y.store((cur_y + cur_h + hit_margin) as i32, Ordering::Relaxed);
-
-                        if let Some(sub) = &app.island_state.sub_notification {
-                            let progress = app.island_state.sub_notif_spring.current;
-                            if progress > 0.3 && !sub.is_dismissing {
-                                let sub_w = 340.0 + (400.0 - 340.0) * progress.min(1.0);
-                                let sub_h = 44.0;
-                                let sub_x = (CANVAS_W as f32 - sub_w) * 0.5;
-                                let sub_y = (cur_y + cur_h + 8.0) - (1.0 - progress.min(1.0)) * 18.0;
-                                SUB_MIN_X.store((sub_x - hit_margin) as i32, Ordering::Relaxed);
-                                SUB_MAX_X.store((sub_x + sub_w + hit_margin) as i32, Ordering::Relaxed);
-                                SUB_MIN_Y.store((sub_y - hit_margin) as i32, Ordering::Relaxed);
-                                SUB_MAX_Y.store((sub_y + sub_h + hit_margin) as i32, Ordering::Relaxed);
-                            } else {
-                                SUB_MIN_X.store(0, Ordering::Relaxed);
-                                SUB_MAX_X.store(0, Ordering::Relaxed);
-                            }
-                        } else {
-                            SUB_MIN_X.store(0, Ordering::Relaxed);
-                            SUB_MAX_X.store(0, Ordering::Relaxed);
-                        }
-
-                        IS_DRAGGING_SLIDER.store(app.island_state.is_dragging_slider, Ordering::Relaxed);
-
-                        // Get cursor position for hover states
-                        let mut cursor_pt = POINT::default();
-                        let cursor_pos = unsafe {
-                            if GetCursorPos(&mut cursor_pt).is_ok() {
-                                let _ = ScreenToClient(hwnd, &mut cursor_pt);
-                                Some((cursor_pt.x as f32, cursor_pt.y as f32))
-                            } else {
-                                None
-                            }
-                        };
-
-                        // Query active synced lyrics
-                        let lyrics = app.media_ctrl.as_ref().map(|m| m.get_lyrics()).unwrap_or_default();
-
-                        // Smooth lyrics manual scroll & recenter
-                        if let Some(until) = app.island_state.lyrics_manual_until {
-                            if now >= until {
-                                app.island_state.lyrics_manual_until = None;
-                            }
-                        }
-                        if app.island_state.lyrics_manual_until.is_none() {
-                            app.island_state.lyrics_manual_scroll += (0.0 - app.island_state.lyrics_manual_scroll) * (dt * 6.0).min(1.0);
-                        }
-
-                        // High-resolution active index & bounded spring translation
-                        let playback_time = app.island_state.get_current_playback_time();
-                        let active_idx = lyrics.get_active_index(playback_time);
-                        let lyric_layouts = LayoutManager::compute_lyric_layouts(&app.text_renderer, &lyrics, 304.0, app.island_state.show_romaji);
-                        let active_y = LayoutManager::get_lyric_target_y(&lyric_layouts, active_idx);
-
-                        // Strict boundary clamping: cannot scroll above line 0 or below the last line!
-                        let max_scroll = lyric_layouts.last().map(|l| l.y_offset).unwrap_or(0.0);
-                        let bounded_target = (active_y + app.island_state.lyrics_manual_scroll).clamp(0.0, max_scroll);
-                        app.island_state.lyrics_manual_scroll = bounded_target - active_y;
-
-                        let target_lyric_y = bounded_target;
-                        let lyric_dist = (target_lyric_y - app.island_state.lyrics_scroll_y).abs();
-                        app.island_state.lyrics_scroll_y += (target_lyric_y - app.island_state.lyrics_scroll_y) * (dt * 12.0).min(1.0);
-
-                        // Real-time backdrop synchronization:
-                        // 1. Instantaneous trigger if active foreground window changed (Alt-Tab, window switch)
-                        let cur_fg = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
-                        let fg_changed = cur_fg != app.last_foreground_hwnd;
-                        if fg_changed {
-                            app.last_foreground_hwnd = cur_fg;
-                        }
-
-                        // 2. High-precision refresh cadence:
-                        // - Instant (0ms) on foreground window change (Alt-Tab, window switch)
-                        // - While springs or themes are actively moving, NEVER capture mid-flight:
-                        //   StretchBlt DWM readbacks over PCIe cause micro-stalls that disrupt VSync
-                        //   frame pacing. Keeping spring frames pure CPU (<0.4ms) guarantees
-                        //   rock-solid, locked 60-240 FPS buttery smoothness without a single dropped frame!
-                        // - Fluid 30 FPS (~33ms) while open or hovered:
-                        //   Delivers real-time synced optical blur behind the glass card for videos, scrolling, or motion.
-                        // - Fluid 8 FPS (120ms) for background wallpaper luminance tracking when notch is idle/resting.
-                        let is_open_or_hovered = app.island_state.is_hovered || app.island_state.is_pinned_open;
-                        let is_animating_kinetics = is_spring_moving || is_theme_moving || is_sub_notif_moving || is_dock_moving;
-                        let min_interval = if fg_changed {
-                            std::time::Duration::from_millis(0)
-                        } else if is_animating_kinetics {
-                            std::time::Duration::from_secs(3600)
-                        } else if is_open_or_hovered {
-                            std::time::Duration::from_millis(33)
-                        } else {
-                            std::time::Duration::from_millis(120)
-                        };
-
-                        if now.duration_since(app.last_backdrop_capture) >= min_interval {
-                            app.backdrop.capture(app.window.win_x, app.window.win_y);
-                            app.last_backdrop_capture = now;
-                        }
-
-                        // Render frame into pixel buffer
-                        app.pixel_buffer.clear();
-                        app.layout.render(
-                            &mut app.pixel_buffer,
-                            &app.text_renderer,
-                            &app.springs,
-                            &app.island_state,
-                            &lyrics,
-                            cursor_pos,
-                            Some(&app.backdrop),
-                        );
-
-                        // Blit to layered window DWM surface
-                        app.window.update_layered_surface(&app.pixel_buffer.data);
-
-                        // Is animation actively needed?
-                        // Note: is_hovered and is_pinned_open intentionally settle once springs settle,
-                        // avoiding 200 FPS continuous DWM surface updates when the card is static.
-                        let is_busy = is_spring_moving
-                            || is_theme_moving
-                            || is_sub_notif_moving
-                            || is_dock_moving
-                            || app.island_state.sub_notification.is_some()
-                            || app.island_state.is_dragging_slider
-                            || app.island_state.pending_shelf_drag.is_some()
-                            || app.island_state.todo.is_input_active
-                            || app.island_state.calendar.is_input_active
-                            || app.island_state.assistant.is_input_active
-                            || app.island_state.assistant.is_thinking
-                            || app.island_state.focus_timer.is_running
-                            || app.island_state.active_call.is_active
-                            || app.island_state.is_color_picker_active
-                            || lyric_dist > 0.05
-                            || app.island_state.lyrics_manual_scroll.abs() > 0.05
-                            || app.island_state.unhover_deadline.is_some()
-                            || matches!(app.island_state.mode, IslandMode::Notification(_))
-                            || (app.island_state.media_info.is_playing
-                                && matches!(app.island_state.mode, IslandMode::Closed | IslandMode::Expanded(ExpandedPage::Music) | IslandMode::Lyrics));
-
-                        // Periodic working set flush every 10s even during continuous playback
-                        if now.duration_since(app.last_trim) > std::time::Duration::from_secs(10) {
-                            app.last_trim = now;
-                            trim_working_set();
-                        }
-
-                        if !is_busy {
-                            if app.settled_since.is_none() {
-                                app.settled_since = Some(now);
-                            } else if let Some(settled_time) = app.settled_since {
-                                if now - settled_time > std::time::Duration::from_millis(500) && app.is_animating {
-                                    app.is_animating = false;
-                                    // Switch from monitor high-refresh animation timer to background heartbeat
-                                    let idle_interval = if is_open_or_hovered { 33 } else { 120 };
-                                    unsafe {
-                                        let _ = SetTimer(hwnd, TIMER_ANIMATION_ID, idle_interval, None);
-                                    }
-                                    trim_working_set();
-                                }
-                            }
-                        } else {
-                            app.settled_since = None;
-                        }
+        ui::dock_switcher::WM_APP_DOCK_SWITCHER_CLOSE_WIN => {
+            let target_hwnd = wparam.0 as isize;
+            system::dock::spawn_close_specific_window(target_hwnd);
+            if let Ok(mut lock) = APP.lock() {
+                if let Some(app) = lock.as_mut() {
+                    app.dock_needs_item_sync = true;
+                    if app.dock.is_some() {
+                        wake_dock_animation(hwnd, app);
                     }
                 }
             }
             LRESULT(0)
         }
 
+        ui::dock_switcher::WM_APP_DOCK_SWITCHER_LEAVE => {
+            if let Ok(mut lock) = APP.lock() {
+                if let Some(app) = lock.as_mut() {
+                    if ui::dock_switcher::is_open() && app.dock_switcher_close_deadline.is_none() {
+                        app.dock_switcher_close_deadline =
+                            Some(Instant::now() + std::time::Duration::from_millis(160));
+                    }
+                    wake_dock_animation(hwnd, app);
+                }
+            }
+            LRESULT(0)
+        }
+
+        WM_APP_RELOCATE_SCALE => {
+            let mut cursor_pt = POINT::default();
+            let _ = unsafe { GetCursorPos(&mut cursor_pt) };
+            let mon_opt = if let Ok(mut lock) = APP.lock() {
+                lock.as_mut().and_then(|app| {
+                    app.display_manager.refresh();
+                    app.display_manager.get_target_monitor(Some(cursor_pt))
+                })
+            } else {
+                None
+            };
+            if let Some(mon) = mon_opt {
+                relocate_and_scale_island(hwnd, &mon);
+                relocate_dock_for_monitor(hwnd, &mon);
+            }
+            LRESULT(0)
+        }
+
+        WM_APP_DISPLAY_CURSOR_MOVED => {
+            let mut cursor_pt = POINT::default();
+            let _ = unsafe { GetCursorPos(&mut cursor_pt) };
+            let mut target_mon: Option<system::MonitorInfo> = None;
+
+            if let Ok(mut lock) = APP.lock() {
+                if let Some(app) = lock.as_mut() {
+                    if app.display_manager.target == DisplayTarget::FollowCursor {
+                        target_mon = app.display_manager.get_target_monitor(Some(cursor_pt));
+                    }
+                }
+            }
+            clear_transition_pending();
+
+            if let Some(mon) = target_mon {
+                relocate_and_scale_island(hwnd, &mon);
+                relocate_dock_for_monitor(hwnd, &mon);
+            }
+            system::dock::enforce_hidden_taskbar_if_enabled();
+            LRESULT(0)
+        }
+
+        windows::Win32::UI::WindowsAndMessaging::WM_DISPLAYCHANGE => {
+            let mut cursor_pt = POINT::default();
+            let _ = unsafe { GetCursorPos(&mut cursor_pt) };
+            let target_mon = if let Ok(mut lock) = APP.try_lock() {
+                lock.as_mut().and_then(|app| {
+                    app.display_manager.refresh();
+                    app.display_manager.get_target_monitor(Some(cursor_pt))
+                })
+            } else {
+                None
+            };
+
+            if let Some(mon) = target_mon {
+                relocate_and_scale_island(hwnd, &mon);
+                relocate_dock_for_monitor(hwnd, &mon);
+            } else if let Ok(mut lock) = APP.try_lock() {
+                if let Some(app) = lock.as_mut() {
+                    refresh_monitor_hz(hwnd, app);
+                    capture_backdrop_for_mode(app);
+                    wake_animation(hwnd, app);
+                }
+            }
+            system::dock::enforce_hidden_taskbar_if_enabled();
+            LRESULT(0)
+        }
+
+        WM_SETTINGCHANGE => {
+            system::dock::enforce_hidden_taskbar_if_enabled();
+            let mut cursor_pt = POINT::default();
+            let _ = unsafe { GetCursorPos(&mut cursor_pt) };
+            let dock_mon = if let Ok(mut lock) = APP.try_lock() {
+                if let Some(app) = lock.as_mut() {
+                    app.display_manager.refresh();
+                    app.display_manager.get_target_monitor(Some(cursor_pt))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(mon) = dock_mon {
+                relocate_and_scale_island(hwnd, &mon);
+                relocate_dock_for_monitor(hwnd, &mon);
+            }
+            LRESULT(0)
+        }
+
+        windows::Win32::UI::WindowsAndMessaging::WM_DPICHANGED => {
+            // Defer relocation/rescaling via PostMessageW so re-entrant SetWindowPos never deadlocks APP.lock()
+            unsafe {
+                let _ = PostMessageW(hwnd, WM_APP_RELOCATE_SCALE, WPARAM(0), LPARAM(0));
+            }
+            LRESULT(0)
+        }
+
+        WM_ERASEBKGND => LRESULT(1),
+
+        WM_PAINT => {
+            unsafe {
+                let _ = ValidateRect(hwnd, None);
+            }
+            LRESULT(0)
+        }
+
+        WM_TIMER => {
+            if wparam.0 == TIMER_ANIMATION_ID {
+                tick_animation_frame(hwnd);
+            }
+            LRESULT(0)
+        }
+
         WM_DESTROY => {
+            if window::win32::SKIP_QUIT_ON_FALLBACK_DESTROY.load(Ordering::SeqCst) {
+                return LRESULT(0);
+            }
+            ui::glass_menu::close_active_menu();
+            ui::dock_switcher::close();
+            system::dock::restore_windows_taskbar_if_modified();
             update_display_hook(HWND::default(), false);
             unsafe {
                 let _ = windows::Win32::UI::Input::KeyboardAndMouse::UnregisterHotKey(hwnd, HOTKEY_AI_ASSISTANT_ID);
@@ -3293,8 +6347,9 @@ pub unsafe extern "system" fn window_proc(
 }
 
 fn main() {
-    // Install emergency panic handler to capture any panics into %APPDATA%\NotDynamicIsland\crash.log
+    // Install emergency panic handler to restore Windows Taskbar & capture panics into %APPDATA%\NotDynamicIsland\crash.log
     std::panic::set_hook(Box::new(|info| {
+        system::dock::restore_windows_taskbar_if_modified();
         let msg = format!("[PANIC] {}\n", info);
         eprintln!("{}", msg);
         let log_path = std::env::var_os("APPDATA")
@@ -3310,8 +6365,6 @@ fn main() {
     // High-DPI Per-Monitor V2: Ensures pixel-perfect 1:1 crisp rendering on 100%, 125%, 150%, 200% displays!
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        // Set 1ms high-precision multimedia timer resolution for rock-solid 60 FPS
-        let _ = timeBeginPeriod(1);
     }
 
     // 0. Single-instance enforcement: prevent multiple instances from overlapping
@@ -3344,20 +6397,47 @@ fn main() {
     }
 
     // 3. Create Win32 TopMost Layered ToolWindow anchored to target monitor top bezel
+    let ui_scale_pref = system::display::UiScalePref::load();
     let mut display_manager = DisplayManager::new();
     let mut init_pt = POINT::default();
     let _ = unsafe { GetCursorPos(&mut init_pt) };
-    let target_rect = display_manager.get_target_rect(Some(init_pt)).unwrap_or(windows::Win32::Foundation::RECT {
-        left: 0,
-        top: 0,
-        right: 1920,
-        bottom: 1080,
-    });
-    let monitor_w = target_rect.right - target_rect.left;
-    let initial_win_x = target_rect.left + (monitor_w - CANVAS_W as i32) / 2;
-    let initial_win_y = target_rect.top;
+    let initial_mon = display_manager
+        .get_target_monitor(Some(init_pt))
+        .unwrap_or(system::MonitorInfo {
+            hmonitor: 0,
+            index: 1,
+            is_primary: true,
+            rect: windows::Win32::Foundation::RECT {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1080,
+            },
+            work_rect: windows::Win32::Foundation::RECT {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1040,
+            },
+            dpi: 96,
+            name: "Display 1".to_string(),
+        });
+    let initial_scale = system::display::effective_scale_for_monitor(&initial_mon, ui_scale_pref);
+    let (init_phys_w, init_phys_h) = island_phys_dims(initial_scale);
+    let (initial_win_x, initial_win_y) = compute_island_origin(&initial_mon, init_phys_w);
 
-    let window = match Win32LayeredWindow::create("Project Nova - Dynamic Island", window_proc, initial_win_x, initial_win_y) {
+    let window = match Win32LayeredWindow::create_with_scale(
+        "Project Nova - Dynamic Island",
+        windows::core::w!("NotDynamicIsland_Class"),
+        window_proc,
+        initial_win_x,
+        initial_win_y,
+        init_phys_w,
+        init_phys_h,
+        initial_scale,
+        true,
+        GpuWindowMode::Primary,
+    ) {
         Ok(w) => w,
         Err(e) => {
             eprintln!("[Fatal] Failed to create window: {:?}", e);
@@ -3365,8 +6445,9 @@ fn main() {
         }
     };
 
+    ISLAND_DPI_SCALE_X100.store((initial_scale * 100.0).round() as u32, Ordering::Relaxed);
     let hwnd = window.hwnd;
-    enable_dark_popup_menus(hwnd);
+    ISLAND_MAIN_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
     update_display_hook(hwnd, display_manager.target == DisplayTarget::FollowCursor);
 
     // Register clipboard listener to automatically capture copied files into File Shelf
@@ -3386,8 +6467,8 @@ fn main() {
     let mut island_state = IslandState::new();
     island_state.calendar.trigger_sync(hwnd);
 
-    // 5. Initialize spring geometry at top center (Resting mode dimensions: 236x32, r:16)
-    let initial_w = 236.0;
+    // 5. Initialize spring geometry at top center (Resting mode dimensions: 256x32, r:16)
+    let initial_w = 256.0;
     let initial_h = 32.0;
     let initial_r = 16.0;
     let initial_x = (CANVAS_W as f32 - initial_w) * 0.5;
@@ -3399,16 +6480,16 @@ fn main() {
 
     let r_top = initial_r.min(initial_w * 0.5).min(initial_h * 0.5);
     let hit_margin = 6.0;
-    let min_hit_y = if initial_y > 2.0 { initial_y - hit_margin } else { 0.0 };
-    HIT_MIN_X.store((initial_x - r_top - hit_margin) as i32, Ordering::Relaxed);
-    HIT_MAX_X.store((initial_x + initial_w + r_top + hit_margin) as i32, Ordering::Relaxed);
-    HIT_MIN_Y.store(min_hit_y as i32, Ordering::Relaxed);
-    HIT_MAX_Y.store((initial_y + initial_h + hit_margin) as i32, Ordering::Relaxed);
+    HIT_MIN_X.store(((initial_x - r_top - hit_margin) * initial_scale).floor() as i32, Ordering::Relaxed);
+    HIT_MAX_X.store(((initial_x + initial_w + r_top + hit_margin) * initial_scale).ceil() as i32, Ordering::Relaxed);
+    HIT_MIN_Y.store(0, Ordering::Relaxed);
+    HIT_MAX_Y.store(((initial_y + initial_h + hit_margin) * initial_scale).ceil() as i32, Ordering::Relaxed);
 
     // 6. Initialize renderers
-    let text_renderer = TextRenderer::new();
-    let pixel_buffer = PixelBuffer::new(CANVAS_W, CANVAS_H);
-    let layout = LayoutManager::new();
+    let text_renderer = Arc::new(TextRenderer::new());
+    let pixel_buffer = PixelBuffer::new_with_phys_and_scale(init_phys_w, init_phys_h, initial_scale);
+    let mut layout = LayoutManager::new();
+    layout.use_gpu_backdrop = window.has_gpu_backdrop();
 
     // 6. Connect System Listeners
     let mut volume_listener = VolumeListener::new();
@@ -3438,6 +6519,8 @@ fn main() {
     privacy_listener.start(hwnd);
 
     let mut network_listener = NetworkListener::new();
+    let initial_network_kind = network_listener.get_connection_kind();
+    let initial_has_battery = PowerListener::query_power_status().has_battery;
     network_listener.start(hwnd);
 
     let mut screenshot_watcher = ScreenshotWatcher::new();
@@ -3446,11 +6529,31 @@ fn main() {
     let weather_manager = WeatherManager::new(hwnd);
     let assistant_manager = AssistantManager::new();
 
+    let dock_config = system::dock::DockConfig::load();
+    let dock_enabled_at_boot = dock_config.enabled;
+    let dock_icons = system::dock::DockIconCache::new();
+
     // 7. Store app state in global container
     {
-        let mut backdrop = BackdropBlur::new(CANVAS_W, CANVAS_H);
-        backdrop.capture(window.win_x, window.win_y);
+        let backdrop = if window.has_gpu_backdrop() {
+            let mut probe = BackdropBlur::new_luminance_probe_scaled(
+                init_phys_w,
+                init_phys_h,
+                initial_scale,
+            );
+            probe.capture_luminance_only(window.win_x, window.win_y);
+            probe
+        } else {
+            let mut bd = BackdropBlur::new_scaled(init_phys_w, init_phys_h, initial_scale);
+            bd.capture(window.win_x, window.win_y);
+            bd
+        };
+        let initial_bg_is_light =
+            backdrop.get_region_luminance(initial_x, initial_y, initial_w, initial_h) > 135.0;
         let cur_fg = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
+        let initial_hz = system::display::get_monitor_refresh_rate_for_window(hwnd).max(60);
+        HIGH_FPS_HZ.store(initial_hz, Ordering::Relaxed);
+        HIGH_FPS_ACTIVE.store(true, Ordering::Release);
 
         let mut lock = APP.lock().unwrap();
         *lock = Some(App {
@@ -3475,11 +6578,40 @@ fn main() {
             weather_manager: Some(weather_manager),
             assistant_manager,
             display_manager,
+            ui_scale_pref,
+            dpi_scale: initial_scale,
+            dock_config,
+            dock_icons,
+            dock: None,
+            tray: None,
+            tray_network: initial_network_kind,
+            tray_has_battery: initial_has_battery,
+            tray_unread_notifications: false,
+            dock_needs_item_sync: true,
+            dock_last_sync: Instant::now() - std::time::Duration::from_secs(2),
+            dock_switcher_pending: None,
+            dock_switcher_close_deadline: None,
             is_animating: true,
+            island_was_kinetic: true,
             last_tick: Instant::now(),
             settled_since: None,
             last_trim: Instant::now(),
+            dirty_frame: true,
+            last_bg_is_light: initial_bg_is_light,
+            last_sub_is_light: initial_bg_is_light,
+            gpu_trimmed: false,
+            current_timer_ms: 250,
+            monitor_hz: initial_hz,
+            last_gpu_present: Instant::now() - std::time::Duration::from_secs(1),
+            prev_island_clear_rect: None,
+            boot_time: Instant::now(),
+            boot_trimmed: false,
+            last_hover_cursor: None,
         });
+    }
+
+    if dock_enabled_at_boot {
+        sync_dock_runtime(hwnd);
     }
 
     // 8. Register Shell Hook for instant 0ms notification when active window changes (Alt-Tab, window focus)
@@ -3489,28 +6621,119 @@ fn main() {
         let _ = RegisterShellHookWindow(hwnd);
     }
 
-    // 9. Start initial animation tick to render the first frame
+    // 9. Start slow fallback watchdog timer (modal menu/drag protection) and high-res waitable frame timer
     unsafe {
-        let anim_interval = system::display::get_optimal_animation_interval_for_window(hwnd);
-        let _ = SetTimer(hwnd, TIMER_ANIMATION_ID, anim_interval, None);
+        let _ = SetTimer(hwnd, TIMER_ANIMATION_ID, 250, None);
     }
 
     trim_working_set();
 
     println!("[Project Nova] Dynamic Island started with follow_this_design specifications.");
 
-    // 9. Standard Windows Message Loop: Blocks in GetMessageW -> 0% CPU consumption at rest!
+    // 10. Event-driven Hybrid Windows Message Loop:
+    //     - High-resolution waitable timer (CREATE_WAITABLE_TIMER_HIGH_RESOLUTION) breaks Win32 SetTimer's
+    //       10ms USER_TIMER_MINIMUM clamp for locked 60Hz / 120Hz / 144Hz / 180Hz / 240Hz kinetics.
+    //     - Drops straight to WaitMessage() -> 0.0% CPU when settled/idle.
     unsafe {
+        let h_frame_timer = CreateWaitableTimerExW(
+            None,
+            windows::core::PCWSTR::null(),
+            CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+            TIMER_ALL_ACCESS.0,
+        )
+        .or_else(|_| {
+            CreateWaitableTimerExW(
+                None,
+                windows::core::PCWSTR::null(),
+                0,
+                TIMER_ALL_ACCESS.0,
+            )
+        })
+        .ok();
+
         let mut msg = MSG::default();
-        let mut res = GetMessageW(&mut msg, HWND::default(), 0, 0);
-        while res.0 > 0 {
-            let _ = TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-            res = GetMessageW(&mut msg, HWND::default(), 0, 0);
+        let mut next_frame_deadline: Option<Instant> = None;
+        let mut timer_due = false;
+
+        let quit_code: i32 = 'main_loop: loop {
+            while PeekMessageW(&mut msg, HWND::default(), 0, 0, PM_REMOVE).as_bool() {
+                if msg.message == WM_QUIT {
+                    break 'main_loop msg.wParam.0 as i32;
+                }
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+
+            if HIGH_FPS_ACTIVE.load(Ordering::Acquire) {
+                let hz = HIGH_FPS_HZ.load(Ordering::Relaxed);
+                let frame_period = std::time::Duration::from_nanos(frame_period_ns_for_hz(hz));
+                let now = Instant::now();
+                let should_tick = match next_frame_deadline {
+                    None => true,
+                    Some(dl) => timer_due || now >= dl,
+                };
+                timer_due = false;
+
+                if should_tick {
+                    let next_dl = match next_frame_deadline {
+                        Some(dl) if dl + frame_period > now => dl + frame_period,
+                        _ => now + frame_period,
+                    };
+                    next_frame_deadline = Some(next_dl);
+                    tick_animation_frame(hwnd);
+                }
+
+                if HIGH_FPS_ACTIVE.load(Ordering::Acquire) {
+                    if let Some(ht) = h_frame_timer {
+                        let target = next_frame_deadline.unwrap_or_else(|| Instant::now() + frame_period);
+                        let after = Instant::now();
+                        let rem_ns = target.saturating_duration_since(after).as_nanos() as u64;
+                        if rem_ns == 0 {
+                            timer_due = true;
+                        } else {
+                            let due_100ns = -((rem_ns / 100).max(1000) as i64);
+                            let _ = SetWaitableTimer(ht, &due_100ns, 0, None, None, false);
+                            let wait_res = MsgWaitForMultipleObjectsEx(
+                                Some(&[ht]),
+                                INFINITE,
+                                QS_ALLINPUT,
+                                MWMO_INPUTAVAILABLE,
+                            );
+                            if wait_res == WAIT_OBJECT_0 {
+                                timer_due = true;
+                            }
+                        }
+                    } else {
+                        let _ = WaitMessage();
+                    }
+                } else {
+                    next_frame_deadline = None;
+                }
+            } else {
+                next_frame_deadline = None;
+                timer_due = false;
+                let _ = WaitMessage();
+            }
+        };
+
+        if let Some(ht) = h_frame_timer {
+            let _ = CloseHandle(ht);
         }
-        println!("[Main] Message loop exited. res: {}, msg: 0x{:04X}, wparam: 0x{:X}", res.0, msg.message, msg.wParam.0);
+        println!("[Main] Message loop exited. exit_code: {}", quit_code);
+        ui::glass_menu::close_active_menu();
+        ui::dock_switcher::close();
+        let (dropped_dock, dropped_tray) = if let Ok(mut lock) = APP.lock() {
+            (
+                lock.as_mut().and_then(|a| a.dock.take()),
+                lock.as_mut().and_then(|a| a.tray.take()),
+            )
+        } else {
+            (None, None)
+        };
+        drop(dropped_dock);
+        drop(dropped_tray);
+        system::dock::restore_windows_taskbar_if_modified();
         windows::Win32::System::Ole::OleUninitialize();
-        let _ = timeEndPeriod(1);
     }
     system::shelf::cleanup_temp_shelf_snippet();
 }
@@ -3561,5 +6784,15 @@ mod tests {
         assert_eq!(extract_timer_intent("bikin timer 5 menit"), Some(5));
         assert_eq!(extract_timer_intent("mulai pomodoro 25 menit"), Some(25));
         assert_eq!(extract_timer_intent("berapa lama membuat kopi?"), None);
+    }
+
+    #[test]
+    fn test_frame_period_ns_for_hz() {
+        assert_eq!(frame_period_ns_for_hz(0), 16_666_666);
+        assert_eq!(frame_period_ns_for_hz(60), 16_666_666);
+        assert_eq!(frame_period_ns_for_hz(120), 8_333_333);
+        assert_eq!(frame_period_ns_for_hz(144), 6_944_444);
+        assert_eq!(frame_period_ns_for_hz(180), 5_555_555);
+        assert_eq!(frame_period_ns_for_hz(240), 4_166_666);
     }
 }

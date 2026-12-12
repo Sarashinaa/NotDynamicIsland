@@ -84,8 +84,13 @@ impl ArtworkManager {
 
             let result = fetch_artwork_online(&clean, &target_artist);
 
-            // Store in cache
+            // Store in bounded cache (max 8 entries)
             if let Ok(mut cache) = cache_arc.lock() {
+                if cache.len() >= 8 && !cache.contains_key(&clean) {
+                    if let Some(old_key) = cache.keys().next().cloned() {
+                        cache.remove(&old_key);
+                    }
+                }
                 cache.insert(clean.clone(), result.clone());
             }
 
@@ -200,7 +205,7 @@ pub fn clean_media_title(raw: &str) -> String {
     title
 }
 
-/// Searches TVMaze and Wikipedia for artwork and returns decoded 48x48 BGRA pixels
+/// Searches TVMaze and Wikipedia for artwork and returns decoded 96x96 BGRA pixels
 fn fetch_artwork_online(title: &str, _artist: &str) -> Option<(Vec<u32>, usize, usize)> {
     if title.is_empty() {
         return None;
@@ -215,7 +220,7 @@ fn fetch_artwork_online(title: &str, _artist: &str) -> Option<(Vec<u32>, usize, 
         if let Ok(json) = std::str::from_utf8(&body) {
             if let Some(img_url) = extract_tvmaze_image(json) {
                 if let Some(img_bytes) = winhttp_get_bytes(&img_url) {
-                    if let Some(decoded) = decode_image_wic(&img_bytes, 48, 48) {
+                    if let Some(decoded) = decode_image_wic(&img_bytes, 96, 96) {
                         return Some(decoded);
                     }
                 }
@@ -233,7 +238,7 @@ fn fetch_artwork_online(title: &str, _artist: &str) -> Option<(Vec<u32>, usize, 
         if let Ok(json) = std::str::from_utf8(&body) {
             if let Some(img_url) = extract_wikipedia_thumbnail(json) {
                 if let Some(img_bytes) = winhttp_get_bytes(&img_url) {
-                    if let Some(decoded) = decode_image_wic(&img_bytes, 48, 48) {
+                    if let Some(decoded) = decode_image_wic(&img_bytes, 96, 96) {
                         return Some(decoded);
                     }
                 }
@@ -258,7 +263,7 @@ fn fetch_artwork_online(title: &str, _artist: &str) -> Option<(Vec<u32>, usize, 
                     if let Ok(sum_json) = std::str::from_utf8(&sum_body) {
                         if let Some(img_url) = extract_wikipedia_thumbnail(sum_json) {
                             if let Some(img_bytes) = winhttp_get_bytes(&img_url) {
-                                if let Some(decoded) = decode_image_wic(&img_bytes, 48, 48) {
+                                if let Some(decoded) = decode_image_wic(&img_bytes, 96, 96) {
                                     return Some(decoded);
                                 }
                             }

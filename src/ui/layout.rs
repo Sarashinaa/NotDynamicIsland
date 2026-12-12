@@ -12,8 +12,10 @@ use crate::render::{
     draw_rounded_rect, draw_rounded_rect_stroke,
     draw_seek_backward_button_ex, draw_seek_forward_button_ex, draw_send_arrow,
     draw_snip_icon, draw_speaker_icon, draw_sun_icon, draw_theme_toggle_animated, draw_timer_icon,
-    draw_todo_checkbox, draw_todo_checkbox_ex, draw_top_notch_liquid_glass_interpolated, draw_top_notch_liquid_glass_with_backdrop,
-    draw_floating_pill_liquid_glass_interpolated, draw_floating_pill_liquid_glass_with_backdrop,
+    draw_todo_checkbox, draw_todo_checkbox_ex, draw_top_notch_liquid_glass_gpu_overlay,
+    draw_top_notch_liquid_glass_interpolated, draw_top_notch_liquid_glass_with_backdrop,
+    draw_floating_pill_liquid_glass_gpu_overlay, draw_floating_pill_liquid_glass_interpolated,
+    draw_floating_pill_liquid_glass_with_backdrop,
     draw_weather_icon,
     BackdropBlur, Color, PixelBuffer, TextRenderer,
 };
@@ -157,6 +159,7 @@ impl SemanticPalette {
 
 pub struct LayoutManager {
     pub click_targets: Vec<(Rect, ClickAction)>,
+    pub use_gpu_backdrop: bool,
 }
 
 impl LayoutManager {
@@ -167,7 +170,33 @@ impl LayoutManager {
     pub fn new() -> Self {
         Self {
             click_targets: Vec::new(),
+            use_gpu_backdrop: false,
         }
+    }
+
+    /// Computes `(x, y, w, h, corner_radius, opacity)` for the floating sub-notification pill,
+    /// returning `None` when dismissed or invisible.
+    pub fn compute_sub_notification_rect(
+        buf_w: f32,
+        target_y: f32,
+        sub: &crate::ui::state::SubNotification,
+        progress: f32,
+        opacity: f32,
+    ) -> Option<(f32, f32, f32, f32, f32, f32)> {
+        if progress <= 0.01 && sub.is_dismissing {
+            return None;
+        }
+        let p = progress.clamp(0.0, 1.05);
+        let sub_w = 340.0 + (400.0 - 340.0) * p.min(1.0);
+        let sub_h = 44.0;
+        let sub_r = 22.0;
+        let sub_x = (buf_w - sub_w) * 0.5;
+        let sub_y = target_y - (1.0 - p.min(1.0)) * 18.0;
+        let sub_opacity = opacity * p.clamp(0.0, 1.0);
+        if sub_opacity <= 0.01 {
+            return None;
+        }
+        Some((sub_x, sub_y, sub_w, sub_h, sub_r, sub_opacity))
     }
 
     #[inline]
@@ -268,8 +297,19 @@ impl LayoutManager {
                     (256.0, 32.0, 16.0)
                 }
             }
-            // Closed: Battery ring + centered date & time + sound wave
-            IslandMode::Closed => (256.0, 32.0, 16.0),
+            // Closed: Live synced lyrics pill (if playing + enabled) OR Weather + Date/Time + sound wave
+            IslandMode::Closed => {
+                if state.media_info.is_playing
+                    && state.show_resting_lyrics
+                    && !state.active_call.is_active
+                    && !state.resting_lyric_text.is_empty()
+                {
+                    let max_w = (canvas_w - 64.0).min(540.0).max(256.0);
+                    (state.resting_lyric_target_w.clamp(256.0, max_w), 32.0, 16.0)
+                } else {
+                    (256.0, 32.0, 16.0)
+                }
+            }
             // Music: 392x164, generous 12px breathing room between navbar dock and media tile
             IslandMode::Expanded(ExpandedPage::Music) => (392.0, 164.0, 24.0),
             // Weather: Clean Apple Weather layout (420x160, 12px breathing room)
@@ -361,7 +401,17 @@ impl LayoutManager {
         let theme_progress = state.theme_spring.current.clamp(0.0, 1.0);
         match state.shape {
             IslandShape::TopNotch => {
-                if let Some(bd) = backdrop {
+                if self.use_gpu_backdrop {
+                    draw_top_notch_liquid_glass_gpu_overlay(
+                        buf,
+                        cur_x,
+                        cur_w,
+                        cur_h,
+                        cur_r,
+                        opacity,
+                        theme_progress,
+                    );
+                } else if let Some(bd) = backdrop {
                     draw_top_notch_liquid_glass_with_backdrop(
                         buf,
                         cur_x,
@@ -385,7 +435,18 @@ impl LayoutManager {
                 }
             }
             IslandShape::FloatingPill => {
-                if let Some(bd) = backdrop {
+                if self.use_gpu_backdrop {
+                    draw_floating_pill_liquid_glass_gpu_overlay(
+                        buf,
+                        cur_x,
+                        cur_y,
+                        cur_w,
+                        cur_h,
+                        cur_r,
+                        opacity,
+                        theme_progress,
+                    );
+                } else if let Some(bd) = backdrop {
                     draw_floating_pill_liquid_glass_with_backdrop(
                         buf,
                         cur_x,
@@ -809,6 +870,45 @@ impl LayoutManager {
             opacity,
             is_bright,
         );
+
+        let show_live_lyric = state.media_info.is_playing
+            && state.show_resting_lyrics
+            && !state.active_call.is_active
+            && !state.resting_lyric_text.is_empty();
+
+        if show_live_lyric {
+            let left_bound = bat_cx + 12.0;
+            let right_bound = wave_x - 8.0;
+            let avail_w = (right_bound - left_bound).max(40.0);
+            let fade = state.resting_lyric_fade.current.clamp(0.0, 1.0);
+            let y_shift = (1.0 - fade) * 2.5;
+            let lyric_col = Color::rgba(
+                primary_text_color.r,
+                primary_text_color.g,
+                primary_text_color.b,
+                primary_text_color.a * fade,
+            );
+            let (tw, _) = text_renderer.measure_text(&state.resting_lyric_text, 11.2, true);
+            let draw_x = if tw < avail_w {
+                left_bound + (avail_w - tw) * 0.5
+            } else {
+                left_bound
+            };
+            text_renderer.draw_text_truncated(
+                buf,
+                &state.resting_lyric_text,
+                draw_x,
+                cy + 4.0 + y_shift,
+                11.2,
+                avail_w,
+                lyric_col,
+                true,
+            );
+
+            self.click_targets
+                .push((Rect { x, y, w, h }, ClickAction::NextPage));
+            return;
+        }
 
         // Center: Weather Micro-Badge • Day, Date, Year & Time centered between battery & sound wave
         let (date_str, time_str) = get_formatted_date_parts();
@@ -1947,13 +2047,69 @@ fn wrap_lyric_line<'a>(
         let box_w = w - 88.0;
         let box_h = 76.0;
 
-        draw_rounded_rect(buf, box_x, box_y, box_w, box_h, 12.0, palette.card_bg);
-        draw_rounded_rect_stroke(buf, box_x, box_y, box_w, box_h, 12.0, 1.0, palette.card_stroke);
+        let hover_p = state.shelf_drop_hover_spring.current.clamp(0.0, 1.0);
+        let flash_p = state.shelf_drop_flash_spring.current.clamp(0.0, 1.0);
 
-        if state.shelf.items.is_empty() {
+        draw_rounded_rect(buf, box_x, box_y, box_w, box_h, 12.0, palette.card_bg);
+        if hover_p > 0.02 {
+            draw_rounded_rect(
+                buf,
+                box_x,
+                box_y,
+                box_w,
+                box_h,
+                12.0,
+                Color::rgba(56, 189, 248, 0.14 * hover_p * opacity),
+            );
+            draw_rounded_rect_stroke(
+                buf,
+                box_x,
+                box_y,
+                box_w,
+                box_h,
+                12.0,
+                1.5,
+                Color::rgba(56, 189, 248, (0.45 + 0.45 * hover_p) * opacity),
+            );
+        } else {
+            draw_rounded_rect_stroke(buf, box_x, box_y, box_w, box_h, 12.0, 1.0, palette.card_stroke);
+        }
+        if flash_p > 0.02 {
+            draw_rounded_rect_stroke(
+                buf,
+                box_x - 1.0,
+                box_y - 1.0,
+                box_w + 2.0,
+                box_h + 2.0,
+                13.0,
+                1.8,
+                Color::rgba(52, 211, 153, 0.78 * flash_p * opacity),
+            );
+        }
+
+        if state.shelf.items.is_empty() && hover_p <= 0.15 {
+            let empty_a = opacity * (1.0 - hover_p / 0.15).clamp(0.0, 1.0);
             let center_box_x = box_x + box_w * 0.5;
-            draw_rounded_rect(buf, center_box_x - 10.0, box_y + 12.0, 20.0, 10.0, 2.0, palette.muted_fg);
-            draw_circle(buf, center_box_x, box_y + 10.0, 2.0, palette.muted_fg);
+            let muted_col = Color::rgba(
+                palette.muted_fg.r,
+                palette.muted_fg.g,
+                palette.muted_fg.b,
+                palette.muted_fg.a * empty_a,
+            );
+            let prim_col = Color::rgba(
+                palette.primary_fg.r,
+                palette.primary_fg.g,
+                palette.primary_fg.b,
+                palette.primary_fg.a * empty_a,
+            );
+            let sec_col = Color::rgba(
+                palette.secondary_fg.r,
+                palette.secondary_fg.g,
+                palette.secondary_fg.b,
+                palette.secondary_fg.a * empty_a,
+            );
+            draw_rounded_rect(buf, center_box_x - 10.0, box_y + 12.0, 20.0, 10.0, 2.0, muted_col);
+            draw_circle(buf, center_box_x, box_y + 10.0, 2.0, muted_col);
 
             let empty_title = "Drop files, screenshots, or text";
             let (title_w, _) = text_renderer.measure_text(empty_title, 11.5, true);
@@ -1963,7 +2119,7 @@ fn wrap_lyric_line<'a>(
                 center_box_x - title_w * 0.5,
                 box_y + 40.0,
                 11.5,
-                palette.primary_fg,
+                prim_col,
                 true,
             );
             let empty_sub = "Drag out anytime · click to copy & use";
@@ -1974,64 +2130,219 @@ fn wrap_lyric_line<'a>(
                 center_box_x - sub_w * 0.5,
                 box_y + 56.0,
                 9.5,
-                palette.secondary_fg,
+                sec_col,
                 false,
             );
-        } else {
-            let item_count = state.shelf.items.len();
+        } else if !state.shelf.items.is_empty() {
+            let existing_factor = (1.0 - hover_p * 0.94).clamp(0.0, 1.0);
+            if existing_factor > 0.03 {
+                let item_count = state.shelf.items.len();
 
-            for (i, item) in state.shelf.items.iter().enumerate() {
-                let card_rect = self.get_shelf_card_rect(i, item_count, x, y, w);
-                let is_hovered = cursor_pos.map(|(px, py)| card_rect.contains(px, py)).unwrap_or(false);
+                for (i, item) in state.shelf.items.iter().enumerate() {
+                    let card_rect = self.get_shelf_card_rect(i, item_count, x, y, w);
+                    let is_hovered = cursor_pos.map(|(px, py)| card_rect.contains(px, py)).unwrap_or(false);
 
-                let card_bg = if is_hovered {
-                    palette.btn_hover_bg
-                } else {
-                    palette.btn_bg
-                };
-                draw_rounded_rect(buf, card_rect.x, card_rect.y, card_rect.w, card_rect.h, 8.0, card_bg);
+                    let enter = item.enter_spring.current.clamp(0.0, 1.18);
+                    let enter_a = enter.clamp(0.0, 1.0) * existing_factor;
+                    let mut anim_scale = (0.78 + 0.22 * enter) * (1.0 - 0.06 * hover_p);
+                    // Drop-in glides smoothly down from above like landing into a tray
+                    let mut dy_offset = -(1.0 - enter) * 18.0;
+                    let drag_dim = if state.dragging_shelf_index == Some(i) { 0.50 } else { 1.0 };
+                    let mut card_alpha = opacity * enter_a;
 
-                let icon_x = (card_rect.x + (card_rect.w - item.icon_width as f32) * 0.5).max(card_rect.x + 2.0) as usize;
-                let icon_y = (card_rect.y + 6.0 + (32.0 - item.icon_height as f32).max(0.0) * 0.5) as usize;
-                if item.icon_width > 0 && item.icon_height > 0 && !item.icon_pixels.is_empty() {
-                    buf.blend_icon(icon_x, icon_y, &item.icon_pixels, item.icon_width, item.icon_height, opacity);
-                }
+                    if state.dragging_shelf_index == Some(i) {
+                        let drag_p = state.shelf_drag_out_spring.current.clamp(0.0, 1.0);
+                        draw_rounded_rect(
+                            buf,
+                            card_rect.x,
+                            card_rect.y,
+                            card_rect.w,
+                            card_rect.h,
+                            8.0,
+                            Color::rgba(56, 189, 248, 0.10 * drag_p * opacity),
+                        );
+                        draw_rounded_rect_stroke(
+                            buf,
+                            card_rect.x,
+                            card_rect.y,
+                            card_rect.w,
+                            card_rect.h,
+                            8.0,
+                            1.2,
+                            Color::rgba(56, 189, 248, 0.55 * drag_p * opacity),
+                        );
+                        anim_scale *= 1.0 - 0.04 * drag_p;
+                        dy_offset -= 6.0 * drag_p;
+                        card_alpha *= 1.0 - 0.50 * drag_p;
+                    }
 
-                text_renderer.draw_text_truncated(
-                    buf,
-                    &item.name,
-                    card_rect.x + 4.0,
-                    card_rect.y + 48.0,
-                    9.0,
-                    card_rect.w - 8.0,
-                    palette.primary_fg,
-                    true,
-                );
-                text_renderer.draw_text_truncated(
-                    buf,
-                    &item.size_formatted,
-                    card_rect.x + 4.0,
-                    card_rect.y + 58.0,
-                    8.0,
-                    card_rect.w - 8.0,
-                    palette.secondary_fg,
-                    false,
-                );
+                    let anim_w = card_rect.w * anim_scale;
+                    let anim_h = card_rect.h * anim_scale;
+                    let anim_x = card_rect.x + (card_rect.w - anim_w) * 0.5;
+                    let anim_y = card_rect.y + (card_rect.h - anim_h) * 0.5 + dy_offset;
 
-                // Clicking card copies to clipboard (ready to Ctrl+V into WhatsApp/Discord/Notepad)!
-                self.click_targets.push((card_rect, ClickAction::OpenShelfItem(i)));
-
-                if is_hovered {
-                    let remove_rect = Rect {
-                        x: card_rect.x + card_rect.w - 14.0,
-                        y: card_rect.y + 2.0,
-                        w: 12.0,
-                        h: 12.0,
+                    let card_bg = if is_hovered {
+                        Color::rgba(
+                            palette.btn_hover_bg.r,
+                            palette.btn_hover_bg.g,
+                            palette.btn_hover_bg.b,
+                            palette.btn_hover_bg.a * enter_a * drag_dim,
+                        )
+                    } else {
+                        Color::rgba(
+                            palette.btn_bg.r,
+                            palette.btn_bg.g,
+                            palette.btn_bg.b,
+                            palette.btn_bg.a * enter_a * drag_dim,
+                        )
                     };
-                    draw_close_button(buf, remove_rect.x + 6.0, remove_rect.y + 6.0, 5.5, true);
-                    self.click_targets.push((remove_rect, ClickAction::RemoveShelfItem(i)));
+                    draw_rounded_rect(buf, anim_x, anim_y, anim_w, anim_h, 8.0 * anim_scale, card_bg);
+
+                    let just_added = (1.0 - enter).max(0.0);
+                    if just_added > 0.03 {
+                        draw_rounded_rect_stroke(
+                            buf,
+                            anim_x,
+                            anim_y,
+                            anim_w,
+                            anim_h,
+                            8.0 * anim_scale,
+                            1.5,
+                            Color::rgba(52, 211, 153, 0.85 * just_added * opacity),
+                        );
+                    }
+
+                    if item.icon_width > 0 && item.icon_height > 0 && !item.icon_pixels.is_empty() {
+                        let max_icon_w = (anim_w - 10.0).min(48.0).max(16.0);
+                        let max_icon_h = 32.0 * anim_scale;
+                        let iw_f = item.icon_width as f32;
+                        let ih_f = item.icon_height as f32;
+                        let fit = (max_icon_w / iw_f).min(max_icon_h / ih_f).min(2.0);
+                        let dw = (iw_f * fit).max(1.0);
+                        let dh = (ih_f * fit).max(1.0);
+                        let ix = anim_x + (anim_w - dw) * 0.5;
+                        let iy = anim_y + 5.0 * anim_scale + (max_icon_h - dh) * 0.5;
+                        buf.blend_icon_scaled(
+                            ix,
+                            iy,
+                            dw,
+                            dh,
+                            &item.icon_pixels,
+                            item.icon_width,
+                            item.icon_height,
+                            card_alpha,
+                        );
+                    }
+
+                    let name_col = Color::rgba(
+                        palette.primary_fg.r,
+                        palette.primary_fg.g,
+                        palette.primary_fg.b,
+                        palette.primary_fg.a * enter_a * drag_dim,
+                    );
+                    let size_col = Color::rgba(
+                        palette.secondary_fg.r,
+                        palette.secondary_fg.g,
+                        palette.secondary_fg.b,
+                        palette.secondary_fg.a * enter_a * drag_dim,
+                    );
+                    text_renderer.draw_text_truncated(
+                        buf,
+                        &item.name,
+                        anim_x + 4.0,
+                        anim_y + 48.0 * anim_scale,
+                        9.0,
+                        anim_w - 8.0,
+                        name_col,
+                        true,
+                    );
+                    text_renderer.draw_text_truncated(
+                        buf,
+                        &item.size_formatted,
+                        anim_x + 4.0,
+                        anim_y + 58.0 * anim_scale,
+                        8.0,
+                        anim_w - 8.0,
+                        size_col,
+                        false,
+                    );
+
+                    // Clicking card copies to clipboard (ready to Ctrl+V into WhatsApp/Discord/Notepad)!
+                    if hover_p < 0.25 {
+                        self.click_targets.push((card_rect, ClickAction::OpenShelfItem(i)));
+
+                        if is_hovered && state.dragging_shelf_index != Some(i) {
+                            let remove_rect = Rect {
+                                x: card_rect.x + card_rect.w - 14.0,
+                                y: card_rect.y + 2.0,
+                                w: 12.0,
+                                h: 12.0,
+                            };
+                            draw_close_button(buf, remove_rect.x + 6.0, remove_rect.y + 6.0, 5.5, true);
+                            self.click_targets.push((remove_rect, ClickAction::RemoveShelfItem(i)));
+                        }
+                    }
                 }
             }
+        }
+
+        // Dedicated animated drop landing zone shown ONLY while hovering an external drag-in over Notch
+        if hover_p > 0.03 {
+            let dz_a = hover_p * opacity;
+            let pulse = 0.72 + 0.28 * (state.anim_time * 5.0).sin().abs();
+            draw_rounded_rect(
+                buf,
+                box_x + 3.0,
+                box_y + 3.0,
+                box_w - 6.0,
+                box_h - 6.0,
+                10.0,
+                Color::rgba(14, 165, 233, 0.16 * dz_a),
+            );
+            draw_rounded_rect_stroke(
+                buf,
+                box_x + 3.0,
+                box_y + 3.0,
+                box_w - 6.0,
+                box_h - 6.0,
+                10.0,
+                1.6,
+                Color::rgba(56, 189, 248, (0.45 + 0.45 * pulse) * dz_a),
+            );
+
+            let cx = box_x + box_w * 0.5;
+            let bob = (state.anim_time * 5.5).sin() * 2.8;
+            let arrow_col = Color::rgba(56, 189, 248, 0.96 * dz_a);
+            let ay = box_y + 16.0 + bob;
+            // Downward drop arrow (stem + angled chevron + tray cradle)
+            draw_rounded_rect(buf, cx - 1.4, ay - 6.0, 2.8, 11.0, 1.2, arrow_col);
+            draw_circle(buf, cx - 3.6, ay + 2.5, 1.5, arrow_col);
+            draw_circle(buf, cx + 3.6, ay + 2.5, 1.5, arrow_col);
+            draw_circle(buf, cx, ay + 5.2, 1.6, arrow_col);
+            draw_rounded_rect(buf, cx - 9.0, box_y + 27.0, 18.0, 2.2, 1.0, Color::rgba(56, 189, 248, 0.75 * dz_a));
+
+            let drop_title = "Drop here to add to Shelf";
+            let (dtw, _) = text_renderer.measure_text(drop_title, 11.5, true);
+            text_renderer.draw_text(
+                buf,
+                drop_title,
+                cx - dtw * 0.5,
+                box_y + 46.0,
+                11.5,
+                Color::rgba(palette.primary_fg.r, palette.primary_fg.g, palette.primary_fg.b, dz_a),
+                true,
+            );
+            let sub_msg = format!("Release to save · {}/5 items", state.shelf.items.len());
+            let (smw, _) = text_renderer.measure_text(&sub_msg, 9.2, false);
+            text_renderer.draw_text(
+                buf,
+                &sub_msg,
+                cx - smw * 0.5,
+                box_y + 61.0,
+                9.2,
+                Color::rgba(palette.secondary_fg.r, palette.secondary_fg.g, palette.secondary_fg.b, dz_a),
+                false,
+            );
         }
     }
 
@@ -2191,11 +2502,7 @@ fn wrap_lyric_line<'a>(
 
         // VERTICAL DIVIDER LINE between task list and right controls
         let div_x = x + 272.0;
-        let min_y = (y + 60.0) as usize;
-        let max_y = (y + 154.0) as usize;
-        for py in min_y..=max_y {
-            buf.blend_pixel(div_x as usize, py, palette.divider_col.r, palette.divider_col.g, palette.divider_col.b, palette.divider_col.a);
-        }
+        draw_rounded_rect(buf, div_x, y + 60.0, 1.0, 94.0, 0.5, palette.divider_col);
 
         // RIGHT COLUMN: Statistics "X/Y Task Done Today" & Action Controls
         let right_x = x + 288.0;
@@ -2476,11 +2783,7 @@ fn wrap_lyric_line<'a>(
 
         // VERTICAL DIVIDER LINE between panes
         let div_x = left_x + left_w + 10.0;
-        let min_y = (y + 60.0) as usize;
-        let max_y = (y + 158.0) as usize;
-        for py in min_y..=max_y {
-            buf.blend_pixel(div_x as usize, py, palette.divider_col.r, palette.divider_col.g, palette.divider_col.b, palette.divider_col.a);
-        }
+        draw_rounded_rect(buf, div_x, y + 60.0, 1.0, 98.0, 0.5, palette.divider_col);
 
         // RIGHT PANE: Daily Agenda & Events
         let right_x = div_x + 12.0;
@@ -2746,16 +3049,22 @@ fn wrap_lyric_line<'a>(
         let prog = state.focus_timer.progress();
 
         // Background ring
-        let r_min_x = (ring_cx - ring_r - 2.0).floor().max(0.0) as usize;
-        let r_max_x = (ring_cx + ring_r + 2.0).ceil().min(buf.width as f32 - 1.0) as usize;
-        let r_min_y = (ring_cy - ring_r - 2.0).floor().max(0.0) as usize;
-        let r_max_y = (ring_cy + ring_r + 2.0).ceil().min(buf.height as f32 - 1.0) as usize;
+        let s = buf.scale;
+        let phys_cx = ring_cx * s;
+        let phys_cy = ring_cy * s;
+        let phys_r = ring_r * s;
+        let half_w = 1.2 * s;
+        let r_min_x = (phys_cx - phys_r - 2.0 * s).floor().max(0.0) as usize;
+        let r_max_x = (phys_cx + phys_r + 2.0 * s).ceil().min(buf.width as f32 - 1.0) as usize;
+        let r_min_y = (phys_cy - phys_r - 2.0 * s).floor().max(0.0) as usize;
+        let r_max_y = (phys_cy + phys_r + 2.0 * s).ceil().min(buf.height as f32 - 1.0) as usize;
         let (ring_r_ch, ring_g_ch, ring_b_ch) = if is_light { (15, 23, 42) } else { (255, 255, 255) };
         for py in r_min_y..=r_max_y {
             for px in r_min_x..=r_max_x {
-                let d = ((px as f32 + 0.5 - ring_cx).hypot(py as f32 + 0.5 - ring_cy) - ring_r).abs();
-                if d < 1.2 {
-                    buf.blend_pixel(px, py, ring_r_ch, ring_g_ch, ring_b_ch, (1.2 - d) * 0.16 * opacity);
+                let d = ((px as f32 + 0.5 - phys_cx).hypot(py as f32 + 0.5 - phys_cy) - phys_r).abs();
+                if d < half_w {
+                    let cov = ((half_w - d) / s).clamp(0.0, 1.2);
+                    buf.blend_pixel(px, py, ring_r_ch, ring_g_ch, ring_b_ch, cov * 0.16 * opacity);
                 }
             }
         }
@@ -3524,7 +3833,7 @@ fn wrap_lyric_line<'a>(
                 .assistant
                 .thinking_label
                 .as_deref()
-                .unwrap_or("Sedang memproses");
+                .unwrap_or("Processing");
             let thinking_msg = format!("{}{}", base, dots);
             let thinking_lines = Self::wrap_text_lines(
                 &thinking_msg,
@@ -3586,12 +3895,12 @@ fn wrap_lyric_line<'a>(
             }
         } else {
             let placeholder_intro = if state.assistant.is_groq {
-                "Tanyakan apa saja ke Groq AI (Cepat & Bebas Batas)..."
+                "Ask Groq AI anything (Fast & Free LPU)..."
             } else {
-                "Tanyakan apa saja ke Gemini AI..."
+                "Ask Gemini AI anything..."
             };
             text_renderer.draw_text(buf, placeholder_intro, card_x + 14.0, card_y + 42.0, Self::ASSISTANT_BODY_FONT_SIZE, palette.primary_fg, true);
-            let example_hint = "Contoh: \"play lagu ...\", \"set musik edge app\", \"pasang timer 25m\", \"cuaca\"";
+            let example_hint = "Try: \"play song ...\", \"set music edge app\", \"timer 25m\", \"weather\"";
             let hint_lines = Self::wrap_text_lines(example_hint, max_text_w, text_renderer, 11.0, 3);
             for (i, line) in hint_lines.iter().enumerate() {
                 text_renderer.draw_text(buf, line, card_x + 14.0, card_y + 62.0 + (i as f32) * 16.5, 11.0, palette.secondary_fg, false);
@@ -4356,25 +4665,26 @@ fn wrap_lyric_line<'a>(
         theme_progress: f32,
         backdrop: Option<&BackdropBlur>,
     ) {
-        if progress <= 0.01 && sub.is_dismissing {
+        let Some((sub_x, sub_y, sub_w, sub_h, sub_r, sub_opacity)) =
+            Self::compute_sub_notification_rect(buf.logical_width(), target_y, sub, progress, opacity)
+        else {
             return;
-        }
-
+        };
         let p = progress.clamp(0.0, 1.05);
-        let sub_w = 340.0 + (400.0 - 340.0) * p.min(1.0);
-        let sub_h = 44.0;
-        let sub_r = 22.0;
-        let sub_x = (buf.width as f32 - sub_w) * 0.5;
-        // Slide-down entrance animation: emerges smoothly from behind the bottom border of the dynamic island
-        let sub_y = target_y - (1.0 - p.min(1.0)) * 18.0;
-        let sub_opacity = opacity * p.clamp(0.0, 1.0);
-
-        if sub_opacity <= 0.01 {
-            return;
-        }
 
         // Draw Liquid Glass Pill underneath
-        if let Some(bd) = backdrop {
+        if self.use_gpu_backdrop {
+            draw_floating_pill_liquid_glass_gpu_overlay(
+                buf,
+                sub_x,
+                sub_y,
+                sub_w,
+                sub_h,
+                sub_r,
+                sub_opacity,
+                theme_progress,
+            );
+        } else if let Some(bd) = backdrop {
             draw_floating_pill_liquid_glass_with_backdrop(
                 buf,
                 sub_x,
@@ -4542,11 +4852,15 @@ fn wrap_lyric_line<'a>(
                     }
                     ClipboardKind::File => {
                         draw_file_icon(buf, sub_x + 19.0, cy - 6.0, 12.0, sub_icon_color);
-                        format!("Disalin ({} file)", item_count)
+                        if *item_count == 1 {
+                            "Copied (1 file)".to_string()
+                        } else {
+                            format!("Copied ({} files)", item_count)
+                        }
                     }
                     ClipboardKind::Text => {
                         draw_clipboard_icon(buf, sub_x + 24.0, cy, 12.0, sub_icon_color);
-                        "Disalin ke Clipboard".to_string()
+                        "Copied to Clipboard".to_string()
                     }
                 };
                 let content_x = sub_x + 46.0;
@@ -4870,51 +5184,92 @@ fn render_album_art_tile(
     art_h: usize,
     opacity: f32,
 ) {
-    let r = 8.0;
+    let r = (size * 0.22).min(8.0);
     if let Some(pixels) = artwork {
         if art_w > 0 && art_h > 0 && pixels.len() >= art_w * art_h {
-            let min_x = x.floor().max(0.0) as usize;
-            let max_x = (x + size).ceil().min(buf.width as f32) as usize;
-            let min_y = y.floor().max(0.0) as usize;
-            let max_y = (y + size).ceil().min(buf.height as f32) as usize;
+            let s = buf.scale;
+            let px0 = x * s;
+            let py0 = y * s;
+            let psize = (size * s).max(1.0);
+            let pr = r * s;
+            let min_x = px0.floor().max(0.0) as usize;
+            let max_x = (px0 + psize).ceil().min(buf.width as f32) as usize;
+            let min_y = py0.floor().max(0.0) as usize;
+            let max_y = (py0 + psize).ceil().min(buf.height as f32) as usize;
 
             for py in min_y..max_y {
                 let p_yf = py as f32 + 0.5;
-                let v = ((p_yf - y) / size).clamp(0.0, 1.0);
-                let src_y = ((v * (art_h - 1) as f32).round() as usize).min(art_h - 1);
+                let v = ((p_yf - py0) / psize).clamp(0.0, 1.0);
+                let fy = v * (art_h - 1) as f32;
+                let y0 = (fy.floor() as usize).min(art_h - 1);
+                let y1 = (y0 + 1).min(art_h - 1);
+                let wy = fy - y0 as f32;
 
                 for px in min_x..max_x {
                     let p_xf = px as f32 + 0.5;
-                    let u = ((p_xf - x) / size).clamp(0.0, 1.0);
-                    let src_x = ((u * (art_w - 1) as f32).round() as usize).min(art_w - 1);
+                    let u = ((p_xf - px0) / psize).clamp(0.0, 1.0);
+                    let fx = u * (art_w - 1) as f32;
+                    let x0 = (fx.floor() as usize).min(art_w - 1);
+                    let x1 = (x0 + 1).min(art_w - 1);
+                    let wx = fx - x0 as f32;
 
-                    let dx = if p_xf < x + r {
-                        x + r - p_xf
-                    } else if p_xf > x + size - r {
-                        p_xf - (x + size - r)
+                    let dx = if p_xf < px0 + pr {
+                        px0 + pr - p_xf
+                    } else if p_xf > px0 + psize - pr {
+                        p_xf - (px0 + psize - pr)
                     } else {
                         0.0
                     };
-                    let dy = if p_yf < y + r {
-                        y + r - p_yf
-                    } else if p_yf > y + size - r {
-                        p_yf - (y + size - r)
+                    let dy = if p_yf < py0 + pr {
+                        py0 + pr - p_yf
+                    } else if p_yf > py0 + psize - pr {
+                        p_yf - (py0 + psize - pr)
                     } else {
                         0.0
                     };
                     let dist = (dx * dx + dy * dy).sqrt();
                     let coverage = if dx > 0.0 && dy > 0.0 {
-                        (r + 0.5 - dist).clamp(0.0, 1.0)
+                        (pr + 0.5 - dist).clamp(0.0, 1.0)
                     } else {
                         1.0
                     };
 
                     if coverage > 0.01 {
-                        let src_px = pixels[src_y * art_w + src_x];
-                        let sa = ((src_px >> 24) & 0xFF) as f32 / 255.0 * opacity * coverage;
-                        let sr = ((src_px >> 16) & 0xFF) as u8;
-                        let sg = ((src_px >> 8) & 0xFF) as u8;
-                        let sb = (src_px & 0xFF) as u8;
+                        let p00 = pixels[y0 * art_w + x0];
+                        let p10 = pixels[y0 * art_w + x1];
+                        let p01 = pixels[y1 * art_w + x0];
+                        let p11 = pixels[y1 * art_w + x1];
+
+                        let w00 = (1.0 - wx) * (1.0 - wy);
+                        let w10 = wx * (1.0 - wy);
+                        let w01 = (1.0 - wx) * wy;
+                        let w11 = wx * wy;
+
+                        let sa = (((p00 >> 24) & 0xFF) as f32 * w00
+                            + ((p10 >> 24) & 0xFF) as f32 * w10
+                            + ((p01 >> 24) & 0xFF) as f32 * w01
+                            + ((p11 >> 24) & 0xFF) as f32 * w11)
+                            / 255.0
+                            * opacity
+                            * coverage;
+                        let sr = (((p00 >> 16) & 0xFF) as f32 * w00
+                            + ((p10 >> 16) & 0xFF) as f32 * w10
+                            + ((p01 >> 16) & 0xFF) as f32 * w01
+                            + ((p11 >> 16) & 0xFF) as f32 * w11)
+                            .round()
+                            .clamp(0.0, 255.0) as u8;
+                        let sg = (((p00 >> 8) & 0xFF) as f32 * w00
+                            + ((p10 >> 8) & 0xFF) as f32 * w10
+                            + ((p01 >> 8) & 0xFF) as f32 * w01
+                            + ((p11 >> 8) & 0xFF) as f32 * w11)
+                            .round()
+                            .clamp(0.0, 255.0) as u8;
+                        let sb = ((p00 & 0xFF) as f32 * w00
+                            + (p10 & 0xFF) as f32 * w10
+                            + (p01 & 0xFF) as f32 * w01
+                            + (p11 & 0xFF) as f32 * w11)
+                            .round()
+                            .clamp(0.0, 255.0) as u8;
                         buf.blend_pixel(px, py, sr, sg, sb, sa);
                     }
                 }
@@ -4924,13 +5279,14 @@ fn render_album_art_tile(
         }
     }
 
-    draw_rounded_rect(buf, x, y, size, size, 10.0, Color::rgba(30, 41, 59, 0.85 * opacity));
-    draw_rounded_rect_stroke(buf, x, y, size, size, 10.0, 1.0, Color::rgba(255, 255, 255, 0.15 * opacity));
+    let fb_r = (size * 0.24).min(10.0);
+    draw_rounded_rect(buf, x, y, size, size, fb_r, Color::rgba(30, 41, 59, 0.85 * opacity));
+    draw_rounded_rect_stroke(buf, x, y, size, size, fb_r, 1.0, Color::rgba(255, 255, 255, 0.15 * opacity));
 
     let cx = x + size * 0.5;
     let cy = y + size * 0.5;
-    draw_circle(buf, cx, cy, 14.0, Color::rgba(56, 189, 248, 0.9 * opacity));
-    draw_circle(buf, cx, cy, 5.0, Color::rgba(15, 23, 42, 0.95 * opacity));
+    draw_circle(buf, cx, cy, (size * 0.29).max(3.5), Color::rgba(56, 189, 248, 0.9 * opacity));
+    draw_circle(buf, cx, cy, (size * 0.10).max(1.5), Color::rgba(15, 23, 42, 0.95 * opacity));
 }
 
 fn format_seconds(secs: u32) -> String {
@@ -5453,7 +5809,7 @@ mod tests {
             let mut buf = PixelBuffer::new(820, 260);
             let mut state = IslandState::new();
             state.mode = IslandMode::Expanded(ExpandedPage::Assistant);
-            state.assistant.last_response = "Halo! Saya Gemini AI asisten desktop Anda. Saya siap membantu menjawab pertanyaan coding, produktivitas, atau menjalankan quick tools langsung dari Dynamic Island.".to_string();
+            state.assistant.last_response = "Hello! I'm your Gemini AI desktop assistant, ready to help with coding, productivity, or quick actions right from the Dynamic Island.".to_string();
 
             let (tx, ty, tw, th, tr_val) = lm.compute_target_geometry(820.0, &state);
             let mut springs = SpringRect::new(tx, ty, tw, th, tr_val);
@@ -5482,7 +5838,7 @@ mod tests {
             let mut state = IslandState::new();
             state.mode = IslandMode::Expanded(ExpandedPage::Assistant);
             state.assistant.is_input_active = true;
-            state.assistant.input.set_text("Ganti settingan refresh rate monitor ke 144Hz");
+            state.assistant.input.set_text("Change monitor refresh rate to 144Hz");
             state.assistant.input.select_all();
 
             let (tx, ty, tw, th, tr_val) = lm.compute_target_geometry(820.0, &state);
@@ -5505,7 +5861,7 @@ mod tests {
             state.glass_theme = GlassTheme::FrostedLight;
             state.theme_spring.snap_to(0.0);
             state.mode = IslandMode::Expanded(ExpandedPage::Assistant);
-            state.assistant.last_response = "Halo! Saya asisten desktop bertenaga Groq Cloud LPU. Sangat cepat dan bebas kuota ketat!".to_string();
+            state.assistant.last_response = "Hello! I'm your desktop assistant powered by Groq Cloud LPU — fast and responsive!".to_string();
 
             let (tx, ty, tw, th, tr_val) = lm.compute_target_geometry(820.0, &state);
             let mut springs = SpringRect::new(tx, ty, tw, th, tr_val);
@@ -5813,7 +6169,7 @@ mod tests {
                 let mut buf = PixelBuffer::new(820, 260);
                 let mut state = IslandState::new();
                 state.mode = IslandMode::Expanded(ExpandedPage::Assistant);
-                state.assistant.last_response = "Ini adalah teks jawaban AI dengan kontras tinggi agar mudah dibaca di latar apa pun.".to_string();
+                state.assistant.last_response = "Sample high-contrast AI reply text for readability verification across bright and mid-tone backdrops.".to_string();
 
                 let mut bd = BackdropBlur::new(820, 240);
                 bd.raw_buffer.fill(bg_pixel);

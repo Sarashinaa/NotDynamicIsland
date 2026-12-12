@@ -167,6 +167,10 @@ pub struct IslandState {
     pub caps_lock: bool,
     pub anim_time: f32,
     pub media_progress_accum: f32,
+    pub playback_anchor_pos: f64,
+    pub playback_anchor_time: Instant,
+    pub playback_rate: f64,
+    pub playback_clock_track_key: String,
     pub is_dragging_slider: bool,
     pub drag_seek_secs: Option<u32>,
     pub wheel_accum: i32,
@@ -174,7 +178,19 @@ pub struct IslandState {
     pub lyrics_scroll_y: f32,
     pub lyrics_manual_scroll: f32,
     pub lyrics_manual_until: Option<Instant>,
+    pub show_resting_lyrics: bool,
+    pub resting_lyrics_version: u64,
+    pub resting_lyric_idx: Option<usize>,
+    pub resting_lyric_text: String,
+    pub resting_lyric_target_w: f32,
+    pub resting_lyric_last_shrink: Option<Instant>,
+    pub resting_lyric_fade: Spring,
     pub pending_shelf_drag: Option<(usize, f32, f32)>,
+    pub is_external_drag_over: bool,
+    pub shelf_drop_hover_spring: Spring,
+    pub shelf_drop_flash_spring: Spring,
+    pub dragging_shelf_index: Option<usize>,
+    pub shelf_drag_out_spring: Spring,
     pub privacy: PrivacyStatus,
     pub focus_timer: FocusTimer,
     pub calendar: CalendarManager,
@@ -196,6 +212,7 @@ impl IslandState {
         let (bat, chg) = query_battery_status();
         let saved_theme = Self::load_saved_glass_theme();
         let saved_shape = Self::load_saved_shape();
+        let saved_resting_lyrics = Self::load_saved_resting_lyrics();
         let initial_theme_val = match saved_theme {
             GlassTheme::DarkObsidian => 1.0,
             GlassTheme::FrostedLight => 0.0,
@@ -203,6 +220,10 @@ impl IslandState {
         let theme_spring = Spring::new(initial_theme_val, 280.0, 24.0, 1.0);
         let sub_notif_spring = Spring::new(0.0, 320.0, 24.0, 1.0);
         let dock_pos = Spring::new(0.0, 260.0, 24.0, 1.0);
+        let resting_lyric_fade = Spring::new(1.0, 320.0, 26.0, 1.0);
+        let shelf_drop_hover_spring = Spring::new(0.0, 380.0, 26.0, 1.0);
+        let shelf_drop_flash_spring = Spring::new(0.0, 240.0, 20.0, 1.0);
+        let shelf_drag_out_spring = Spring::new(0.0, 360.0, 26.0, 1.0);
         Self {
             mode: IslandMode::Resting,
             previous_mode: IslandMode::Resting,
@@ -227,6 +248,10 @@ impl IslandState {
             caps_lock: false,
             anim_time: 0.0,
             media_progress_accum: 0.0,
+            playback_anchor_pos: 0.0,
+            playback_anchor_time: Instant::now(),
+            playback_rate: 1.0,
+            playback_clock_track_key: String::new(),
             is_dragging_slider: false,
             drag_seek_secs: None,
             wheel_accum: 0,
@@ -234,7 +259,19 @@ impl IslandState {
             lyrics_scroll_y: 0.0,
             lyrics_manual_scroll: 0.0,
             lyrics_manual_until: None,
+            show_resting_lyrics: saved_resting_lyrics,
+            resting_lyrics_version: 0,
+            resting_lyric_idx: None,
+            resting_lyric_text: String::new(),
+            resting_lyric_target_w: 256.0,
+            resting_lyric_last_shrink: None,
+            resting_lyric_fade,
             pending_shelf_drag: None,
+            is_external_drag_over: false,
+            shelf_drop_hover_spring,
+            shelf_drop_flash_spring,
+            dragging_shelf_index: None,
+            shelf_drag_out_spring,
             privacy: PrivacyStatus::default(),
             focus_timer: FocusTimer::new(),
             calendar: CalendarManager::new(),
@@ -314,6 +351,39 @@ impl IslandState {
         let _ = std::fs::write(Self::get_shape_path(), val);
     }
 
+    fn get_resting_lyrics_path() -> std::path::PathBuf {
+        let app_data = std::env::var("APPDATA").unwrap_or_default();
+        if !app_data.is_empty() {
+            let p = std::path::PathBuf::from(app_data).join("NotDynamicIsland");
+            let _ = std::fs::create_dir_all(&p);
+            p.join("resting_lyrics.txt")
+        } else {
+            std::path::PathBuf::from("resting_lyrics.txt")
+        }
+    }
+
+    fn load_saved_resting_lyrics() -> bool {
+        let content = std::fs::read_to_string(Self::get_resting_lyrics_path()).ok();
+        parse_resting_lyrics_pref(content.as_deref())
+    }
+
+    pub fn toggle_resting_lyrics(&mut self) {
+        self.show_resting_lyrics = !self.show_resting_lyrics;
+        if !self.show_resting_lyrics {
+            self.reset_resting_lyrics();
+        }
+        let val = if self.show_resting_lyrics { "on" } else { "off" };
+        let _ = std::fs::write(Self::get_resting_lyrics_path(), val);
+    }
+
+    pub fn reset_resting_lyrics(&mut self) {
+        self.resting_lyrics_version = 0;
+        self.resting_lyric_idx = None;
+        self.resting_lyric_text.clear();
+        self.resting_lyric_target_w = 256.0;
+        self.resting_lyric_last_shrink = None;
+    }
+
     pub fn set_call_active(&mut self, active: bool, is_video: bool, app_name: String) {
         if active {
             if !self.active_call.is_active || self.active_call.app_name != app_name {
@@ -334,7 +404,36 @@ impl IslandState {
     }
 
     pub fn get_current_playback_time(&self) -> f32 {
-        (self.media_info.position_secs as f32) + self.media_progress_accum
+        if self.is_dragging_slider {
+            if let Some(s) = self.drag_seek_secs {
+                return s as f32;
+            }
+        }
+        if !self.media_info.is_playing || !self.media_info.has_media {
+            return self.playback_anchor_pos.max(0.0) as f32;
+        }
+        let elapsed = self.playback_anchor_time.elapsed().as_secs_f64();
+        let rate = self.playback_rate.clamp(0.25, 4.0);
+        let est = self.playback_anchor_pos + elapsed * rate;
+        let dur = if self.media_info.duration_f64 > 0.0 {
+            self.media_info.duration_f64
+        } else {
+            self.media_info.duration_secs as f64
+        };
+        if dur > 0.0 {
+            est.clamp(0.0, dur) as f32
+        } else {
+            est.max(0.0) as f32
+        }
+    }
+
+    pub fn seek_clock(&mut self, pos_secs: f64) {
+        let clamped = pos_secs.max(0.0);
+        self.playback_anchor_pos = clamped;
+        self.playback_anchor_time = Instant::now();
+        self.media_progress_accum = 0.0;
+        self.media_info.position_f64 = clamped;
+        self.media_info.position_secs = clamped.floor() as u32;
     }
 
     pub fn scroll_lyrics(&mut self, delta: f32) {
@@ -577,6 +676,65 @@ impl IslandState {
         let is_now_playing = info.is_playing;
         let had_media = self.media_info.has_media;
         let has_media_now = info.has_media;
+
+        let new_key = format!("{}\x1f{}", info.title, info.artist);
+        let track_changed = new_key != self.playback_clock_track_key || (!had_media && has_media_now);
+        let reported_pos = if info.position_f64 > 0.0 {
+            info.position_f64
+        } else {
+            info.position_secs as f64
+        };
+        let cur_est = self.get_current_playback_time() as f64;
+        self.playback_rate = if info.playback_rate > 0.0 {
+            info.playback_rate.clamp(0.25, 4.0)
+        } else {
+            1.0
+        };
+
+        if track_changed {
+            self.playback_clock_track_key = new_key;
+            self.playback_anchor_pos = reported_pos.max(0.0);
+            self.playback_anchor_time = Instant::now();
+            self.media_progress_accum = 0.0;
+            self.lyrics_manual_scroll = 0.0;
+            self.lyrics_manual_until = None;
+            self.reset_resting_lyrics();
+        } else if !is_now_playing {
+            let drift = (reported_pos - cur_est).abs();
+            self.playback_anchor_pos = if drift > 1.8 || (!was_playing && drift > 0.6) {
+                reported_pos.max(0.0)
+            } else {
+                cur_est.max(0.0)
+            };
+            self.playback_anchor_time = Instant::now();
+            self.media_progress_accum = 0.0;
+        } else if !was_playing {
+            // Resumed from pause: accept authoritative player timestamp only on meaningful diff
+            let drift = (reported_pos - cur_est).abs();
+            self.playback_anchor_pos = if drift > 1.2 {
+                reported_pos.max(0.0)
+            } else {
+                cur_est.max(reported_pos).max(0.0)
+            };
+            self.playback_anchor_time = Instant::now();
+            self.media_progress_accum = 0.0;
+        } else {
+            // Continuously playing same track: monotonic clock prevents GSMTC integer/polling jitter
+            // from stepping backward across a lyric line threshold.
+            let drift = reported_pos - cur_est;
+            if drift.abs() > 1.8 {
+                // Genuine user seek (forward jump or rewind >= ~2s)
+                self.playback_anchor_pos = reported_pos.max(0.0);
+                self.playback_anchor_time = Instant::now();
+                self.media_progress_accum = 0.0;
+            } else if drift > 0.45 {
+                // Gently catch up without skipping large chunks
+                self.playback_anchor_pos = (cur_est + drift * 0.4).max(0.0);
+                self.playback_anchor_time = Instant::now();
+                self.media_progress_accum = 0.0;
+            }
+        }
+
         self.media_info = info;
 
         // If media just started playing and island is in Resting, switch to Closed (or brief notification)
@@ -598,8 +756,20 @@ impl IslandState {
             woke = true;
         }
 
-        // While user is actively typing, dragging slider, or island is pinned open by hotkey, pause unhover collapse
-        if self.todo.is_input_active || self.assistant.is_input_active || self.is_dragging_slider || self.is_pinned_open {
+        // Decay Shelf drop-accepted flash rim pulse smoothly after peaking
+        if self.shelf_drop_flash_spring.target > 0.5 && self.shelf_drop_flash_spring.current >= 0.85 {
+            self.shelf_drop_flash_spring.set_target(0.0);
+            woke = true;
+        }
+
+        // While user is actively typing, dragging slider, dragging files over/out of Shelf, or island is pinned open by hotkey, pause unhover collapse
+        if self.todo.is_input_active
+            || self.assistant.is_input_active
+            || self.is_dragging_slider
+            || self.is_external_drag_over
+            || self.dragging_shelf_index.is_some()
+            || self.is_pinned_open
+        {
             return woke;
         }
 
@@ -693,6 +863,38 @@ pub(crate) fn parse_saved_shape(content: Option<&str>) -> IslandShape {
     IslandShape::FloatingPill
 }
 
+pub(crate) fn parse_resting_lyrics_pref(content: Option<&str>) -> bool {
+    if let Some(raw) = content {
+        let t = raw.trim();
+        if t.eq_ignore_ascii_case("off")
+            || t.eq_ignore_ascii_case("false")
+            || t == "0"
+            || t.eq_ignore_ascii_case("no")
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Computes target pill width for live resting lyrics with hysteresis so small line-length
+/// differences do not constantly resize the notch.
+pub fn compute_resting_lyric_width(current_w: f32, text_w: f32, max_pill_w: f32, can_shrink: bool) -> f32 {
+    let base_w = 256.0_f32;
+    let clamped_max = max_pill_w.max(base_w);
+    // Reserve space for: 30px left battery ring + 38px right sound wave + 16px breathing pad = 84px
+    let desired = (text_w + 84.0).clamp(base_w, clamped_max);
+    let cur = current_w.clamp(base_w, clamped_max);
+
+    if desired > cur + 14.0 {
+        desired
+    } else if can_shrink && (cur - desired) > 44.0 {
+        desired
+    } else {
+        cur
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -712,5 +914,71 @@ mod tests {
         assert_eq!(parse_saved_glass_theme(Some("light")), GlassTheme::FrostedLight);
         assert_eq!(parse_saved_glass_theme(Some("dark")), GlassTheme::DarkObsidian);
         assert_eq!(parse_saved_glass_theme(Some("Obsidian")), GlassTheme::DarkObsidian);
+
+        assert!(parse_resting_lyrics_pref(None));
+        assert!(parse_resting_lyrics_pref(Some("on")));
+        assert!(!parse_resting_lyrics_pref(Some("off\n")));
+    }
+
+    #[test]
+    fn test_resting_lyric_width_hysteresis() {
+        // Minor difference near 256px stays at 256px
+        assert_eq!(compute_resting_lyric_width(256.0, 175.0, 540.0, true), 256.0);
+        // Significantly longer line grows (> +14px threshold -> desired 384)
+        let wide = compute_resting_lyric_width(256.0, 300.0, 540.0, true);
+        assert!((wide - 384.0).abs() < 0.01);
+        // Small shrink (-28px) should stay at 388px to avoid visual jitter
+        assert_eq!(compute_resting_lyric_width(wide, 272.0, 540.0, true), wide);
+        // Large shrink (> 44px) is blocked while cooldown !can_shrink
+        assert_eq!(compute_resting_lyric_width(wide, 150.0, 540.0, false), wide);
+        // Large shrink (> 44px) succeeds once cooldown expires
+        assert_eq!(compute_resting_lyric_width(wide, 150.0, 540.0, true), 256.0);
+    }
+
+    #[test]
+    fn test_monotonic_update_media_clock_ignores_small_backward_jitter() {
+        let mut s = IslandState::new();
+        let base = MediaTrackInfo {
+            has_media: true,
+            is_playing: true,
+            title: "Song A".into(),
+            artist: "Artist A".into(),
+            position_secs: 20,
+            position_f64: 20.4,
+            duration_secs: 180,
+            duration_f64: 180.0,
+            playback_rate: 1.0,
+            ..Default::default()
+        };
+        s.update_media(base.clone());
+        // Simulate polling jitter reporting 19.6s (-0.8s lag)
+        let mut lag = base.clone();
+        lag.position_secs = 19;
+        lag.position_f64 = 19.6;
+        s.update_media(lag);
+        assert!(s.get_current_playback_time() >= 20.39);
+
+        // Genuine backward seek (-5s) snaps back cleanly
+        let mut seek_back = base.clone();
+        seek_back.position_secs = 14;
+        seek_back.position_f64 = 14.0;
+        s.update_media(seek_back);
+        assert!(s.get_current_playback_time() < 15.0);
+
+        // Track switch resets clock immediately
+        let next_track = MediaTrackInfo {
+            has_media: true,
+            is_playing: true,
+            title: "Song B".into(),
+            artist: "Artist B".into(),
+            position_secs: 0,
+            position_f64: 0.2,
+            duration_secs: 200,
+            duration_f64: 200.0,
+            playback_rate: 1.0,
+            ..Default::default()
+        };
+        s.update_media(next_track);
+        assert!(s.get_current_playback_time() < 1.0);
     }
 }

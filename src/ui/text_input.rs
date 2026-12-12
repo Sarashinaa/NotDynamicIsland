@@ -439,13 +439,16 @@ impl TextInput {
             }
             // Blinking caret at position 0
             if is_focused && (anim_time * 2.5).fract() < 0.5 {
-                let caret_x = text_start_x.round() as usize;
-                let top_y = (box_y + 5.0).round() as usize;
-                let bot_y = (box_y + box_h - 5.0).round() as usize;
-                for py in top_y..=bot_y {
-                    buf.blend_pixel(caret_x, py, caret_r, caret_g, caret_b, 0.95 * opacity);
-                    buf.blend_pixel(caret_x + 1, py, caret_r, caret_g, caret_b, 0.95 * opacity);
-                }
+                let caret_h = (box_h - 10.0).max(8.0);
+                draw_rounded_rect(
+                    buf,
+                    text_start_x,
+                    box_y + 5.0,
+                    1.6,
+                    caret_h,
+                    0.8,
+                    Color::rgba(caret_r, caret_g, caret_b, 0.95 * opacity),
+                );
             }
             return;
         }
@@ -504,13 +507,16 @@ impl TextInput {
             let caret_f = render_x + caret_w;
 
             if caret_f >= clip_min_x - 1.0 && caret_f <= clip_max_x + 1.0 {
-                let caret_x = caret_f.round() as usize;
-                let top_y = (box_y + 5.0).round() as usize;
-                let bot_y = (box_y + box_h - 5.0).round() as usize;
-                for py in top_y..=bot_y {
-                    buf.blend_pixel(caret_x, py, caret_r, caret_g, caret_b, 0.98 * opacity);
-                    buf.blend_pixel(caret_x + 1, py, caret_r, caret_g, caret_b, 0.85 * opacity);
-                }
+                let caret_h = (box_h - 10.0).max(8.0);
+                draw_rounded_rect(
+                    buf,
+                    caret_f,
+                    box_y + 5.0,
+                    1.6,
+                    caret_h,
+                    0.8,
+                    Color::rgba(caret_r, caret_g, caret_b, 0.96 * opacity),
+                );
             }
         }
     }

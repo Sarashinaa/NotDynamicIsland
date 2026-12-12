@@ -1,11 +1,11 @@
 //! Power profile & Working Set Memory Trimming
-//! Maintains high timer resolution (1ms) and reclaims page cache on idle.
+//! Uses event-driven high-res waitable timers (zero global timeBeginPeriod(1) tax)
+//! and reclaims page cache once on idle.
 
-/// Configures process power profile: maintains high timer resolution and performance when active
+/// Configures process power profile: allows deep CPU C-states when idle while keeping animations snappy.
 pub fn enable_eco_qos() {
-    // Intentionally keep high timer resolution active (timeBeginPeriod = 1ms)
-    // without throttling execution speed so animations render at true 60-120+ FPS without micro-stutter.
-    // Deep sleep C-states and 0% CPU are natively achieved when idle in GetMessageW.
+    // Frame pacing uses CREATE_WAITABLE_TIMER_HIGH_RESOLUTION during active kinetics only,
+    // avoiding global timeBeginPeriod(1) so idle power stays at ~0.0% CPU and deep C-states.
 }
 
 #[link(name = "psapi")]

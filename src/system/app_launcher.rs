@@ -971,7 +971,7 @@ pub fn create_and_open_new_text_file(
     let folder = resolve_folder_path(folder_hint);
     if !folder.exists() {
         std::fs::create_dir_all(&folder)
-            .map_err(|e| format!("Gagal membuat direktori {:?}: {}", folder, e))?;
+            .map_err(|e| format!("Failed to create directory {:?}: {}", folder, e))?;
     }
 
     let raw_name = file_name.unwrap_or("Catatan_Baru.txt");
@@ -979,7 +979,7 @@ pub fn create_and_open_new_text_file(
 
     let mut file_path = folder.join(&clean_name);
     if file_path.parent() != Some(folder.as_path()) {
-        return Err("Nama file tidak valid".to_string());
+        return Err("Invalid file name".to_string());
     }
     if file_path.exists() {
         let stem = file_path
@@ -996,7 +996,7 @@ pub fn create_and_open_new_text_file(
     }
 
     if !file_path.exists() {
-        std::fs::write(&file_path, "").map_err(|e| format!("Gagal membuat file {:?}: {}", file_path, e))?;
+        std::fs::write(&file_path, "").map_err(|e| format!("Failed to create file {:?}: {}", file_path, e))?;
     }
 
     // Launch Notepad asynchronously with explicit system path and quoted file argument

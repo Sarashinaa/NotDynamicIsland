@@ -27,6 +27,11 @@ impl Spring {
         }
     }
 
+    pub fn with_precision(mut self, precision: f32) -> Self {
+        self.precision = precision.max(0.0001);
+        self
+    }
+
     pub fn set_target(&mut self, target: f32) {
         self.target = target;
     }

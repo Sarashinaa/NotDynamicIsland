@@ -36,6 +36,14 @@ pub fn draw_soft_shadow(
     shadow_blur: f32,
     shadow_opacity: f32,
 ) {
+    let s = buf.scale;
+    let x = x * s;
+    let y = y * s;
+    let w = w * s;
+    let h = h * s;
+    let radius = radius * s;
+    let shadow_blur = shadow_blur * s;
+
     if shadow_opacity <= 0.001 || shadow_blur <= 0.0 {
         return;
     }
@@ -50,22 +58,44 @@ pub fn draw_soft_shadow(
     let cx = x + hx;
     let cy = y + hy;
     let r = radius.min(hx).min(hy);
+    let inner_min_x = (x + r).ceil().max(min_x as f32).min(max_x as f32) as usize;
+    let inner_max_x = (x + w - r).floor().max(min_x as f32).min(max_x as f32) as usize;
+    let inner_min_y = (y + r).ceil().max(min_y as f32).min(max_y as f32) as usize;
+    let inner_max_y = (y + h - r).floor().max(min_y as f32).min(max_y as f32) as usize;
 
     for py in min_y..max_y {
         let p_yf = py as f32 + 0.5;
         let dy = (p_yf - cy).abs() - (hy - r);
+        let skip_interior = py >= inner_min_y && py < inner_max_y && inner_min_x < inner_max_x;
 
-        for px in min_x..max_x {
+        let mut eval_px = |px: usize| {
             let p_xf = px as f32 + 0.5;
             let dx = (p_xf - cx).abs() - (hx - r);
 
-            let dist = dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0) - r;
+            let dist = if dx > 0.0 && dy > 0.0 {
+                dx.hypot(dy) - r
+            } else {
+                dx.max(dy) - r
+            };
             if dist > 0.0 && dist < shadow_blur {
                 // Smooth quadratic falloff
                 let t = dist / shadow_blur;
                 let falloff = (1.0 - t) * (1.0 - t);
                 let a = falloff * shadow_opacity;
                 buf.blend_pixel(px, py, 0, 0, 0, a);
+            }
+        };
+
+        if skip_interior {
+            for px in min_x..inner_min_x {
+                eval_px(px);
+            }
+            for px in inner_max_x..max_x {
+                eval_px(px);
+            }
+        } else {
+            for px in min_x..max_x {
+                eval_px(px);
             }
         }
     }
@@ -81,6 +111,13 @@ pub fn draw_rounded_rect(
     radius: f32,
     color: Color,
 ) {
+    let s = buf.scale;
+    let x = x * s;
+    let y = y * s;
+    let w = w * s;
+    let h = h * s;
+    let radius = radius * s;
+
     if color.a <= 0.001 || w <= 0.0 || h <= 0.0 {
         return;
     }
@@ -104,7 +141,11 @@ pub fn draw_rounded_rect(
             let p_xf = px as f32 + 0.5;
             let dx = (p_xf - cx).abs() - (hx - r);
 
-            let dist = dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0) - r;
+            let dist = if dx > 0.0 && dy > 0.0 {
+                dx.hypot(dy) - r
+            } else {
+                dx.max(dy) - r
+            };
             // Anti-aliased 1-pixel boundary transition
             let coverage = (0.5 - dist).clamp(0.0, 1.0);
             if coverage > 0.0 {
@@ -125,6 +166,14 @@ pub fn draw_rounded_rect_stroke(
     stroke_width: f32,
     color: Color,
 ) {
+    let s = buf.scale;
+    let x = x * s;
+    let y = y * s;
+    let w = w * s;
+    let h = h * s;
+    let radius = radius * s;
+    let stroke_width = stroke_width * s;
+
     if color.a <= 0.001 || w <= 0.0 || h <= 0.0 || stroke_width <= 0.0 {
         return;
     }
@@ -150,7 +199,11 @@ pub fn draw_rounded_rect_stroke(
             let p_xf = px as f32 + 0.5;
             let dx = (p_xf - cx).abs() - (hx - r);
 
-            let dist = dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0) - r;
+            let dist = if dx > 0.0 && dy > 0.0 {
+                dx.hypot(dy) - r
+            } else {
+                dx.max(dy) - r
+            };
             // Distance to stroke perimeter
             let coverage = (0.5 - (dist.abs() - half_stroke)).clamp(0.0, 1.0);
             if coverage > 0.0 {
@@ -162,6 +215,11 @@ pub fn draw_rounded_rect_stroke(
 
 /// Renders an anti-aliased circle
 pub fn draw_circle(buf: &mut PixelBuffer, cx: f32, cy: f32, radius: f32, color: Color) {
+    let s = buf.scale;
+    let cx = cx * s;
+    let cy = cy * s;
+    let radius = radius * s;
+
     if color.a <= 0.001 || radius <= 0.0 {
         return;
     }
@@ -216,7 +274,11 @@ pub fn rounded_rect_sdf(p_xf: f32, p_yf: f32, x: f32, y: f32, w: f32, h: f32, ra
     let r = radius.min(hx).min(hy);
     let dx = (p_xf - cx).abs() - (hx - r);
     let dy = (p_yf - cy).abs() - (hy - r);
-    dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0) - r
+    if dx > 0.0 && dy > 0.0 {
+        dx.hypot(dy) - r
+    } else {
+        dx.max(dy) - r
+    }
 }
 
 /// High-precision Signed Distance Function (SDF) for top notch with:
@@ -262,6 +324,12 @@ pub fn draw_top_notch(
     bottom_radius: f32,
     color: Color,
 ) {
+    let s = buf.scale;
+    let x = x * s;
+    let w = w * s;
+    let h = h * s;
+    let bottom_radius = bottom_radius * s;
+
     if color.a <= 0.001 || w <= 0.0 || h <= 0.0 {
         return;
     }
@@ -301,6 +369,82 @@ pub enum GlassShape {
     FloatingPill { y: f32 },
 }
 
+#[inline(always)]
+fn draw_liquid_glass_rim_and_specular(
+    buf: &mut PixelBuffer,
+    px: usize,
+    py: usize,
+    p_xf: f32,
+    p_yf: f32,
+    cx: f32,
+    half_w: f32,
+    y_offset: f32,
+    vert_t: f32,
+    dist: f32,
+    coverage: f32,
+    opacity: f32,
+    t: f32,
+) {
+    let s = buf.scale;
+    let outer_lim = -1.0 * s;
+    let inner_lim = -2.5 * s;
+    let inner_mid = -1.75 * s;
+    let inner_half = 0.75 * s;
+    let spec_h = 2.2 * s;
+
+    // Dual-Stroke Optical Thickness
+    if dist > outer_lim && dist <= 0.0 {
+        let outer_alpha = (0.38 - vert_t * 0.33) * opacity;
+        buf.blend_pixel(px, py, 255, 255, 255, coverage * outer_alpha);
+    }
+
+    if dist > inner_lim && dist <= outer_lim {
+        let inner_t = (1.0 - (dist - inner_mid).abs() / inner_half).clamp(0.0, 1.0);
+        let inner_alpha = inner_t * (0.08 + (1.0 - t) * 0.03) * opacity;
+        buf.blend_pixel(px, py, 185, 192, 205, coverage * inner_alpha);
+    }
+
+    // Specular Wet-Look Highlight
+    if p_yf >= y_offset && p_yf <= y_offset + spec_h && dist <= 0.0 {
+        let norm_x = (p_xf - cx).abs() / half_w;
+        let fade_x = (1.0 - ((norm_x - 0.38) / 0.45).clamp(0.0, 1.0)).powf(1.5);
+        let vert_sheen = (1.0 - ((p_yf - y_offset) / spec_h)).clamp(0.0, 1.0);
+        let wet_specular = fade_x * vert_sheen * 0.75 * opacity;
+        buf.blend_pixel(px, py, 255, 255, 255, coverage * wet_specular);
+    }
+}
+
+#[inline]
+fn glass_bounds(
+    buf: &PixelBuffer,
+    x: f32,
+    w: f32,
+    h: f32,
+    bottom_radius: f32,
+    shape: GlassShape,
+) -> (f32, f32, usize, usize, usize, usize) {
+    let r_bottom = bottom_radius.min(w * 0.5).min(h * 0.5);
+    let r_top = r_bottom;
+    match shape {
+        GlassShape::TopNotch => (
+            0.0,
+            r_bottom,
+            (x - r_top - 1.0).floor().max(0.0) as usize,
+            (x + w + r_top + 1.0).ceil().min(buf.width as f32) as usize,
+            0usize,
+            (h + 1.0).ceil().min(buf.height as f32) as usize,
+        ),
+        GlassShape::FloatingPill { y } => (
+            y,
+            r_bottom,
+            (x - 2.0).floor().max(0.0) as usize,
+            (x + w + 2.0).ceil().min(buf.width as f32) as usize,
+            (y - 2.0).floor().max(0.0) as usize,
+            (y + h + 2.0).ceil().min(buf.height as f32) as usize,
+        ),
+    }
+}
+
 /// Core liquid glass shader (fallback when backdrop blur is unavailable)
 pub fn draw_liquid_glass_core(
     buf: &mut PixelBuffer,
@@ -312,30 +456,23 @@ pub fn draw_liquid_glass_core(
     theme_progress: f32,
     shape: GlassShape,
 ) {
+    let s = buf.scale;
+    let x = x * s;
+    let w = w * s;
+    let h = h * s;
+    let bottom_radius = bottom_radius * s;
+    let shape = match shape {
+        GlassShape::TopNotch => GlassShape::TopNotch,
+        GlassShape::FloatingPill { y } => GlassShape::FloatingPill { y: y * s },
+    };
+
     if opacity <= 0.001 || w <= 0.0 || h <= 0.0 {
         return;
     }
 
-    let r_bottom = bottom_radius.min(w * 0.5).min(h * 0.5);
+    let (y_offset, r_bottom, min_x, max_x, min_y, max_y) =
+        glass_bounds(buf, x, w, h, bottom_radius, shape);
     let r_top = r_bottom;
-
-    let (y_offset, min_x, max_x, min_y, max_y) = match shape {
-        GlassShape::TopNotch => (
-            0.0,
-            (x - r_top - 1.0).floor().max(0.0) as usize,
-            (x + w + r_top + 1.0).ceil().min(buf.width as f32) as usize,
-            0usize,
-            (h + 1.0).ceil().min(buf.height as f32) as usize,
-        ),
-        GlassShape::FloatingPill { y } => (
-            y,
-            (x - 2.0).floor().max(0.0) as usize,
-            (x + w + 2.0).ceil().min(buf.width as f32) as usize,
-            (y - 2.0).floor().max(0.0) as usize,
-            (y + h + 2.0).ceil().min(buf.height as f32) as usize,
-        ),
-    };
-
     let half_w = w * 0.5;
     let cx = x + half_w;
     let t = theme_progress.clamp(0.0, 1.0);
@@ -362,27 +499,10 @@ pub fn draw_liquid_glass_core(
             if coverage > 0.0 {
                 // 1. Crystal-clear Liquid Glass Substrate
                 buf.blend_pixel(px, py, base_r, base_g, base_b, coverage * base_alpha);
-
-                // 2. Dual-Stroke Optical Thickness
-                if dist > -1.0 && dist <= 0.0 {
-                    let outer_alpha = (0.38 - vert_t * 0.33) * opacity;
-                    buf.blend_pixel(px, py, 255, 255, 255, coverage * outer_alpha);
-                }
-
-                if dist > -2.5 && dist <= -1.0 {
-                    let inner_t = 1.0 - (dist + 1.75).abs() / 0.75;
-                    let inner_alpha = inner_t * (0.08 + (1.0 - t) * 0.03) * opacity;
-                    buf.blend_pixel(px, py, 185, 192, 205, coverage * inner_alpha);
-                }
-
-                // 3. Specular Wet-Look Highlight
-                if p_yf >= y_offset && p_yf <= y_offset + 2.2 && dist <= 0.0 {
-                    let norm_x = (p_xf - cx).abs() / half_w;
-                    let fade_x = (1.0 - ((norm_x - 0.38) / 0.45).clamp(0.0, 1.0)).powf(1.5);
-                    let vert_sheen = (1.0 - ((p_yf - y_offset) / 2.2)).clamp(0.0, 1.0);
-                    let wet_specular = fade_x * vert_sheen * 0.75 * opacity;
-                    buf.blend_pixel(px, py, 255, 255, 255, coverage * wet_specular);
-                }
+                // 2. Dual-stroke rim & specular highlight
+                draw_liquid_glass_rim_and_specular(
+                    buf, px, py, p_xf, p_yf, cx, half_w, y_offset, vert_t, dist, coverage, opacity, t,
+                );
             }
         }
     }
@@ -400,30 +520,23 @@ pub fn draw_liquid_glass_with_backdrop(
     backdrop: &super::backdrop::BackdropBlur,
     shape: GlassShape,
 ) {
+    let s = buf.scale;
+    let x = x * s;
+    let w = w * s;
+    let h = h * s;
+    let bottom_radius = bottom_radius * s;
+    let shape = match shape {
+        GlassShape::TopNotch => GlassShape::TopNotch,
+        GlassShape::FloatingPill { y } => GlassShape::FloatingPill { y: y * s },
+    };
+
     if opacity <= 0.001 || w <= 0.0 || h <= 0.0 {
         return;
     }
 
-    let r_bottom = bottom_radius.min(w * 0.5).min(h * 0.5);
+    let (y_offset, r_bottom, min_x, max_x, min_y, max_y) =
+        glass_bounds(buf, x, w, h, bottom_radius, shape);
     let r_top = r_bottom;
-
-    let (y_offset, min_x, max_x, min_y, max_y) = match shape {
-        GlassShape::TopNotch => (
-            0.0,
-            (x - r_top - 1.0).floor().max(0.0) as usize,
-            (x + w + r_top + 1.0).ceil().min(buf.width as f32) as usize,
-            0usize,
-            (h + 1.0).ceil().min(buf.height as f32) as usize,
-        ),
-        GlassShape::FloatingPill { y } => (
-            y,
-            (x - 2.0).floor().max(0.0) as usize,
-            (x + w + 2.0).ceil().min(buf.width as f32) as usize,
-            (y - 2.0).floor().max(0.0) as usize,
-            (y + h + 2.0).ceil().min(buf.height as f32) as usize,
-        ),
-    };
-
     let half_w = w * 0.5;
     let cx = x + half_w;
     let t = theme_progress.clamp(0.0, 1.0);
@@ -456,32 +569,157 @@ pub fn draw_liquid_glass_with_backdrop(
                 let comp_g = ((bg_g as f32 * (1.0 - tint) + base_g * tint).min(255.0)).round() as u8;
                 let comp_b = ((bg_b as f32 * (1.0 - tint) + base_b * tint).min(255.0)).round() as u8;
 
-                let glass_alpha = opacity;
-                buf.blend_pixel(px, py, comp_r, comp_g, comp_b, coverage * glass_alpha);
-
-                // 2. Dual-Stroke Optical Thickness
-                if dist > -1.0 && dist <= 0.0 {
-                    let outer_alpha = (0.38 - vert_t * 0.33) * opacity;
-                    buf.blend_pixel(px, py, 255, 255, 255, coverage * outer_alpha);
-                }
-
-                if dist > -2.5 && dist <= -1.0 {
-                    let inner_t = 1.0 - (dist + 1.75).abs() / 0.75;
-                    let inner_alpha = inner_t * (0.08 + (1.0 - t) * 0.03) * opacity;
-                    buf.blend_pixel(px, py, 185, 192, 205, coverage * inner_alpha);
-                }
-
-                // 3. Specular Wet-Look Highlight
-                if p_yf >= y_offset && p_yf <= y_offset + 2.2 && dist <= 0.0 {
-                    let norm_x = (p_xf - cx).abs() / half_w;
-                    let fade_x = (1.0 - ((norm_x - 0.38) / 0.45).clamp(0.0, 1.0)).powf(1.5);
-                    let vert_sheen = (1.0 - ((p_yf - y_offset) / 2.2)).clamp(0.0, 1.0);
-                    let wet_specular = fade_x * vert_sheen * 0.75 * opacity;
-                    buf.blend_pixel(px, py, 255, 255, 255, coverage * wet_specular);
-                }
+                buf.blend_pixel(px, py, comp_r, comp_g, comp_b, coverage * opacity);
+                draw_liquid_glass_rim_and_specular(
+                    buf, px, py, p_xf, p_yf, cx, half_w, y_offset, vert_t, dist, coverage, opacity, t,
+                );
             }
         }
     }
+}
+
+/// Translucent Liquid Glass overlay for Native GPU HostBackdropBlur composition:
+/// blends glass tint, outer shadow, dual-stroke refraction rim, and specular highlight
+/// with alpha transparency so DWM composites the live 60-240Hz GPU blur underneath cleanly.
+pub fn draw_liquid_glass_gpu_overlay(
+    buf: &mut PixelBuffer,
+    x: f32,
+    w: f32,
+    h: f32,
+    bottom_radius: f32,
+    opacity: f32,
+    theme_progress: f32,
+    shape: GlassShape,
+) {
+    if opacity <= 0.001 || w <= 0.0 || h <= 0.0 {
+        return;
+    }
+
+    if let GlassShape::FloatingPill { y } = shape {
+        draw_soft_shadow(buf, x, y + 2.0, w, h, bottom_radius, 8.0, 0.16 * opacity);
+    }
+
+    let s = buf.scale;
+    let x = x * s;
+    let w = w * s;
+    let h = h * s;
+    let bottom_radius = bottom_radius * s;
+    let shape = match shape {
+        GlassShape::TopNotch => GlassShape::TopNotch,
+        GlassShape::FloatingPill { y } => GlassShape::FloatingPill { y: y * s },
+    };
+
+    let (y_offset, r_bottom, min_x, max_x, min_y, max_y) =
+        glass_bounds(buf, x, w, h, bottom_radius, shape);
+
+    let r_top = r_bottom;
+    let half_w = w * 0.5;
+    let cx = x + half_w;
+    let t = theme_progress.clamp(0.0, 1.0);
+    let edge_band = 3.5 * s;
+    let flat_top_y = (y_offset + edge_band).ceil().max(min_y as f32).min(max_y as f32) as usize;
+    let flat_bot_y = (y_offset + h - edge_band).floor().max(min_y as f32).min(max_y as f32) as usize;
+
+    for py in min_y..max_y {
+        let p_yf = py as f32 + 0.5;
+        let vert_t = ((p_yf - y_offset) / h).clamp(0.0, 1.0);
+
+        let base_r = (255.0 + (10.0 - 255.0) * t).round() as u8;
+        let base_g = (255.0 + (12.0 - 255.0) * t).round() as u8;
+        let base_b = (255.0 + (16.0 - 255.0) * t).round() as u8;
+
+        let light_tint = 0.05 - vert_t * 0.03;
+        let dark_tint = 0.18 - vert_t * 0.08;
+        let tint_alpha = (light_tint + (dark_tint - light_tint) * t).clamp(0.0, 1.0) * opacity;
+
+        let eval_edge = |buf: &mut PixelBuffer, px: usize| {
+            let p_xf = px as f32 + 0.5;
+            let dist = match shape {
+                GlassShape::TopNotch => top_notch_sdf(p_xf, p_yf, x, w, h, r_bottom, r_top),
+                GlassShape::FloatingPill { y } => rounded_rect_sdf(p_xf, p_yf, x, y, w, h, r_bottom),
+            };
+            let coverage = (0.5 - dist).clamp(0.0, 1.0);
+            if coverage > 0.0 {
+                buf.blend_pixel(px, py, base_r, base_g, base_b, coverage * tint_alpha);
+                draw_liquid_glass_rim_and_specular(
+                    buf, px, py, p_xf, p_yf, cx, half_w, y_offset, vert_t, dist, coverage, opacity, t,
+                );
+            }
+        };
+
+        if py >= flat_top_y && py < flat_bot_y {
+            let need_corner_inset = match shape {
+                GlassShape::FloatingPill { .. } => {
+                    p_yf < y_offset + r_bottom || p_yf > y_offset + h - r_bottom
+                }
+                GlassShape::TopNotch => p_yf > y_offset + h - r_bottom,
+            };
+            let inset = if need_corner_inset {
+                r_bottom + s
+            } else {
+                edge_band
+            };
+            let flat_l = (x + inset).ceil().clamp(min_x as f32, max_x as f32) as usize;
+            let flat_r = (x + w - inset).floor().clamp(min_x as f32, max_x as f32) as usize;
+            if flat_l < flat_r {
+                for px in min_x..flat_l {
+                    eval_edge(buf, px);
+                }
+                let a = (tint_alpha.clamp(0.0, 1.0) * 255.0) as u32;
+                if a > 0 {
+                    let sr = (base_r as u32 * a + 127) / 255;
+                    let sg = (base_g as u32 * a + 127) / 255;
+                    let sb = (base_b as u32 * a + 127) / 255;
+                    let row_off = py * buf.width;
+                    for px in flat_l..flat_r {
+                        buf.blend_premul_at(row_off + px, a, sr, sg, sb);
+                    }
+                }
+                for px in flat_r..max_x {
+                    eval_edge(buf, px);
+                }
+                continue;
+            }
+        }
+
+        for px in min_x..max_x {
+            eval_edge(buf, px);
+        }
+    }
+}
+
+pub fn draw_top_notch_liquid_glass_gpu_overlay(
+    buf: &mut PixelBuffer,
+    x: f32,
+    w: f32,
+    h: f32,
+    bottom_radius: f32,
+    opacity: f32,
+    theme_progress: f32,
+) {
+    draw_liquid_glass_gpu_overlay(buf, x, w, h, bottom_radius, opacity, theme_progress, GlassShape::TopNotch);
+}
+
+pub fn draw_floating_pill_liquid_glass_gpu_overlay(
+    buf: &mut PixelBuffer,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    radius: f32,
+    opacity: f32,
+    theme_progress: f32,
+) {
+    draw_liquid_glass_gpu_overlay(
+        buf,
+        x,
+        w,
+        h,
+        radius,
+        opacity,
+        theme_progress,
+        GlassShape::FloatingPill { y },
+    );
 }
 
 pub fn draw_top_notch_liquid_glass_core(
@@ -599,6 +837,14 @@ pub fn draw_top_notch_shadow(
     shadow_offset_y: f32,
     shadow_opacity: f32,
 ) {
+    let s = buf.scale;
+    let x = x * s;
+    let w = w * s;
+    let h = h * s;
+    let bottom_radius = bottom_radius * s;
+    let shadow_blur = shadow_blur * s;
+    let shadow_offset_y = shadow_offset_y * s;
+
     if shadow_opacity <= 0.001 || shadow_blur <= 0.0 {
         return;
     }
@@ -642,6 +888,12 @@ pub fn draw_top_notch_stroke(
         return;
     }
 
+    let s = buf.scale;
+    let x = x * s;
+    let w = w * s;
+    let h = h * s;
+    let bottom_radius = bottom_radius * s;
+
     let r_bottom = bottom_radius.min(w * 0.5).min(h * 0.5);
     let r_top = r_bottom;
 
@@ -660,13 +912,10 @@ pub fn draw_top_notch_stroke(
             }
 
             let dist = top_notch_sdf(p_xf, p_yf, x, w, h, r_bottom, r_top);
-            let coverage = (0.5 - (dist.abs() - 0.5)).clamp(0.0, 1.0);
+            let half_stroke = 0.5 * s;
+            let coverage = (0.5 - (dist.abs() - half_stroke)).clamp(0.0, 1.0);
             if coverage > 0.0 {
-                // Adaptive 3D glass rim lighting:
-                // Upper shoulders catch direct light -> prominent specular catch-light
-                // Bottom rounded corners catch ambient bounce light
-                // Vertical sides remain clean and subtle
-                let stroke_alpha = if p_yf <= r_top + 2.0 {
+                let stroke_alpha = if p_yf <= r_top + 2.0 * s {
                     color.a * 1.45
                 } else if p_yf >= h - r_bottom {
                     color.a * 0.88
@@ -691,6 +940,11 @@ pub fn draw_ring_meter(
     bg_color: Color,
     fg_color: Color,
 ) {
+    let s = buf.scale;
+    let cx = cx * s;
+    let cy = cy * s;
+    let radius = radius * s;
+    let thickness = thickness * s;
     let half_th = thickness * 0.5;
     let _min_r = radius - half_th;
     let max_r = radius + half_th;

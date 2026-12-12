@@ -6,6 +6,7 @@ pub mod brightness;
 pub mod calendar;
 pub mod color_picker;
 pub mod display;
+pub mod dock;
 pub mod eco_qos;
 pub mod keyboard;
 pub mod lyrics;
@@ -41,8 +42,9 @@ pub use media::{MediaController, WM_APP_MEDIA_CHANGED};
 pub use notifications::{NotificationListener, ToastNotificationPayload, WM_APP_NOTIFICATION_ARRIVED};
 #[allow(unused_imports)]
 pub use network::{
-    NetworkListener, NetworkSpeed, MIN_DOWNLOAD_THRESHOLD_BYTES, WM_APP_NETWORK_CHANGED,
-    WM_APP_NETWORK_TOPOLOGY_CHANGED, WM_APP_TIME_TICK,
+    NetworkConnectionKind, NetworkListener, NetworkSpeed, MIN_DOWNLOAD_THRESHOLD_BYTES,
+    WM_APP_NETWORK_CHANGED, WM_APP_NETWORK_TOPOLOGY_CHANGED, WM_APP_TIME_TICK,
+    WM_APP_TRAY_NETWORK_CHANGED,
 };
 pub use power::{PowerListener, WM_APP_POWER_CHANGED};
 #[allow(unused_imports)]

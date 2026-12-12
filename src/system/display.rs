@@ -9,6 +9,7 @@ use windows::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, EnumDisplaySettingsW, GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow,
     DEVMODEW, ENUM_CURRENT_SETTINGS, HDC, HMONITOR, MONITORINFOEXW, MONITOR_DEFAULTTONEAREST,
 };
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, PostMessageW};
 
 pub const WM_APP_DISPLAY_CURSOR_MOVED: u32 = 0x8016;
@@ -28,13 +29,171 @@ pub enum DisplayTarget {
     Specific(usize), // 1-based monitor index: 1, 2, 3...
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UiScalePref {
+    Auto,
+    Fixed(u32), // percentage, e.g. 100, 125, 150, 175, 200
+}
+
+impl UiScalePref {
+    fn file_path() -> PathBuf {
+        let app_data = std::env::var("APPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| PathBuf::from("."));
+        let dir = app_data.join("NotDynamicIsland");
+        let _ = fs::create_dir_all(&dir);
+        dir.join("ui_scale.txt")
+    }
+
+    pub fn load() -> Self {
+        let content = fs::read_to_string(Self::file_path()).ok();
+        Self::parse(content.as_deref())
+    }
+
+    pub fn parse(raw: Option<&str>) -> Self {
+        if let Some(txt) = raw {
+            let t = txt.trim();
+            if t.eq_ignore_ascii_case("auto") || t.is_empty() {
+                return Self::Auto;
+            }
+            if let Ok(pct) = t.trim_end_matches('%').trim().parse::<u32>() {
+                if (75..=250).contains(&pct) {
+                    return Self::Fixed(pct);
+                }
+            }
+        }
+        Self::Auto
+    }
+
+    pub fn save(self) {
+        let val = match self {
+            Self::Auto => "auto".to_string(),
+            Self::Fixed(pct) => pct.to_string(),
+        };
+        let _ = fs::write(Self::file_path(), val);
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct MonitorInfo {
     pub hmonitor: isize,
     pub index: usize,
     pub is_primary: bool,
     pub rect: RECT,
+    pub work_rect: RECT,
+    pub dpi: u32,
     pub name: String,
+}
+
+pub fn get_dpi_for_monitor(hmon: HMONITOR) -> u32 {
+    if hmon.is_invalid() {
+        return 96;
+    }
+    let mut dx = 96u32;
+    let mut dy = 96u32;
+    unsafe {
+        if GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy).is_ok() && dx >= 72 {
+            return dx.clamp(72, 480);
+        }
+    }
+    96
+}
+
+#[allow(dead_code)]
+pub fn get_dpi_for_window(hwnd: HWND) -> u32 {
+    if hwnd.is_invalid() {
+        return 96;
+    }
+    unsafe {
+        let d = GetDpiForWindow(hwnd);
+        if d >= 72 {
+            return d.clamp(72, 480);
+        }
+        let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        get_dpi_for_monitor(hmon)
+    }
+}
+
+pub fn get_monitor_for_point(pt: POINT) -> MonitorInfo {
+    unsafe {
+        let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        if !hmon.is_invalid() {
+            let mut mi = MONITORINFOEXW::default();
+            mi.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+            if GetMonitorInfoW(hmon, &mut mi.monitorInfo as *mut _ as *mut _).as_bool() {
+                let dpi = get_dpi_for_monitor(hmon);
+                return MonitorInfo {
+                    hmonitor: hmon.0 as isize,
+                    index: 1,
+                    is_primary: (mi.monitorInfo.dwFlags & 1) != 0,
+                    rect: mi.monitorInfo.rcMonitor,
+                    work_rect: mi.monitorInfo.rcWork,
+                    dpi,
+                    name: String::new(),
+                };
+            }
+        }
+    }
+    MonitorInfo {
+        hmonitor: 0,
+        index: 1,
+        is_primary: true,
+        rect: RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        },
+        work_rect: RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        },
+        dpi: 96,
+        name: "Display 1".to_string(),
+    }
+}
+
+pub fn effective_scale_for_monitor(mon: &MonitorInfo, pref: UiScalePref) -> f32 {
+    match pref {
+        UiScalePref::Fixed(pct) => (pct as f32 / 100.0).clamp(0.75, 2.5),
+        UiScalePref::Auto => {
+            if mon.dpi > 96 {
+                (mon.dpi as f32 / 96.0).clamp(1.0, 2.5)
+            } else {
+                // High-resolution monitors running at unscaled 100% OS DPI (e.g. 2560x1440 @ 100% or 4K @ 100%)
+                // still render the 96-DPI 256x32px notch noticeably smaller; adapt proportionally.
+                let min_dim = (mon.rect.right - mon.rect.left).min(mon.rect.bottom - mon.rect.top);
+                if min_dim >= 2000 {
+                    1.50
+                } else if min_dim >= 1400 {
+                    1.20
+                } else {
+                    1.0
+                }
+            }
+        }
+    }
+}
+
+#[allow(dead_code)]
+pub fn effective_scale_for_dpi(dpi: u32, mon_rect: RECT, pref: UiScalePref) -> f32 {
+    let mon = MonitorInfo {
+        hmonitor: 0,
+        index: 1,
+        is_primary: true,
+        rect: mon_rect,
+        work_rect: mon_rect,
+        dpi,
+        name: String::new(),
+    };
+    effective_scale_for_monitor(&mon, pref)
+}
+
+pub fn get_scale_for_point(pt: POINT, pref: UiScalePref) -> f32 {
+    let mon = get_monitor_for_point(pt);
+    effective_scale_for_monitor(&mon, pref)
 }
 
 /// Queries the primary display refresh rate in Hz (e.g. 60, 120, 144, 180, 240). Defaults to 60 if unavailable.
@@ -84,6 +243,7 @@ pub fn get_monitor_refresh_rate_for_window(hwnd: HWND) -> u32 {
 /// - 120Hz / 144Hz displays (8.33ms / 6.94ms VSync): 5ms tick (~200Hz).
 /// - 165Hz / 180Hz displays (6.06ms / 5.55ms VSync): 4ms tick (~250Hz).
 /// - 240Hz+ displays (<=4.16ms VSync): 3ms tick (~333Hz).
+#[allow(dead_code)]
 pub fn hz_to_interval(hz: u32) -> u32 {
     match hz {
         0..=70 => 8,
@@ -95,6 +255,7 @@ pub fn hz_to_interval(hz: u32) -> u32 {
     }
 }
 
+#[allow(dead_code)]
 pub fn get_optimal_animation_interval_for_window(hwnd: HWND) -> u32 {
     let hz = get_monitor_refresh_rate_for_window(hwnd);
     hz_to_interval(hz)
@@ -153,6 +314,8 @@ impl DisplayManager {
                 index: 1,
                 is_primary: true,
                 rect: RECT { left: 0, top: 0, right: 1920, bottom: 1080 },
+                work_rect: RECT { left: 0, top: 0, right: 1920, bottom: 1040 },
+                dpi: 96,
                 name: "Display 1 (Primary)".to_string(),
             });
         }
@@ -163,7 +326,7 @@ impl DisplayManager {
         self.save();
     }
 
-    pub fn get_target_rect(&mut self, cursor_pt: Option<POINT>) -> Option<RECT> {
+    pub fn get_target_monitor(&mut self, cursor_pt: Option<POINT>) -> Option<MonitorInfo> {
         if self.monitors.is_empty() {
             self.refresh();
         }
@@ -224,7 +387,12 @@ impl DisplayManager {
         CURRENT_MON_RIGHT.store(r.right, Ordering::SeqCst);
         CURRENT_MON_BOTTOM.store(r.bottom, Ordering::SeqCst);
 
-        Some(r)
+        Some(chosen.clone())
+    }
+
+    #[allow(dead_code)]
+    pub fn get_target_rect(&mut self, cursor_pt: Option<POINT>) -> Option<RECT> {
+        self.get_target_monitor(cursor_pt).map(|m| m.rect)
     }
 
     pub fn load(&mut self) {
@@ -324,8 +492,10 @@ fn enumerate_monitors() -> Vec<MonitorInfo> {
         if unsafe { GetMonitorInfoW(hmonitor, &mut mi.monitorInfo as *mut _ as *mut _).as_bool() } {
             let is_primary = (mi.monitorInfo.dwFlags & 1) != 0;
             let r = mi.monitorInfo.rcMonitor;
+            let work_rect = mi.monitorInfo.rcWork;
             let w = r.right - r.left;
             let h = r.bottom - r.top;
+            let dpi = get_dpi_for_monitor(hmonitor);
             let idx = list.len() + 1;
 
             let name = if is_primary {
@@ -339,6 +509,8 @@ fn enumerate_monitors() -> Vec<MonitorInfo> {
                 index: idx,
                 is_primary,
                 rect: r,
+                work_rect,
+                dpi,
                 name,
             });
         }
@@ -393,6 +565,8 @@ mod tests {
                     index: 1,
                     is_primary: true,
                     rect: RECT { left: 0, top: 0, right: 1920, bottom: 1080 },
+                    work_rect: RECT { left: 0, top: 0, right: 1920, bottom: 1040 },
+                    dpi: 96,
                     name: "Display 1 (Primary - 1920×1080)".to_string(),
                 },
                 MonitorInfo {
@@ -400,6 +574,8 @@ mod tests {
                     index: 2,
                     is_primary: false,
                     rect: RECT { left: 1920, top: 0, right: 3840, bottom: 1080 },
+                    work_rect: RECT { left: 1920, top: 0, right: 3840, bottom: 1040 },
+                    dpi: 96,
                     name: "Display 2 (1920×1080)".to_string(),
                 },
             ],
@@ -443,6 +619,8 @@ mod tests {
                     index: 1,
                     is_primary: true,
                     rect: RECT { left: 0, top: 0, right: 1536, bottom: 960 },
+                    work_rect: RECT { left: 0, top: 0, right: 1536, bottom: 912 },
+                    dpi: 120,
                     name: "Display 1 (Primary - 1536×960)".to_string(),
                 },
                 MonitorInfo {
@@ -450,6 +628,8 @@ mod tests {
                     index: 2,
                     is_primary: false,
                     rect: RECT { left: -1920, top: 113, right: 0, bottom: 1193 },
+                    work_rect: RECT { left: -1920, top: 113, right: 0, bottom: 1145 },
+                    dpi: 96,
                     name: "Display 2 (1920×1080)".to_string(),
                 },
             ],
@@ -460,8 +640,9 @@ mod tests {
 
         // Point inside monitor 2
         let pt2 = POINT { x: -500, y: 500 };
-        let r2 = dm.get_target_rect(Some(pt2)).unwrap();
-        assert_eq!(r2.left, -1920);
+        let m2 = dm.get_target_monitor(Some(pt2)).unwrap();
+        assert_eq!(m2.rect.left, -1920);
+        assert_eq!(m2.work_rect.bottom, 1145);
         assert_eq!(dm.active_index, 2);
 
         // Point inside monitor 1
@@ -484,5 +665,30 @@ mod tests {
         assert_eq!(hz_to_interval(180), 4);
         assert_eq!(hz_to_interval(240), 3);
         assert_eq!(hz_to_interval(360), 3);
+    }
+
+    #[test]
+    fn test_effective_scale_for_monitors_and_override() {
+        let mk = |w: i32, h: i32, dpi: u32| MonitorInfo {
+            hmonitor: 1,
+            index: 1,
+            is_primary: true,
+            rect: RECT { left: 0, top: 0, right: w, bottom: h },
+            work_rect: RECT { left: 0, top: 0, right: w, bottom: h - 40 },
+            dpi,
+            name: String::new(),
+        };
+
+        assert!((effective_scale_for_monitor(&mk(1920, 1080, 96), UiScalePref::Auto) - 1.0).abs() < 0.01);
+        assert!((effective_scale_for_monitor(&mk(1920, 1080, 120), UiScalePref::Auto) - 1.25).abs() < 0.01);
+        assert!((effective_scale_for_monitor(&mk(2560, 1440, 96), UiScalePref::Auto) - 1.20).abs() < 0.01);
+        assert!((effective_scale_for_monitor(&mk(2560, 1440, 120), UiScalePref::Auto) - 1.25).abs() < 0.01);
+        assert!((effective_scale_for_monitor(&mk(2560, 1440, 144), UiScalePref::Auto) - 1.50).abs() < 0.01);
+        assert!((effective_scale_for_monitor(&mk(3840, 2160, 192), UiScalePref::Auto) - 2.00).abs() < 0.01);
+        assert!((effective_scale_for_monitor(&mk(3840, 2160, 96), UiScalePref::Auto) - 1.50).abs() < 0.01);
+        assert!((effective_scale_for_monitor(&mk(2560, 1440, 144), UiScalePref::Fixed(100)) - 1.00).abs() < 0.01);
+        assert!((effective_scale_for_monitor(&mk(1920, 1080, 96), UiScalePref::Fixed(150)) - 1.50).abs() < 0.01);
+        assert_eq!(UiScalePref::parse(Some("auto")), UiScalePref::Auto);
+        assert_eq!(UiScalePref::parse(Some("125%")), UiScalePref::Fixed(125));
     }
 }
