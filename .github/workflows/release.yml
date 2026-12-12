@@ -37,19 +37,21 @@ jobs:
           Cara Pakai:
           1. Tinggal double-click file 'not_dynamic_island.exe'.
           2. Notch Dynamic Island akan langsung muncul di bagian atas layar monitor.
-          3. Fitur Utama:
-             - Media Controller & Synced Lyrics (Apple Music style)
-             - File Shelf (Drag & drop file hingga 5 item)
-             - To-Do List (Tambah tugas, checklist centang)
-             - Focus Timer & Stopwatch (Pomodoro 25m, break, stopwatch)
-             - Tools & Control Center (Eyedropper, Screen Snip, Mic Mute)
-             - Voice / Video Call HUD (WhatsApp, Discord, Instagram Web)
+          3. Fitur Utama (v3.0):
+             - Native DirectComposition GPU Backdrop Blur (+ GDI fallback)
+             - Media Controller, Live Resting Lyrics & Full Synced Lyrics (RO Romaji)
+             - Modular Liquid Glass Dock, Multi-Window Hover Switcher & System Tray Island
+             - Animated Drop Shelf (Drag-in & OLE Drag-out hingga 5 item)
+             - To-Do List, Calendar (HTTPS iCal Sync), Focus Timer & Stopwatch
+             - Groq AI Assistant, Screen Snip (+ Markup click), Eyedropper & Mic Mute
+             - Per-Monitor V2 DPI Scaling (1080p/2K/4K) & High-Refresh 60-240Hz+
           4. Navigasi:
-             - Scroll mouse / swipe touchpad untuk berpindah halaman.
-             - Atau klik titik indikator halaman di bagian bawah notch.
-             - Klik kanan pada notch untuk membuka Menu, Quick Switch, atau Exit.
+             - Scroll / klik tab navbar atas atau panah < / > untuk berpindah halaman.
+             - Drag file atau teks ke atas notch untuk langsung membuka & menjatuhkan ke Shelf.
+             - Klik kanan pada Notch, Dock, atau Tray untuk pengaturan Display, DPI, Tema & Exit.
 
-          Tidak butuh install apa pun, portable & hemat RAM (~8 MB).
+          Tidak butuh install apa pun, portable (< 1.5 MB, < 10 MB idle RAM, 0.0% idle CPU).
+          Pengaturan pribadi (tasks, calendar_sync.txt, dll.) tersimpan di %APPDATA%\NotDynamicIsland\.
           "@ | Out-File -FilePath dist/README.txt -Encoding utf8
           Compress-Archive -Path dist/* -DestinationPath NotDynamicIsland-windows-x64.zip -Force
 

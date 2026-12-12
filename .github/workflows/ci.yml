@@ -1,0 +1,86 @@
+name: CI
+
+on:
+  pull_request:
+    branches:
+      - main
+    types:
+      - opened
+      - edited
+      - synchronize
+      - reopened
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  pr-metadata:
+    name: PR Title & Template Check
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Validate Conventional PR title and required sections
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          python3 - <<'PY'
+          import os, re, sys
+
+          title = os.environ.get("PR_TITLE", "").strip()
+          body = os.environ.get("PR_BODY", "").strip()
+
+          title_re = re.compile(
+              r"^(feat|fix|perf|refactor|docs|style|test|build|ci|chore|revert)(\([a-z0-9._/-]+\))?!?: .{3,}$"
+          )
+          errors = []
+          if not title_re.match(title):
+              errors.append(
+                  f"Invalid PR title: {title!r}. Expected Conventional Commits format, e.g. 'fix(dock): smooth diagonal icon scaling'."
+              )
+
+          if not body:
+              errors.append("PR description cannot be empty. Please fill in the PR template.")
+          else:
+              for required in ("## Summary", "## Verification"):
+                  if required not in body:
+                      errors.append(f"PR description must include the '{required}' section.")
+
+          if errors:
+              for err in errors:
+                  print(f"::error::{err}")
+              sys.exit(1)
+
+          print(f"PR title valid: {title}")
+          PY
+
+  build-and-test:
+    name: Build & Test (Windows)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run unit tests
+        run: cargo test
+
+      - name: Build release binary
+        run: cargo build --release
+
+      - name: Verify release binary size (< 1.5 MB)
+        shell: pwsh
+        run: |
+          $exe = Get-Item "target/release/not_dynamic_island.exe"
+          $limit = 1572864
+          Write-Host "Release binary size: $($exe.Length) bytes (limit: $limit bytes)"
+          "Release binary size: ``$($exe.Length) bytes`` (limit: ``$limit bytes``)" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          if ($exe.Length -ge $limit) {
+            Write-Error "Release binary exceeds 1.5 MB budget ($($exe.Length) >= $limit bytes)."
+            exit 1
+          }

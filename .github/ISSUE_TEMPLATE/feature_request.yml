@@ -1,0 +1,28 @@
+name: Feature Request
+description: Suggest an improvement or lightweight feature aligned with our < 1.5 MB / ~0% idle resource goals
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or UX gap
+      description: What workflow or pain point would this improve?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior
+      description: Describe how it should look and behave (Notch, Dock, Shelf, Tray, or Lyrics).
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: constraints
+    attributes:
+      label: Architecture alignment
+      options:
+        - label: Can be implemented using native Win32 / D3D11 / DirectComposition without heavyweight GUI dependencies
+        - label: Preserves 0% idle CPU and < 1.5 MB release binary budget
