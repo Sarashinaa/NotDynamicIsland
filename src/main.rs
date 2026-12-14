@@ -3076,7 +3076,6 @@ fn tick_animation_frame_impl(hwnd: HWND, try_only: bool) {
             if matches!(app.island_state.mode, IslandMode::Closed)
                 && app.island_state.media_info.is_playing
                 && app.island_state.show_resting_lyrics
-                && !app.island_state.active_call.is_active
             {
                 let cur_t = app.island_state.get_current_playback_time();
                 if let Some(mc) = app.media_ctrl.as_ref() {
@@ -3099,6 +3098,9 @@ fn tick_animation_frame_impl(hwnd: HWND, try_only: bool) {
                                         11.2,
                                         true,
                                     );
+                                    let privacy_pad =
+                                        (if app.island_state.privacy.camera_active { 12.0 } else { 0.0 })
+                                            + (if app.island_state.privacy.mic_active { 12.0 } else { 0.0 });
                                     let max_pill_w = ((CANVAS_W as f32) - 64.0).min(540.0);
                                     let can_shrink = app
                                         .island_state
@@ -3110,7 +3112,7 @@ fn tick_animation_frame_impl(hwnd: HWND, try_only: bool) {
                                         .unwrap_or(true);
                                     let next_w = ui::state::compute_resting_lyric_width(
                                         app.island_state.resting_lyric_target_w,
-                                        tw,
+                                        tw + privacy_pad,
                                         max_pill_w,
                                         can_shrink,
                                     );
@@ -6149,23 +6151,29 @@ pub unsafe extern "system" fn window_proc(
         }
 
         WM_APP_PRIVACY_CHANGED => {
-            let status = system::privacy::PrivacyStatus::query();
             if let Ok(mut lock) = APP.lock() {
                 if let Some(app) = lock.as_mut() {
+                    let status = app
+                        ._privacy_listener
+                        .as_ref()
+                        .map(|p| p.get_status())
+                        .unwrap_or_default();
                     let prev_cam = app.island_state.privacy.camera_active;
                     let prev_mic = app.island_state.privacy.mic_active;
 
                     app.island_state.privacy = status.clone();
 
-                    // Resolve app name (including browser web calls like Instagram, WhatsApp Web, Google Meet)
+                    // Resolve app name (including browser web calls scoped strictly to the capturing browser)
                     let resolved_mic_app = if system::privacy::is_browser_app(&status.mic_app) {
-                        system::privacy::detect_call_app_from_browser().unwrap_or(status.mic_app.clone())
+                        system::privacy::detect_call_app_from_browser(&status.mic_exe)
+                            .unwrap_or_else(|| status.mic_app.clone())
                     } else {
                         status.mic_app.clone()
                     };
 
                     let resolved_cam_app = if system::privacy::is_browser_app(&status.camera_app) {
-                        system::privacy::detect_call_app_from_browser().unwrap_or(status.camera_app.clone())
+                        system::privacy::detect_call_app_from_browser(&status.camera_exe)
+                            .unwrap_or_else(|| status.camera_app.clone())
                     } else {
                         status.camera_app.clone()
                     };
@@ -6176,15 +6184,15 @@ pub unsafe extern "system" fn window_proc(
 
                     if is_call {
                         let is_video = status.camera_active;
-                        let call_name = if !resolved_mic_app.is_empty() && system::privacy::is_call_app(&resolved_mic_app) {
+                        let call_name = if status.mic_active && system::privacy::is_call_app(&resolved_mic_app) {
                             resolved_mic_app.clone()
-                        } else if !resolved_cam_app.is_empty() {
+                        } else if status.camera_active && system::privacy::is_call_app(&resolved_cam_app) {
                             resolved_cam_app.clone()
                         } else {
                             "Call".to_string()
                         };
                         app.island_state.set_call_active(true, is_video, call_name);
-                    } else if (!status.mic_active && !status.camera_active) && app.island_state.active_call.is_active {
+                    } else if app.island_state.active_call.is_active {
                         app.island_state.set_call_active(false, false, String::new());
                     }
 

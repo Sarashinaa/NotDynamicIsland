@@ -395,7 +395,9 @@ impl IslandState {
             self.active_call.is_active = true;
             self.active_call.is_video = is_video;
             self.active_call.app_name = if app_name.is_empty() { "Call".to_string() } else { app_name };
-            if self.mode == IslandMode::Resting || self.mode == IslandMode::Closed {
+            if !self.media_info.is_playing
+                && (self.mode == IslandMode::Resting || self.mode == IslandMode::Closed)
+            {
                 self.mode = IslandMode::Resting;
             }
         } else {
@@ -778,7 +780,9 @@ impl IslandState {
             if self.mode == IslandMode::Resting {
                 self.mode = IslandMode::Closed;
             }
-        } else if !has_media_now && self.mode == IslandMode::Closed {
+        } else if (!has_media_now || (!is_now_playing && self.active_call.is_active))
+            && self.mode == IslandMode::Closed
+        {
             self.mode = IslandMode::Resting;
         }
     }
@@ -1083,5 +1087,39 @@ mod tests {
         resume.position_secs = 49;
         s.update_media(resume);
         assert!(s.get_current_playback_time() < 49.6);
+    }
+
+    #[test]
+    fn test_active_call_preserves_closed_mode_while_music_playing() {
+        let mut s = IslandState::new();
+        let playing = MediaTrackInfo {
+            has_media: true,
+            is_playing: true,
+            title: "Song D".into(),
+            artist: "Artist D".into(),
+            position_secs: 15,
+            position_f64: 15.0,
+            duration_secs: 180,
+            duration_f64: 180.0,
+            playback_rate: 1.0,
+            ..Default::default()
+        };
+        s.update_media(playing.clone());
+        assert_eq!(s.mode, IslandMode::Closed);
+
+        // Active mic/call while music is playing keeps Closed mode for resting lyrics
+        s.set_call_active(true, false, "Discord".into());
+        assert!(s.active_call.is_active);
+        assert_eq!(s.mode, IslandMode::Closed);
+
+        // Pausing music during call switches cleanly to Call HUD (Resting)
+        let mut paused = playing.clone();
+        paused.is_playing = false;
+        s.update_media(paused);
+        assert_eq!(s.mode, IslandMode::Resting);
+
+        // Resuming music during call restores Closed mode for resting lyrics
+        s.update_media(playing);
+        assert_eq!(s.mode, IslandMode::Closed);
     }
 }

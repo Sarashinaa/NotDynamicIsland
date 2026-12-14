@@ -552,7 +552,6 @@ impl LayoutManager {
             IslandMode::Closed => {
                 if state.media_info.is_playing
                     && state.show_resting_lyrics
-                    && !state.active_call.is_active
                     && !state.resting_lyric_text.is_empty()
                 {
                     let max_w = (canvas_w - 64.0).min(540.0).max(256.0);
@@ -1126,7 +1125,6 @@ impl LayoutManager {
 
         let show_live_lyric = state.media_info.is_playing
             && state.show_resting_lyrics
-            && !state.active_call.is_active
             && !state.resting_lyric_text.is_empty();
 
         if show_live_lyric {
