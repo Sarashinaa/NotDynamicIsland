@@ -92,6 +92,7 @@ fn is_screenshot_app(app_name: &str) -> bool {
         || lower_app.contains("screenshot")
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub struct LyricLineLayout<'a> {
     pub timestamp: f32,
@@ -99,6 +100,22 @@ pub struct LyricLineLayout<'a> {
     pub is_wrapped: bool,
     pub line1: &'a str,
     pub line2: Option<&'a str>,
+}
+
+#[derive(Clone, Debug)]
+pub struct CachedLyricLine {
+    pub timestamp: f32,
+    pub y_offset: f32,
+    pub is_wrapped: bool,
+    pub line1: (usize, usize),
+    pub line2: Option<(usize, usize)>,
+}
+
+struct LyricsLayoutCache {
+    version: u64,
+    show_romaji: bool,
+    max_w_q: i32,
+    entries: Vec<CachedLyricLine>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -157,9 +174,25 @@ impl SemanticPalette {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct WaveMicroRegion {
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    opacity: f32,
+    is_bright: bool,
+    phys_rect: (u32, u32, u32, u32),
+}
+
 pub struct LayoutManager {
     pub click_targets: Vec<(Rect, ClickAction)>,
     pub use_gpu_backdrop: bool,
+    pub active_lyrics_version: u64,
+    lyrics_layout_cache: Option<LyricsLayoutCache>,
+    last_wave_region: Option<WaveMicroRegion>,
+    wave_bg_backup: Vec<u32>,
+    progress_bar_rect: Option<Rect>,
 }
 
 impl LayoutManager {
@@ -171,7 +204,118 @@ impl LayoutManager {
         Self {
             click_targets: Vec::new(),
             use_gpu_backdrop: false,
+            active_lyrics_version: 0,
+            lyrics_layout_cache: None,
+            last_wave_region: None,
+            wave_bg_backup: Vec::new(),
+            progress_bar_rect: None,
         }
+    }
+
+    fn draw_and_record_sound_wave(
+        &mut self,
+        buf: &mut PixelBuffer,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        is_playing: bool,
+        anim_time: f32,
+        opacity: f32,
+        is_bright: bool,
+    ) {
+        if is_playing
+            && opacity > 0.01
+            && buf.width > 0
+            && buf.height > 0
+            && buf.data.len() >= buf.width * buf.height
+        {
+            let s = buf.scale.clamp(0.75, 3.0);
+            let l = ((x - 2.0) * s).floor().max(0.0) as u32;
+            let t = ((y - 2.0) * s).floor().max(0.0) as u32;
+            let r = ((x + w + 2.0) * s).ceil().min(buf.width as f32) as u32;
+            let b = ((y + h + 2.0) * s).ceil().min(buf.height as f32) as u32;
+            if r > l && b > t {
+                let rw = (r - l) as usize;
+                let rh = (b - t) as usize;
+                self.wave_bg_backup.resize(rw * rh, 0);
+                for row in 0..rh {
+                    let src_off = ((t as usize) + row) * buf.width + (l as usize);
+                    let dst_off = row * rw;
+                    self.wave_bg_backup[dst_off..dst_off + rw]
+                        .copy_from_slice(&buf.data[src_off..src_off + rw]);
+                }
+                self.last_wave_region = Some(WaveMicroRegion {
+                    x,
+                    y,
+                    w,
+                    h,
+                    opacity,
+                    is_bright,
+                    phys_rect: (l, t, r, b),
+                });
+            }
+        }
+        draw_monochrome_sound_wave_ex(buf, x, y, w, h, is_playing, anim_time, opacity, is_bright);
+    }
+
+    /// Re-renders ONLY the live 5-bar sound wave inside its cached background patch and returns
+    /// the tight physical dirty rect so ambient frames skip full backdrop/glass/text passes.
+    pub fn redraw_sound_wave_only(
+        &self,
+        buf: &mut PixelBuffer,
+        anim_time: f32,
+    ) -> Option<(u32, u32, u32, u32)> {
+        let reg = self.last_wave_region?;
+        let (l, t, r, b) = reg.phys_rect;
+        if r <= l
+            || b <= t
+            || (r as usize) > buf.width
+            || (b as usize) > buf.height
+            || buf.data.len() < buf.width * buf.height
+        {
+            return None;
+        }
+        let rw = (r - l) as usize;
+        let rh = (b - t) as usize;
+        if self.wave_bg_backup.len() != rw * rh {
+            return None;
+        }
+        for row in 0..rh {
+            let src_off = row * rw;
+            let dst_off = ((t as usize) + row) * buf.width + (l as usize);
+            buf.data[dst_off..dst_off + rw]
+                .copy_from_slice(&self.wave_bg_backup[src_off..src_off + rw]);
+        }
+        draw_monochrome_sound_wave_ex(
+            buf,
+            reg.x,
+            reg.y,
+            reg.w,
+            reg.h,
+            true,
+            anim_time,
+            reg.opacity,
+            reg.is_bright,
+        );
+        Some((l, t, r, b))
+    }
+
+    /// Returns a stable key for the interactive target under `(px, py)` (`usize::MAX` for media seek bar).
+    pub fn hover_zone_key(&self, px: f32, py: f32) -> Option<usize> {
+        if self
+            .progress_bar_rect
+            .map(|r| r.contains(px, py))
+            .unwrap_or(false)
+        {
+            return Some(usize::MAX);
+        }
+        for (idx, (rect, _)) in self.click_targets.iter().enumerate().rev() {
+            if rect.contains(px, py) {
+                return Some(idx);
+            }
+        }
+        None
     }
 
     /// Computes `(x, y, w, h, corner_radius, opacity)` for the floating sub-notification pill,
@@ -227,6 +371,7 @@ impl LayoutManager {
     /// Pre-computes variable-height offsets for synced lyrics.
     /// Ensures paragraph gaps between any two sentences are mathematically uniform (28.0px),
     /// while wrapped lines within a sentence stay tightly grouped (18.0px line-height).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn compute_lyric_layouts<'a>(
         text_renderer: &TextRenderer,
         lyrics: &'a SyncedLyrics,
@@ -267,6 +412,7 @@ impl LayoutManager {
     }
 
     /// Calculates the smooth scroll target Y that centers the active lyric line at 74.0px.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn get_lyric_target_y(layouts: &[LyricLineLayout], active_idx: usize) -> f32 {
         if layouts.is_empty() {
             return 0.0;
@@ -278,6 +424,111 @@ impl LayoutManager {
         } else {
             item.y_offset
         }
+    }
+
+    #[inline]
+    fn subslice_range(base_str: &str, sub: &str) -> (usize, usize) {
+        if sub.is_empty() {
+            return (0, 0);
+        }
+        let base = base_str.as_ptr() as usize;
+        let ptr = sub.as_ptr() as usize;
+        let start = ptr.saturating_sub(base).min(base_str.len());
+        let end = (start + sub.len()).min(base_str.len());
+        (start, end)
+    }
+
+    fn ensure_cached_lyric_layouts<'c>(
+        cache: &'c mut Option<LyricsLayoutCache>,
+        text_renderer: &TextRenderer,
+        lyrics: &SyncedLyrics,
+        lyrics_version: u64,
+        lyrics_max_w: f32,
+        show_romaji: bool,
+    ) -> &'c [CachedLyricLine] {
+        let max_w_q = (lyrics_max_w * 4.0).round() as i32;
+        let effective_romaji = show_romaji && lyrics.has_romaji();
+        let hit = lyrics_version != 0
+            && cache
+                .as_ref()
+                .map(|c| {
+                    c.version == lyrics_version
+                        && c.show_romaji == effective_romaji
+                        && c.max_w_q == max_w_q
+                })
+                .unwrap_or(false);
+
+        if !hit {
+            let active_lines = if effective_romaji {
+                &lyrics.romaji_lines
+            } else {
+                &lyrics.lines
+            };
+            let mut entries = Vec::with_capacity(active_lines.len());
+            let mut cur_y = 0.0f32;
+            let line_step = 18.0f32;
+            let item_gap = 28.0f32;
+
+            for (timestamp, text) in active_lines {
+                let (l1, l2_opt) =
+                    Self::wrap_lyric_line(text_renderer, text, 13.0, lyrics_max_w, true);
+                let is_wrapped = l2_opt.is_some();
+                let y = cur_y;
+                if is_wrapped {
+                    cur_y += line_step + item_gap;
+                } else {
+                    cur_y += item_gap;
+                }
+                entries.push(CachedLyricLine {
+                    timestamp: *timestamp,
+                    y_offset: y,
+                    is_wrapped,
+                    line1: Self::subslice_range(text, l1),
+                    line2: l2_opt.map(|l2| Self::subslice_range(text, l2)),
+                });
+            }
+
+            *cache = Some(LyricsLayoutCache {
+                version: lyrics_version,
+                show_romaji: effective_romaji,
+                max_w_q,
+                entries,
+            });
+        }
+
+        &cache.as_ref().unwrap().entries
+    }
+
+    pub fn sync_lyrics_layout(
+        &mut self,
+        text_renderer: &TextRenderer,
+        lyrics: &SyncedLyrics,
+        lyrics_version: u64,
+        lyrics_max_w: f32,
+        show_romaji: bool,
+        active_idx: usize,
+    ) -> (f32, f32) {
+        self.active_lyrics_version = lyrics_version;
+        let layouts = Self::ensure_cached_lyric_layouts(
+            &mut self.lyrics_layout_cache,
+            text_renderer,
+            lyrics,
+            lyrics_version,
+            lyrics_max_w,
+            show_romaji,
+        );
+        if layouts.is_empty() {
+            return (0.0, 0.0);
+        }
+        let idx = active_idx.min(layouts.len() - 1);
+        let item = &layouts[idx];
+        let active_y = if item.is_wrapped {
+            item.y_offset + 9.0
+        } else {
+            item.y_offset
+        };
+        let max_scroll = layouts.last().map(|l| l.y_offset).unwrap_or(0.0);
+        (active_y, max_scroll)
     }
 
     /// Computes target dimensions anchored to the very top edge of the screen (y = 0.0)
@@ -386,6 +637,8 @@ impl LayoutManager {
         backdrop: Option<&BackdropBlur>,
     ) {
         self.click_targets.clear();
+        self.last_wave_region = None;
+        self.progress_bar_rect = None;
 
         let cur_x = springs.x.current;
         let cur_y = springs.y.current;
@@ -845,7 +1098,7 @@ impl LayoutManager {
 
         let wave_x = right_edge;
         let wave_y = cy - 6.0;
-        draw_monochrome_sound_wave_ex(
+        self.draw_and_record_sound_wave(
             buf,
             wave_x,
             wave_y,
@@ -889,21 +1142,29 @@ impl LayoutManager {
                 primary_text_color.a * fade,
             );
             let (tw, _) = text_renderer.measure_text(&state.resting_lyric_text, 11.2, true);
-            let draw_x = if tw < avail_w {
-                left_bound + (avail_w - tw) * 0.5
+            if tw <= avail_w {
+                let draw_x = left_bound + (avail_w - tw) * 0.5;
+                text_renderer.draw_text(
+                    buf,
+                    &state.resting_lyric_text,
+                    draw_x,
+                    cy + 4.0 + y_shift,
+                    11.2,
+                    lyric_col,
+                    true,
+                );
             } else {
-                left_bound
-            };
-            text_renderer.draw_text_truncated(
-                buf,
-                &state.resting_lyric_text,
-                draw_x,
-                cy + 4.0 + y_shift,
-                11.2,
-                avail_w,
-                lyric_col,
-                true,
-            );
+                text_renderer.draw_text_truncated(
+                    buf,
+                    &state.resting_lyric_text,
+                    left_bound,
+                    cy + 4.0 + y_shift,
+                    11.2,
+                    avail_w,
+                    lyric_col,
+                    true,
+                );
+            }
 
             self.click_targets
                 .push((Rect { x, y, w, h }, ClickAction::NextPage));
@@ -1109,6 +1370,7 @@ impl LayoutManager {
             w: progress_w + 12.0,
             h: 16.0,
         };
+        self.progress_bar_rect = Some(bar_rect);
         let is_bar_hovered = cursor_pos.map(|(mx, my)| bar_rect.contains(mx, my)).unwrap_or(false);
         let is_bar_active = is_bar_hovered || state.is_dragging_slider;
 
@@ -1492,6 +1754,7 @@ fn wrap_lyric_line<'a>(
             w: p_w + 8.0,
             h: 16.0,
         };
+        self.progress_bar_rect = Some(bar_rect);
         let is_bar_hovered = cursor_pos.map(|(mx, my)| bar_rect.contains(mx, my)).unwrap_or(false);
         let is_bar_active = is_bar_hovered || state.is_dragging_slider;
 
@@ -1685,104 +1948,126 @@ fn wrap_lyric_line<'a>(
 
         let playback_time = state.get_current_playback_time();
         let active_idx = lyrics.get_active_index(playback_time);
+        let active_lines = if state.show_romaji && lyrics.has_romaji() {
+            &lyrics.romaji_lines
+        } else {
+            &lyrics.lines
+        };
 
-        let layouts = Self::compute_lyric_layouts(text_renderer, lyrics, lyrics_max_w, state.show_romaji);
-        let scroll_y = state.lyrics_scroll_y;
-        let line_step = 18.0f32;
-        let center_lyric_y = y + 74.0;
+        let mut cache = self.lyrics_layout_cache.take();
+        {
+            let layouts = Self::ensure_cached_lyric_layouts(
+                &mut cache,
+                text_renderer,
+                lyrics,
+                self.active_lyrics_version,
+                lyrics_max_w,
+                state.show_romaji,
+            );
+            let scroll_y = state.lyrics_scroll_y;
+            let line_step = 18.0f32;
+            let center_lyric_y = y + 74.0;
 
-        for (i, item) in layouts.iter().enumerate() {
-            let line_y = center_lyric_y + (item.y_offset - scroll_y);
+            for (i, item) in layouts.iter().enumerate() {
+                let line_y = center_lyric_y + (item.y_offset - scroll_y);
 
-            // Safe vertical bounds: culls lines crossing top or bottom border
-            if line_y < y + 10.0 || line_y > y + 122.0 {
-                continue;
-            }
-
-            let dist = if item.is_wrapped {
-                (line_y + 9.0 - center_lyric_y).abs()
-            } else {
-                (line_y - center_lyric_y).abs()
-            };
-            let is_active = i == active_idx;
-
-            // Opacity fades smoothly to zero near top and bottom borders (Apple Music style)
-            let fade = if dist > 44.0 {
-                0.0
-            } else {
-                (1.0 - (dist / 44.0).powi(2)).clamp(0.0, 1.0)
-            };
-
-            if fade <= 0.01 && !is_active {
-                continue;
-            }
-
-            let (font_size, color) = if is_active {
-                (13.5, palette.primary_fg)
-            } else {
-                let inactive_col = if is_light {
-                    Color::rgba(71, 85, 105, (0.75 * fade) * opacity)
-                } else {
-                    Color::rgba(148, 163, 184, (0.75 * fade) * opacity)
-                };
-                (11.0, inactive_col)
-            };
-
-            match item.line2 {
-                None => {
-                    let line_rect = Rect {
-                        x: lyrics_x - 8.0,
-                        y: line_y - 12.0,
-                        w: lyrics_max_w + 16.0,
-                        h: 24.0,
-                    };
-                    self.click_targets.push((line_rect, ClickAction::SeekMedia(item.timestamp as u32)));
-
-                    text_renderer.draw_text_truncated(
-                        buf,
-                        item.line1,
-                        lyrics_x,
-                        line_y + 4.0,
-                        font_size,
-                        lyrics_max_w,
-                        color,
-                        is_active,
-                    );
+                // Safe vertical bounds: culls lines crossing top or bottom border
+                if line_y < y + 10.0 || line_y > y + 122.0 {
+                    continue;
                 }
-                Some(l2) => {
-                    let line_rect = Rect {
-                        x: lyrics_x - 8.0,
-                        y: line_y - 12.0,
-                        w: lyrics_max_w + 16.0,
-                        h: 38.0,
-                    };
-                    self.click_targets.push((line_rect, ClickAction::SeekMedia(item.timestamp as u32)));
 
-                    text_renderer.draw_text_truncated(
-                        buf,
-                        item.line1,
-                        lyrics_x,
-                        line_y + 4.0,
-                        font_size,
-                        lyrics_max_w,
-                        color,
-                        is_active,
-                    );
-                    if line_y + 4.0 + line_step <= y + 124.0 {
+                let dist = if item.is_wrapped {
+                    (line_y + 9.0 - center_lyric_y).abs()
+                } else {
+                    (line_y - center_lyric_y).abs()
+                };
+                let is_active = i == active_idx;
+
+                // Opacity fades smoothly to zero near top and bottom borders (Apple Music style)
+                let fade = if dist > 44.0 {
+                    0.0
+                } else {
+                    (1.0 - (dist / 44.0).powi(2)).clamp(0.0, 1.0)
+                };
+
+                if fade <= 0.01 && !is_active {
+                    continue;
+                }
+
+                let (font_size, color) = if is_active {
+                    (13.5, palette.primary_fg)
+                } else {
+                    let inactive_col = if is_light {
+                        Color::rgba(71, 85, 105, (0.75 * fade) * opacity)
+                    } else {
+                        Color::rgba(148, 163, 184, (0.75 * fade) * opacity)
+                    };
+                    (11.0, inactive_col)
+                };
+
+                let Some((_, raw_text)) = active_lines.get(i) else {
+                    continue;
+                };
+                let l1 = &raw_text[item.line1.0..item.line1.1];
+
+                match item.line2 {
+                    None => {
+                        let line_rect = Rect {
+                            x: lyrics_x - 8.0,
+                            y: line_y - 12.0,
+                            w: lyrics_max_w + 16.0,
+                            h: 24.0,
+                        };
+                        self.click_targets.push((line_rect, ClickAction::SeekMedia(item.timestamp as u32)));
+
                         text_renderer.draw_text_truncated(
                             buf,
-                            l2,
+                            l1,
                             lyrics_x,
-                            line_y + 4.0 + line_step,
+                            line_y + 4.0,
                             font_size,
                             lyrics_max_w,
                             color,
                             is_active,
                         );
                     }
+                    Some((l2s, l2e)) => {
+                        let l2 = &raw_text[l2s..l2e];
+                        let line_rect = Rect {
+                            x: lyrics_x - 8.0,
+                            y: line_y - 12.0,
+                            w: lyrics_max_w + 16.0,
+                            h: 38.0,
+                        };
+                        self.click_targets.push((line_rect, ClickAction::SeekMedia(item.timestamp as u32)));
+
+                        text_renderer.draw_text_truncated(
+                            buf,
+                            l1,
+                            lyrics_x,
+                            line_y + 4.0,
+                            font_size,
+                            lyrics_max_w,
+                            color,
+                            is_active,
+                        );
+                        if line_y + 4.0 + line_step <= y + 124.0 {
+                            text_renderer.draw_text_truncated(
+                                buf,
+                                l2,
+                                lyrics_x,
+                                line_y + 4.0 + line_step,
+                                font_size,
+                                lyrics_max_w,
+                                color,
+                                is_active,
+                            );
+                        }
+                    }
                 }
             }
         }
+        self.lyrics_layout_cache = cache;
     }
 
     /// Mode: Weather - Clean Apple Weather widget with live conditions, temperatures, and metrics
@@ -2374,7 +2659,7 @@ fn wrap_lyric_line<'a>(
 
         // Right side: Sound wave if media playing
         if state.media_info.is_playing {
-            draw_monochrome_sound_wave_ex(buf, x + w - 38.0, cy - 6.0, 22.0, 12.0, true, state.anim_time, opacity, is_light);
+            self.draw_and_record_sound_wave(buf, x + w - 38.0, cy - 6.0, 22.0, 12.0, true, state.anim_time, opacity, is_light);
         }
 
         // Top Interactive Navbar Dock (positioned directly under Date & Time)
@@ -2666,7 +2951,7 @@ fn wrap_lyric_line<'a>(
 
         // Right side: Sound wave if media playing
         if state.media_info.is_playing {
-            draw_monochrome_sound_wave_ex(buf, x + w - 38.0, cy - 6.0, 22.0, 12.0, true, state.anim_time, opacity, is_light);
+            self.draw_and_record_sound_wave(buf, x + w - 38.0, cy - 6.0, 22.0, 12.0, true, state.anim_time, opacity, is_light);
         }
 
         // Top Interactive Navbar Dock (positioned directly under Date & Time)
@@ -2963,7 +3248,7 @@ fn wrap_lyric_line<'a>(
 
         // Right side: Live sound wave if media is playing
         if state.media_info.is_playing {
-            draw_monochrome_sound_wave_ex(buf, x + w - 38.0, cy - 6.0, 22.0, 12.0, true, state.anim_time, opacity, is_light);
+            self.draw_and_record_sound_wave(buf, x + w - 38.0, cy - 6.0, 22.0, 12.0, true, state.anim_time, opacity, is_light);
         }
 
         // Top Interactive Navbar Dock (positioned directly under Date & Time)
@@ -3189,7 +3474,7 @@ fn wrap_lyric_line<'a>(
 
         // Right side: Live sound wave if media is playing
         if state.media_info.is_playing {
-            draw_monochrome_sound_wave_ex(
+            self.draw_and_record_sound_wave(
                 buf,
                 x + w - 38.0,
                 cy - 6.0,
@@ -4298,12 +4583,13 @@ fn wrap_lyric_line<'a>(
         } else {
             Color::rgba(255, 255, 255, 0.95 * opacity)
         };
-        let spk_color = if muted {
+        let show_muted_icon = muted || level == 0;
+        let spk_color = if show_muted_icon {
             Color::rgba(239, 68, 68, 0.95 * opacity)
         } else {
             fg_color
         };
-        draw_speaker_icon(buf, x + 16.0, cy - 8.0, 16.0, muted, spk_color);
+        draw_speaker_icon(buf, x + 16.0, cy - 8.0, 16.0, show_muted_icon, spk_color);
 
         let bar_x = x + 44.0;
         let bar_w = w - 100.0;
@@ -4886,7 +5172,7 @@ fn wrap_lyric_line<'a>(
     }
 
     fn render_header_bar(
-        &self,
+        &mut self,
         buf: &mut PixelBuffer,
         text_renderer: &TextRenderer,
         x: f32,
@@ -4918,7 +5204,7 @@ fn wrap_lyric_line<'a>(
         );
 
         let wave_x = x + w - 38.0;
-        draw_monochrome_sound_wave_ex(buf, wave_x, cy - 6.0, 22.0, 12.0, state.media_info.is_playing, state.anim_time, opacity, is_light);
+        self.draw_and_record_sound_wave(buf, wave_x, cy - 6.0, 22.0, 12.0, state.media_info.is_playing, state.anim_time, opacity, is_light);
     }
 
     fn render_bottom_navigation_dock(
@@ -6213,5 +6499,116 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn test_cached_lyric_layouts_match_and_invalidate() {
+        let tr = TextRenderer::new();
+        let mut lm = LayoutManager::new();
+        let lyrics = SyncedLyrics {
+            track_title: "Cache Test".to_string(),
+            lines: vec![
+                (0.0, "Short line".to_string()),
+                (3.0, "This is a much longer lyric line that should wrap neatly across two lines inside the 304px lyrics column".to_string()),
+                (7.0, "Final line".to_string()),
+            ],
+            romaji_lines: vec![
+                (0.0, "Romaji short".to_string()),
+                (3.0, "Romaji much longer wrapped line that wraps neatly across two lines inside the lyrics column".to_string()),
+                (7.0, "Romaji final".to_string()),
+            ],
+            has_cjk: true,
+        };
+
+        let ref_orig = LayoutManager::compute_lyric_layouts(&tr, &lyrics, 304.0, false);
+        for (idx, item) in ref_orig.iter().enumerate() {
+            let (ay, max_s) = lm.sync_lyrics_layout(&tr, &lyrics, 10, 304.0, false, idx);
+            assert!((ay - LayoutManager::get_lyric_target_y(&ref_orig, idx)).abs() < 0.01);
+            assert!((max_s - ref_orig.last().unwrap().y_offset).abs() < 0.01);
+            let cached_item = &lm.lyrics_layout_cache.as_ref().unwrap().entries[idx];
+            assert_eq!(cached_item.is_wrapped, item.is_wrapped);
+            assert_eq!(
+                &lyrics.lines[idx].1[cached_item.line1.0..cached_item.line1.1],
+                item.line1
+            );
+        }
+
+        // Switching romaji or version invalidates and recomputes accurately
+        let ref_ro = LayoutManager::compute_lyric_layouts(&tr, &lyrics, 304.0, true);
+        let (ay_ro, _) = lm.sync_lyrics_layout(&tr, &lyrics, 11, 304.0, true, 1);
+        assert!((ay_ro - LayoutManager::get_lyric_target_y(&ref_ro, 1)).abs() < 0.01);
+    }
+
+    #[test]
+    fn test_redraw_sound_wave_only_preserves_surrounding_pixels() {
+        let mut lm = LayoutManager::new();
+        let mut buf = PixelBuffer::new(200, 60);
+        // Fill uniform sentinel background across whole canvas
+        buf.data.fill(0xFF12_3456);
+
+        lm.draw_and_record_sound_wave(&mut buf, 140.0, 16.0, 22.0, 12.0, true, 0.25, 1.0, false);
+        let dirty = lm
+            .redraw_sound_wave_only(&mut buf, 1.15)
+            .expect("wave micro region must be cached");
+        assert!(dirty.2 <= 166 && dirty.0 >= 136);
+        assert!(dirty.3 <= 32 && dirty.1 >= 12);
+
+        // Surrounding pixels outside `dirty` must remain 100% untouched
+        for y in 0..buf.height {
+            for x in 0..buf.width {
+                let inside = x >= dirty.0 as usize
+                    && x < dirty.2 as usize
+                    && y >= dirty.1 as usize
+                    && y < dirty.3 as usize;
+                if !inside {
+                    assert_eq!(buf.data[y * buf.width + x], 0xFF12_3456);
+                }
+            }
+        }
+        // Inside wave box should have rendered white bar pixels
+        let mut has_bar = false;
+        for y in (dirty.1 as usize)..(dirty.3 as usize) {
+            for x in (dirty.0 as usize)..(dirty.2 as usize) {
+                if buf.data[y * buf.width + x] != 0xFF12_3456 {
+                    has_bar = true;
+                    break;
+                }
+            }
+        }
+        assert!(has_bar);
+    }
+
+    #[test]
+    fn test_hover_zone_key_deduplication() {
+        let mut lm = LayoutManager::new();
+        lm.click_targets.push((
+            Rect {
+                x: 20.0,
+                y: 20.0,
+                w: 40.0,
+                h: 24.0,
+            },
+            ClickAction::PrevPage,
+        ));
+        lm.click_targets.push((
+            Rect {
+                x: 100.0,
+                y: 20.0,
+                w: 40.0,
+                h: 24.0,
+            },
+            ClickAction::NextPage,
+        ));
+        lm.progress_bar_rect = Some(Rect {
+            x: 50.0,
+            y: 100.0,
+            w: 180.0,
+            h: 16.0,
+        });
+
+        assert_eq!(lm.hover_zone_key(30.0, 30.0), Some(0));
+        assert_eq!(lm.hover_zone_key(120.0, 30.0), Some(1));
+        assert_eq!(lm.hover_zone_key(10.0, 10.0), None);
+        assert_eq!(lm.hover_zone_key(120.0, 108.0), Some(usize::MAX));
     }
 }

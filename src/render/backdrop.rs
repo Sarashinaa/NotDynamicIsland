@@ -2,13 +2,18 @@
 //! Captures desktop behind the layered window and applies an in-house fast optical blur
 //! with zero noise, zero frosted gray haze, and strict sub-pixel SDF curve masking.
 
-use windows::Win32::Foundation::HWND;
+use std::mem::size_of;
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject,
     GetDC, GetDIBits, ReleaseDC, SelectObject, SetStretchBltMode, StretchBlt,
     BITMAPINFO, BITMAPINFOHEADER, BI_RGB, COLORONCOLOR, DIB_RGB_COLORS, HDC, SRCCOPY,
 };
-use std::mem::size_of;
+use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
+
+pub const WM_APP_LUMINANCE_READY: u32 = 0x802D;
 
 pub struct BackdropBlur {
     pub raw_buffer: Vec<u32>,
@@ -194,6 +199,19 @@ impl BackdropBlur {
         let mut buf = std::mem::take(&mut self.blurred_buffer);
         self.blit_screen_to_buf(screen_x, screen_y, &mut buf[..len]);
         self.blurred_buffer = buf;
+    }
+
+    pub fn apply_probe_buffer(
+        &mut self,
+        buf: Vec<u32>,
+        width: usize,
+        height: usize,
+        dpi_scale: f32,
+    ) {
+        self.blurred_buffer = buf;
+        self.width = width;
+        self.height = height;
+        self.dpi_scale = dpi_scale.clamp(0.75, 3.0);
     }
 
     /// Fast optical lens diffusion: 2-stage cascaded box blur approximating Gaussian filter (O(N) per pixel)
@@ -515,6 +533,83 @@ mod tests {
         let lum_dark = probe.get_region_luminance(200.0, 8.0, 420.0, 140.0);
         assert!(lum_dark < 20.0, "Dark luminance must be below 20, got {}", lum_dark);
     }
+
+    #[test]
+    fn test_apply_probe_buffer_updates_luminance() {
+        let mut probe = BackdropBlur::new_luminance_probe(820, 340);
+        let len = probe.width * probe.height;
+
+        probe.apply_probe_buffer(vec![0xFFFFFFFF; len], probe.width, probe.height, 1.0);
+        assert!(probe.get_region_luminance(200.0, 8.0, 420.0, 140.0) > 250.0);
+
+        probe.apply_probe_buffer(vec![0xFF080808; len], probe.width, probe.height, 1.0);
+        assert!(probe.get_region_luminance(200.0, 8.0, 420.0, 140.0) < 15.0);
+    }
+
+    #[test]
+    fn test_average_bt601_luminance() {
+        assert!(average_bt601_luminance(&[0xFFFFFFFF; 16]) > 250.0);
+        assert!(average_bt601_luminance(&[0xFF000000; 16]) < 5.0);
+        assert_eq!(average_bt601_luminance(&[]), 0.0);
+        // Pure green has BT.601 weight 0.587 * 255 = 149.685 > 135.0
+        let green_lum = average_bt601_luminance(&[0xFF00FF00; 4]);
+        assert!(green_lum > 145.0 && green_lum < 155.0);
+    }
+
+    #[test]
+    fn test_compute_probe_polarity_change_detection() {
+        let mut probe = BackdropBlur::new_luminance_probe(820, 340);
+        let len = probe.width * probe.height;
+        probe.apply_probe_buffer(vec![0xFF101010; len], probe.width, probe.height, 1.0);
+        let p1 = compute_probe_polarity(
+            &probe,
+            (200.0, 8.0, 420.0, 140.0),
+            None,
+            Some(50.0),
+            Some(180.0),
+            false,
+        );
+        assert_eq!(p1, (false, false, Some(false), Some(true)));
+
+        // Subtle luminance change on same side of 135.0 yields identical polarity
+        probe.apply_probe_buffer(vec![0xFF404040; len], probe.width, probe.height, 1.0);
+        let p2 = compute_probe_polarity(
+            &probe,
+            (200.0, 8.0, 420.0, 140.0),
+            None,
+            Some(110.0),
+            Some(220.0),
+            false,
+        );
+        assert_eq!(p1, p2);
+
+        // Crossing 135.0 flips island polarity cleanly
+        probe.apply_probe_buffer(vec![0xFFF0F0F0; len], probe.width, probe.height, 1.0);
+        let p3 = compute_probe_polarity(
+            &probe,
+            (200.0, 8.0, 420.0, 140.0),
+            Some((210.0, 150.0, 380.0, 44.0)),
+            Some(110.0),
+            Some(220.0),
+            false,
+        );
+        assert_eq!(p3, (true, true, Some(false), Some(true)));
+    }
+}
+
+#[inline]
+pub(crate) fn average_bt601_luminance(pixels: &[u32]) -> f32 {
+    if pixels.is_empty() {
+        return 0.0;
+    }
+    let mut total = 0.0f32;
+    for &px in pixels {
+        let r = ((px >> 16) & 0xFF) as f32;
+        let g = ((px >> 8) & 0xFF) as f32;
+        let b = (px & 0xFF) as f32;
+        total += 0.299 * r + 0.587 * g + 0.114 * b;
+    }
+    total / (pixels.len() as f32)
 }
 
 impl Drop for BackdropBlur {
@@ -522,6 +617,291 @@ impl Drop for BackdropBlur {
         unsafe {
             let _ = DeleteObject(self.hbitmap);
             let _ = DeleteDC(self.hdc_mem);
+        }
+    }
+}
+
+pub struct LuminanceProbeResult {
+    pub island_buf: Vec<u32>,
+    pub island_w: usize,
+    pub island_h: usize,
+    pub island_dpi_scale: f32,
+    pub dock_luminance: Option<f32>,
+    pub tray_luminance: Option<f32>,
+}
+
+struct ProbeRequest {
+    screen_x: i32,
+    screen_y: i32,
+    phys_w: usize,
+    phys_h: usize,
+    dpi_scale: f32,
+    island_rect: (f32, f32, f32, f32),
+    sub_rect: Option<(f32, f32, f32, f32)>,
+    dock_rect: Option<(i32, i32, i32, i32)>,
+    tray_rect: Option<(i32, i32, i32, i32)>,
+    force_notify: bool,
+}
+
+#[inline]
+pub(crate) fn compute_probe_polarity(
+    probe: &BackdropBlur,
+    island_rect: (f32, f32, f32, f32),
+    sub_rect: Option<(f32, f32, f32, f32)>,
+    dock_lum: Option<f32>,
+    tray_lum: Option<f32>,
+    prev_sub_light: bool,
+) -> (bool, bool, Option<bool>, Option<bool>) {
+    let (ix, iy, iw, ih) = island_rect;
+    let island_light = probe.get_region_luminance(ix, iy, iw, ih) > 135.0;
+    let sub_light = sub_rect
+        .map(|(sx, sy, sw, sh)| probe.get_region_luminance(sx, sy, sw, sh) > 135.0)
+        .unwrap_or(prev_sub_light);
+    (
+        island_light,
+        sub_light,
+        dock_lum.map(|l| l > 135.0),
+        tray_lum.map(|l| l > 135.0),
+    )
+}
+
+struct ProbeShared {
+    pending: Option<ProbeRequest>,
+    latest: Option<LuminanceProbeResult>,
+    stop: bool,
+}
+
+struct MiniLumSampler {
+    hdc_mem: HDC,
+    hbitmap: windows::Win32::Graphics::Gdi::HBITMAP,
+    buf: Vec<u32>,
+}
+
+impl MiniLumSampler {
+    const W: usize = 16;
+    const H: usize = 4;
+
+    fn new() -> Self {
+        unsafe {
+            let hdc_screen = GetDC(HWND::default());
+            let hdc_mem = CreateCompatibleDC(hdc_screen);
+            let hbitmap = CreateCompatibleBitmap(hdc_screen, Self::W as i32, Self::H as i32);
+            SelectObject(hdc_mem, hbitmap);
+            ReleaseDC(HWND::default(), hdc_screen);
+            Self {
+                hdc_mem,
+                hbitmap,
+                buf: vec![0u32; Self::W * Self::H],
+            }
+        }
+    }
+
+    fn sample_rect(&mut self, rect: (i32, i32, i32, i32)) -> f32 {
+        let (sx, sy, sw, sh) = rect;
+        if sw <= 0 || sh <= 0 || self.hdc_mem.is_invalid() || self.hbitmap.is_invalid() {
+            return 0.0;
+        }
+        unsafe {
+            let hdc_screen = GetDC(HWND::default());
+            let _ = SetStretchBltMode(self.hdc_mem, COLORONCOLOR);
+            let _ = StretchBlt(
+                self.hdc_mem,
+                0,
+                0,
+                Self::W as i32,
+                Self::H as i32,
+                hdc_screen,
+                sx,
+                sy,
+                sw,
+                sh,
+                SRCCOPY,
+            );
+            ReleaseDC(HWND::default(), hdc_screen);
+
+            let mut bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: Self::W as i32,
+                    biHeight: -(Self::H as i32),
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+
+            GetDIBits(
+                self.hdc_mem,
+                self.hbitmap,
+                0,
+                Self::H as u32,
+                Some(self.buf.as_mut_ptr() as *mut _),
+                &mut bmi,
+                DIB_RGB_COLORS,
+            );
+        }
+        average_bt601_luminance(&self.buf)
+    }
+}
+
+impl Drop for MiniLumSampler {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.hbitmap.is_invalid() {
+                let _ = DeleteObject(self.hbitmap);
+            }
+            if !self.hdc_mem.is_invalid() {
+                let _ = DeleteDC(self.hdc_mem);
+            }
+        }
+    }
+}
+
+/// Off-thread 8x-downsampled desktop luminance probe so GPU mode never stalls the Win32 UI loop
+/// on synchronous `StretchBlt` / `GetDIBits` readbacks.
+pub struct AsyncLuminanceProbe {
+    shared: Arc<(Mutex<ProbeShared>, Condvar)>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl AsyncLuminanceProbe {
+    pub fn new(hwnd: HWND, phys_w: usize, phys_h: usize, dpi_scale: f32) -> Self {
+        let hwnd_raw = hwnd.0 as isize;
+        let shared = Arc::new((
+            Mutex::new(ProbeShared {
+                pending: None,
+                latest: None,
+                stop: false,
+            }),
+            Condvar::new(),
+        ));
+        let shared_bg = Arc::clone(&shared);
+        let worker = std::thread::Builder::new()
+            .name("ndi-lum-probe".into())
+            .spawn(move || {
+                let mut probe =
+                    BackdropBlur::new_luminance_probe_scaled(phys_w, phys_h, dpi_scale);
+                let mut mini_sampler = MiniLumSampler::new();
+                let mut last_polarity: Option<(bool, bool, Option<bool>, Option<bool>)> = None;
+                let (lock, cvar) = &*shared_bg;
+                loop {
+                    let req = {
+                        let Ok(mut guard) = lock.lock() else {
+                            break;
+                        };
+                        while guard.pending.is_none() && !guard.stop {
+                            guard = match cvar.wait(guard) {
+                                Ok(g) => g,
+                                Err(_) => return,
+                            };
+                        }
+                        if guard.stop {
+                            break;
+                        }
+                        guard.pending.take()
+                    };
+
+                    if let Some(req) = req {
+                        probe.resize_scaled(req.phys_w, req.phys_h, req.dpi_scale);
+                        probe.capture_luminance_only(req.screen_x, req.screen_y);
+                        let dock_luminance = req.dock_rect.map(|r| mini_sampler.sample_rect(r));
+                        let tray_luminance = req.tray_rect.map(|r| mini_sampler.sample_rect(r));
+                        let prev_sub = last_polarity.map(|p| p.1).unwrap_or(false);
+                        let next_pol = compute_probe_polarity(
+                            &probe,
+                            req.island_rect,
+                            req.sub_rect,
+                            dock_luminance,
+                            tray_luminance,
+                            prev_sub,
+                        );
+                        if req.force_notify || last_polarity != Some(next_pol) {
+                            last_polarity = Some(next_pol);
+                            let payload = LuminanceProbeResult {
+                                island_buf: probe.blurred_buffer.clone(),
+                                island_w: probe.width,
+                                island_h: probe.height,
+                                island_dpi_scale: probe.dpi_scale,
+                                dock_luminance,
+                                tray_luminance,
+                            };
+                            if let Ok(mut guard) = lock.lock() {
+                                guard.latest = Some(payload);
+                            }
+                            if hwnd_raw != 0 {
+                                unsafe {
+                                    let _ = PostMessageW(
+                                        HWND(hwnd_raw as *mut _),
+                                        WM_APP_LUMINANCE_READY,
+                                        WPARAM(0),
+                                        LPARAM(0),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            })
+            .ok();
+
+        Self { shared, worker }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn request(
+        &self,
+        screen_x: i32,
+        screen_y: i32,
+        phys_w: usize,
+        phys_h: usize,
+        dpi_scale: f32,
+        island_rect: (f32, f32, f32, f32),
+        sub_rect: Option<(f32, f32, f32, f32)>,
+        dock_rect: Option<(i32, i32, i32, i32)>,
+        tray_rect: Option<(i32, i32, i32, i32)>,
+        force_notify: bool,
+    ) {
+        let (lock, cvar) = &*self.shared;
+        if let Ok(mut guard) = lock.lock() {
+            let merged_force = force_notify
+                || guard
+                    .pending
+                    .as_ref()
+                    .map(|p| p.force_notify)
+                    .unwrap_or(false);
+            guard.pending = Some(ProbeRequest {
+                screen_x,
+                screen_y,
+                phys_w,
+                phys_h,
+                dpi_scale,
+                island_rect,
+                sub_rect,
+                dock_rect,
+                tray_rect,
+                force_notify: merged_force,
+            });
+            cvar.notify_one();
+        }
+    }
+
+    pub fn take_latest(&self) -> Option<LuminanceProbeResult> {
+        let (lock, _) = &*self.shared;
+        lock.lock().ok().and_then(|mut g| g.latest.take())
+    }
+}
+
+impl Drop for AsyncLuminanceProbe {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.shared;
+        if let Ok(mut guard) = lock.lock() {
+            guard.stop = true;
+            cvar.notify_all();
+        }
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
         }
     }
 }

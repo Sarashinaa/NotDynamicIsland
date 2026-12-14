@@ -119,6 +119,13 @@ fn rect_contains(outer: Option<SimpleRect>, inner: Option<SimpleRect>) -> bool {
     }
 }
 
+pub(crate) fn should_expand_animating_rgn(
+    last_rgn: Option<SimpleRect>,
+    required: Option<SimpleRect>,
+) -> bool {
+    !rect_contains(last_rgn, required)
+}
+
 unsafe fn apply_gpu_window_rgn(hwnd: HWND, rect: Option<SimpleRect>) {
     unsafe {
         let rgn = match rect {
@@ -230,15 +237,16 @@ impl Win32LayeredWindow {
             } else {
                 let pad_x = (20.0 * s).ceil() as i32;
                 let pad_y = (16.0 * s).ceil() as i32;
-                let expanded = if let Some(exp) = explicit_rgn {
-                    exp.map(|(l, t, r, b)| {
+                let (required, expanded) = if let Some(exp) = explicit_rgn {
+                    let expanded = exp.map(|(l, t, r, b)| {
                         (
                             (l - pad_x).max(0),
                             (t - pad_y).max(0),
                             (r + pad_x).min(self.width as i32),
                             b.min(self.height as i32),
                         )
-                    })
+                    });
+                    (exp, expanded)
                 } else {
                     let target_dirty = compute_gpu_dirty_rect_for_canvas_scaled(
                         target_main,
@@ -252,16 +260,19 @@ impl Win32LayeredWindow {
                         (Some(a), None) | (None, Some(a)) => Some(a),
                         (None, None) => None,
                     };
-                    combined.map(|(l, t, r, b)| {
+                    let required =
+                        combined.map(|(l, t, r, b)| (l as i32, t as i32, r as i32, b as i32));
+                    let expanded = combined.map(|(l, t, r, b)| {
                         (
                             (l as i32 - pad_y).max(0),
                             (t as i32 - pad_y).max(0),
                             (r as i32 + pad_y).min(self.width as i32),
                             (b as i32 + pad_y).min(self.height as i32),
                         )
-                    })
+                    });
+                    (required, expanded)
                 };
-                if !rect_contains(self.last_rgn_rect.flatten(), expanded) {
+                if should_expand_animating_rgn(self.last_rgn_rect.flatten(), required) {
                     self.last_rgn_rect = Some(expanded);
                     unsafe {
                         apply_gpu_window_rgn(self.hwnd, expanded);
@@ -800,6 +811,21 @@ mod tests {
         assert!(!rect_contains(Some((282, 0, 538, 52)), Some((274, 0, 546, 96))));
         assert!(rect_contains(None, None));
         assert!(!rect_contains(None, Some((282, 0, 538, 52))));
+    }
+
+    #[test]
+    fn test_should_expand_animating_rgn() {
+        // Shrinking inside an already-larger region must not re-expand SetWindowRgn
+        assert!(!should_expand_animating_rgn(
+            Some((140, 0, 680, 180)),
+            Some((220, 0, 600, 48))
+        ));
+        // Expanding past the current region must trigger expansion
+        assert!(should_expand_animating_rgn(
+            Some((260, 0, 560, 52)),
+            Some((180, 0, 640, 176))
+        ));
+        assert!(should_expand_animating_rgn(None, Some((260, 0, 560, 52))));
     }
 }
 

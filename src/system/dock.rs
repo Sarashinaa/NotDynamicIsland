@@ -5,13 +5,16 @@ use std::collections::HashMap;
 use std::fs;
 use std::mem::size_of;
 use std::os::windows::ffi::OsStrExt;
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use windows::core::{w, Interface, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{BOOL, CloseHandle, COLORREF, HWND, LPARAM, RECT, SIZE, WPARAM};
+use windows::Win32::Foundation::{
+    BOOL, CloseHandle, COLORREF, HANDLE, HWND, LPARAM, RECT, SIZE, WAIT_OBJECT_0, WPARAM,
+};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS};
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, DeleteDC, DeleteObject, GetDIBits, GetObjectW, BITMAP, BITMAPINFO,
@@ -25,7 +28,9 @@ use windows::Win32::System::Registry::{
     RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ,
 };
 use windows::Win32::System::Threading::{
-    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    CreateEventW, OpenProcess, QueryFullProcessImageNameW, SetEvent, WaitForMultipleObjects,
+    WaitForSingleObject, INFINITE, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_SYNCHRONIZE,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_A,
@@ -42,9 +47,9 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, CopyIcon, DestroyIcon, EnumChildWindows, EnumWindows, FindWindowExW,
-    FindWindowW, GetClassLongPtrW, GetClassNameW, GetForegroundWindow, GetIconInfo, GetWindow,
-    GetWindowLongPtrW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
-    IsWindowVisible, IsZoomed, PostMessageW, SendMessageTimeoutW, SetForegroundWindow,
+    FindWindowW, GetClassLongPtrW, GetClassNameW, GetClientRect, GetForegroundWindow, GetIconInfo,
+    GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId,
+    IsIconic, IsWindowVisible, IsZoomed, PostMessageW, SendMessageTimeoutW, SetForegroundWindow,
     SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, ShowWindowAsync,
     SwitchToThisWindow, GCLP_HICON, GCLP_HICONSM, GWL_EXSTYLE, GW_HWNDPREV, GW_OWNER, HICON,
     HWND_TOPMOST, ICONINFO, LWA_ALPHA, SC_TASKLIST, SMTO_ABORTIFHUNG, SWP_FRAMECHANGED,
@@ -103,6 +108,7 @@ static SECONDARY_GHOST_MASKS: Mutex<Vec<(isize, isize)>> = Mutex::new(Vec::new()
 static OVERFLOW_WATCH_GEN: AtomicU64 = AtomicU64::new(0);
 static ORIGINAL_TASKBAR_AUTOHIDE: AtomicBool = AtomicBool::new(false);
 static TASKBAR_HIDE_MUTEX: Mutex<()> = Mutex::new(());
+static WATCHDOG_STOP_EVENT: AtomicIsize = AtomicIsize::new(0);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PinnedDockApp {
@@ -1107,6 +1113,7 @@ pub fn set_windows_taskbar_autohide(enable_replace: bool) {
             }
         }
         TASKBAR_HIDDEN_ACTIVE.store(true, Ordering::SeqCst);
+        ensure_taskbar_watchdog_spawned(ORIGINAL_TASKBAR_AUTOHIDE.load(Ordering::SeqCst));
         set_all_taskbars_visible(false);
         // Explorer asynchronously re-shows secondary taskbars after ABM_SETSTATE; catch bounces cleanly
         std::thread::spawn(|| {
@@ -1121,7 +1128,152 @@ pub fn set_windows_taskbar_autohide(enable_replace: bool) {
     }
 }
 
+pub(crate) fn parse_watchdog_args_from<I, S>(args: I) -> Option<(u32, bool)>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut it = args.into_iter();
+    let flag = it.next()?;
+    if flag.as_ref() != "--taskbar-watchdog" {
+        return None;
+    }
+    let pid: u32 = it.next()?.as_ref().parse().ok()?;
+    let orig = match it.next()?.as_ref() {
+        "1" => true,
+        "0" => false,
+        _ => return None,
+    };
+    Some((pid, orig))
+}
+
+pub fn parse_watchdog_args() -> Option<(u32, bool)> {
+    parse_watchdog_args_from(std::env::args().skip(1))
+}
+
+fn watchdog_stop_event_name(pid: u32) -> Vec<u16> {
+    to_wide_null(&format!("Local\\NotDynamicIslandTaskbarWatchdogStop_{}", pid))
+}
+
+fn ensure_taskbar_watchdog_spawned(orig_autohide: bool) {
+    if WATCHDOG_STOP_EVENT.load(Ordering::Acquire) != 0 {
+        return;
+    }
+    let cur_pid = std::process::id();
+    let ev_name = watchdog_stop_event_name(cur_pid);
+    let Ok(ev_handle) = (unsafe { CreateEventW(None, true, false, PCWSTR(ev_name.as_ptr())) }) else {
+        return;
+    };
+    if ev_handle.is_invalid() {
+        return;
+    }
+    if WATCHDOG_STOP_EVENT
+        .compare_exchange(0, ev_handle.0 as isize, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        unsafe {
+            let _ = CloseHandle(ev_handle);
+        }
+        return;
+    }
+
+    let Ok(exe) = std::env::current_exe() else {
+        stop_taskbar_watchdog();
+        return;
+    };
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    let spawn_res = std::process::Command::new(exe)
+        .arg("--taskbar-watchdog")
+        .arg(cur_pid.to_string())
+        .arg(if orig_autohide { "1" } else { "0" })
+        .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP)
+        .spawn();
+    if spawn_res.is_err() {
+        stop_taskbar_watchdog();
+    }
+}
+
+fn stop_taskbar_watchdog() {
+    let raw = WATCHDOG_STOP_EVENT.swap(0, Ordering::AcqRel);
+    if raw != 0 {
+        let h = HANDLE(raw as *mut _);
+        unsafe {
+            let _ = SetEvent(h);
+            let _ = CloseHandle(h);
+        }
+    }
+}
+
+fn force_restore_windows_taskbar(orig_autohide: bool) {
+    let ghost_bits = (WS_EX_LAYERED.0 as isize) | (WS_EX_TRANSPARENT.0 as isize);
+    for hwnd in collect_all_taskbar_hwnds() {
+        unsafe {
+            let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            if (ex & ghost_bits) == ghost_bits {
+                let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
+                let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex & !ghost_bits);
+                let _ = SetWindowPos(
+                    hwnd,
+                    HWND::default(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+        }
+    }
+    set_all_taskbars_visible(true);
+    if let Some(tb) = find_taskbar_hwnd() {
+        let mut abd = APPBARDATA {
+            cbSize: size_of::<APPBARDATA>() as u32,
+            hWnd: tb,
+            lParam: LPARAM(if orig_autohide { ABS_AUTOHIDE as isize } else { 0 }),
+            ..Default::default()
+        };
+        unsafe {
+            let _ = SHAppBarMessage(ABM_SETSTATE, &mut abd);
+        }
+    }
+    std::thread::sleep(std::time::Duration::from_millis(120));
+    set_all_taskbars_visible(true);
+}
+
+pub fn run_taskbar_watchdog(parent_pid: u32, orig_autohide: bool) {
+    crate::system::eco_qos::enable_watchdog_efficiency_mode();
+    let Ok(h_parent) = (unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, parent_pid) }) else {
+        force_restore_windows_taskbar(orig_autohide);
+        return;
+    };
+    let ev_name = watchdog_stop_event_name(parent_pid);
+    let h_stop_opt =
+        unsafe { CreateEventW(None, true, false, PCWSTR(ev_name.as_ptr())) }.ok();
+    let parent_exited = match h_stop_opt {
+        Some(h_stop) if !h_stop.is_invalid() => {
+            let wait_res = unsafe { WaitForMultipleObjects(&[h_stop, h_parent], false, INFINITE) };
+            unsafe {
+                let _ = CloseHandle(h_stop);
+            }
+            wait_res.0 == WAIT_OBJECT_0.0 + 1
+        }
+        _ => {
+            let wait_res = unsafe { WaitForSingleObject(h_parent, INFINITE) };
+            wait_res == WAIT_OBJECT_0
+        }
+    };
+    unsafe {
+        let _ = CloseHandle(h_parent);
+    }
+    if parent_exited {
+        force_restore_windows_taskbar(orig_autohide);
+    }
+}
+
 pub fn restore_windows_taskbar_if_modified() {
+    stop_taskbar_watchdog();
     TASKBAR_SUPPRESS_HIDE.store(false, Ordering::SeqCst);
     restore_taskbar_ghost_mask();
     restore_secondary_taskbar_ghost_masks();
@@ -2203,6 +2355,179 @@ pub fn spawn_open_notification_center() {
     });
 }
 
+pub(crate) fn compute_overflow_popup_pos(
+    anchor_cx: i32,
+    top_y: i32,
+    ov_w: i32,
+    ov_h: i32,
+    mon_rect: RECT,
+) -> (i32, i32) {
+    let min_x = mon_rect.left + 8;
+    let max_x = (mon_rect.right - ov_w - 8).max(min_x);
+    let target_x = (anchor_cx - ov_w / 2).clamp(min_x, max_x);
+    let target_y = (top_y - 8 - ov_h).max(mon_rect.top + 8);
+    (target_x, target_y)
+}
+
+pub(crate) fn scale_overflow_dims_for_dpi(
+    ov_w: i32,
+    ov_h: i32,
+    src_dpi: u32,
+    dst_dpi: u32,
+) -> (i32, i32) {
+    let w = ov_w.max(40);
+    let h = ov_h.max(40);
+    let s = src_dpi.max(72);
+    let d = dst_dpi.max(72);
+    if s == d {
+        (w, h)
+    } else {
+        let scaled_w = ((w as i64 * d as i64 + (s as i64 / 2)) / s as i64) as i32;
+        let scaled_h = ((h as i64 * d as i64 + (s as i64 / 2)) / s as i64) as i32;
+        (scaled_w.max(40), scaled_h.max(40))
+    }
+}
+
+#[derive(Default)]
+struct OverflowDpiAnchorState {
+    expected_remap: Option<(i32, i32, i32, i32)>,
+}
+
+fn sync_overflow_child_bridges(ov: HWND) {
+    let mut client_rc = RECT::default();
+    if unsafe { GetClientRect(ov, &mut client_rc) }.is_err() {
+        return;
+    }
+    let cw = client_rc.right - client_rc.left;
+    let ch = client_rc.bottom - client_rc.top;
+    if cw <= 0 || ch <= 0 {
+        return;
+    }
+    let mut prev = HWND::default();
+    loop {
+        let child = unsafe {
+            FindWindowExW(
+                ov,
+                prev,
+                w!("Windows.UI.Composition.DesktopWindowContentBridge"),
+                PCWSTR::null(),
+            )
+            .unwrap_or_default()
+        };
+        if child == HWND::default() {
+            break;
+        }
+        let mut crc = RECT::default();
+        if unsafe { GetWindowRect(child, &mut crc).is_ok() } {
+            let cur_cw = crc.right - crc.left;
+            let cur_ch = crc.bottom - crc.top;
+            if (cur_cw - cw).abs() > 2 || (cur_ch - ch).abs() > 2 {
+                unsafe {
+                    let _ = SetWindowPos(
+                        child,
+                        HWND::default(),
+                        0,
+                        0,
+                        cw,
+                        ch,
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
+            }
+        }
+        prev = child;
+    }
+}
+
+fn align_overflow_window_to_anchor(
+    ov: HWND,
+    anchor_cx: i32,
+    top_y: i32,
+    dpi_state: &mut OverflowDpiAnchorState,
+) {
+    let mut rc = RECT::default();
+    if unsafe { GetWindowRect(ov, &mut rc).is_ok() } {
+        let cur_w = (rc.right - rc.left).max(40);
+        let cur_h = (rc.bottom - rc.top).max(40);
+        let mut mon_rect = RECT {
+            left: 0,
+            top: 0,
+            right: anchor_cx + cur_w + 40,
+            bottom: top_y + 40,
+        };
+        let mut dst_dpi = 96u32;
+        unsafe {
+            let pt = windows::Win32::Foundation::POINT {
+                x: anchor_cx,
+                y: top_y,
+            };
+            let hmon = windows::Win32::Graphics::Gdi::MonitorFromPoint(
+                pt,
+                windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTONEAREST,
+            );
+            if !hmon.is_invalid() {
+                dst_dpi = crate::system::display::get_dpi_for_monitor(hmon);
+                let mut mi = windows::Win32::Graphics::Gdi::MONITORINFO::default();
+                mi.cbSize = size_of::<windows::Win32::Graphics::Gdi::MONITORINFO>() as u32;
+                if windows::Win32::Graphics::Gdi::GetMonitorInfoW(hmon, &mut mi).as_bool() {
+                    mon_rect = mi.rcMonitor;
+                }
+            }
+        }
+        let src_dpi = crate::system::display::get_dpi_for_window(ov);
+        let (target_w, target_h, need_resize) = if src_dpi != dst_dpi {
+            let (sw, sh) = scale_overflow_dims_for_dpi(cur_w, cur_h, src_dpi, dst_dpi);
+            dpi_state.expected_remap = Some((cur_w, cur_h, sw, sh));
+            (sw, sh, true)
+        } else if let Some((orig_w, orig_h, sw, sh)) = dpi_state.expected_remap {
+            if (cur_w - orig_w).abs() <= 2 && (cur_h - orig_h).abs() <= 2 {
+                // Explorer reset back to original unscaled pixel size while settling on target monitor
+                (sw, sh, true)
+            } else if (cur_w - sw).abs() > 4 || (cur_h - sh).abs() > 4 {
+                // Overflow popup genuinely resized (e.g. app icon closed/added inside popup)
+                dpi_state.expected_remap = None;
+                (cur_w, cur_h, false)
+            } else {
+                (cur_w, cur_h, false)
+            }
+        } else {
+            (cur_w, cur_h, false)
+        };
+
+        let (target_x, target_y) =
+            compute_overflow_popup_pos(anchor_cx, top_y, target_w, target_h, mon_rect);
+        if need_resize {
+            unsafe {
+                let _ = SetWindowPos(
+                    ov,
+                    HWND_TOPMOST,
+                    target_x,
+                    target_y,
+                    target_w,
+                    target_h,
+                    SWP_NOACTIVATE,
+                );
+            }
+            sync_overflow_child_bridges(ov);
+        } else if (rc.left - target_x).abs() > 2 || (rc.top - target_y).abs() > 2 {
+            unsafe {
+                let _ = SetWindowPos(
+                    ov,
+                    HWND_TOPMOST,
+                    target_x,
+                    target_y,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            }
+        }
+        if dpi_state.expected_remap.is_some() {
+            sync_overflow_child_bridges(ov);
+        }
+    }
+}
+
 pub fn spawn_toggle_hidden_icons_overflow(tray_anchor: Option<(i32, i32)>) {
     if let Some(ov) = find_overflow_hwnd() {
         if unsafe { IsWindowVisible(ov).as_bool() } {
@@ -2292,6 +2617,7 @@ pub fn spawn_toggle_hidden_icons_overflow(tray_anchor: Option<(i32, i32)>) {
             }
         }
 
+        let mut dpi_state = OverflowDpiAnchorState::default();
         if became_visible {
             if hidden_mode {
                 if let Some(tb) = tb_opt {
@@ -2299,50 +2625,19 @@ pub fn spawn_toggle_hidden_icons_overflow(tray_anchor: Option<(i32, i32)>) {
                 }
                 apply_secondary_taskbar_ghost_masks();
             }
-            if let (Some(ov), Some((anchor_right_x, top_y))) = (find_overflow_hwnd(), tray_anchor) {
-                let mut rc = RECT::default();
-                if unsafe { GetWindowRect(ov, &mut rc).is_ok() } {
-                    let ov_w = (rc.right - rc.left).max(40);
-                    let ov_h = (rc.bottom - rc.top).max(40);
-                    let mut mon_rect = RECT {
-                        left: 0,
-                        top: 0,
-                        right: anchor_right_x + 40,
-                        bottom: top_y + 40,
-                    };
-                    unsafe {
-                        let pt = windows::Win32::Foundation::POINT {
-                            x: anchor_right_x - 16,
-                            y: top_y,
-                        };
-                        let hmon = windows::Win32::Graphics::Gdi::MonitorFromPoint(
-                            pt,
-                            windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTONEAREST,
-                        );
-                        if !hmon.is_invalid() {
-                            let mut mi = windows::Win32::Graphics::Gdi::MONITORINFO::default();
-                            mi.cbSize =
-                                size_of::<windows::Win32::Graphics::Gdi::MONITORINFO>() as u32;
-                            if windows::Win32::Graphics::Gdi::GetMonitorInfoW(hmon, &mut mi)
-                                .as_bool()
-                            {
-                                mon_rect = mi.rcMonitor;
-                            }
-                        }
+            if let Some((anchor_cx, top_y)) = tray_anchor {
+                if let Some(ov) = find_overflow_hwnd() {
+                    align_overflow_window_to_anchor(ov, anchor_cx, top_y, &mut dpi_state);
+                }
+                for settle_ms in [35u64, 85u64] {
+                    std::thread::sleep(std::time::Duration::from_millis(settle_ms));
+                    if OVERFLOW_WATCH_GEN.load(Ordering::SeqCst) != watch_gen
+                        || !is_tray_overflow_visible()
+                    {
+                        break;
                     }
-                    let target_x = (anchor_right_x - ov_w)
-                        .clamp(mon_rect.left + 8, (mon_rect.right - ov_w - 8).max(mon_rect.left + 8));
-                    let target_y = (top_y - 8 - ov_h).max(mon_rect.top + 8);
-                    unsafe {
-                        let _ = SetWindowPos(
-                            ov,
-                            HWND_TOPMOST,
-                            target_x,
-                            target_y,
-                            0,
-                            0,
-                            SWP_NOSIZE | SWP_NOACTIVATE,
-                        );
+                    if let Some(ov) = find_overflow_hwnd() {
+                        align_overflow_window_to_anchor(ov, anchor_cx, top_y, &mut dpi_state);
                     }
                 }
             }
@@ -2350,7 +2645,7 @@ pub fn spawn_toggle_hidden_icons_overflow(tray_anchor: Option<(i32, i32)>) {
             std::thread::sleep(std::time::Duration::from_millis(300));
         }
 
-        for _ in 0..450 {
+        for _ in 0..750 {
             if OVERFLOW_WATCH_GEN.load(Ordering::SeqCst) != watch_gen {
                 return;
             }
@@ -2360,7 +2655,10 @@ pub fn spawn_toggle_hidden_icons_overflow(tray_anchor: Option<(i32, i32)>) {
             if !is_tray_overflow_visible() {
                 break;
             }
-            std::thread::sleep(std::time::Duration::from_millis(100));
+            if let (Some(ov), Some((anchor_cx, top_y))) = (find_overflow_hwnd(), tray_anchor) {
+                align_overflow_window_to_anchor(ov, anchor_cx, top_y, &mut dpi_state);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(60));
         }
 
         if OVERFLOW_WATCH_GEN.load(Ordering::SeqCst) == watch_gen {
@@ -3817,5 +4115,57 @@ mod tests {
             }
             assert!(has_partial_alpha, "Expected smooth anti-aliased edge pixels for {target}x{target}");
         }
+    }
+
+    #[test]
+    fn test_compute_overflow_popup_pos() {
+        let mon = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        // Centered above chevron anchor
+        let (x, y) = compute_overflow_popup_pos(1660, 1020, 180, 90, mon);
+        assert_eq!(x, 1570);
+        assert_eq!(y, 922);
+
+        // Right-edge clamping inside monitor bounds
+        let (x_right, _) = compute_overflow_popup_pos(1905, 1020, 200, 90, mon);
+        assert_eq!(x_right, 1712);
+
+        // Left-edge clamping inside monitor bounds
+        let (x_left, y_top) = compute_overflow_popup_pos(20, 40, 180, 90, mon);
+        assert_eq!(x_left, 8);
+        assert_eq!(y_top, 8);
+    }
+
+    #[test]
+    fn test_scale_overflow_dims_for_dpi() {
+        assert_eq!(scale_overflow_dims_for_dpi(160, 80, 96, 96), (160, 80));
+        assert_eq!(scale_overflow_dims_for_dpi(160, 80, 96, 120), (200, 100));
+        assert_eq!(scale_overflow_dims_for_dpi(160, 80, 96, 144), (240, 120));
+        assert_eq!(scale_overflow_dims_for_dpi(240, 120, 144, 96), (160, 80));
+    }
+
+    #[test]
+    fn test_parse_watchdog_args_from() {
+        assert_eq!(
+            parse_watchdog_args_from(["--taskbar-watchdog", "12345", "1"]),
+            Some((12345, true))
+        );
+        assert_eq!(
+            parse_watchdog_args_from(["--taskbar-watchdog", "42", "0"]),
+            Some((42, false))
+        );
+        assert_eq!(
+            parse_watchdog_args_from(["--taskbar-watchdog", "not_a_pid", "1"]),
+            None
+        );
+        assert_eq!(
+            parse_watchdog_args_from(["--taskbar-watchdog", "12345"]),
+            None
+        );
+        assert_eq!(parse_watchdog_args_from(["--other", "12345", "1"]), None);
     }
 }

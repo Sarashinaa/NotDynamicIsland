@@ -237,6 +237,7 @@ impl MediaController {
 
             let mut last_info = MediaTrackInfo::default();
             let mut last_clock_anchor: Option<(String, String, f64, Instant, f64, bool)> = None;
+            let mut reconfirm_backward_drift = false;
             let mut cached_artwork: Option<(String, String, Option<Vec<u32>>, usize, usize)> = None;
             let mut gsmtc_manager: Option<GlobalSystemMediaTransportControlsSessionManager> =
                 GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
@@ -415,7 +416,7 @@ impl MediaController {
                     || detected.artwork_h != last_info.artwork_h
                     || detected.artwork_pixels.is_some() != last_info.artwork_pixels.is_some();
 
-                let significant_clock_drift = match &last_clock_anchor {
+                let clock_drift = match &last_clock_anchor {
                     Some((lt, la, anch_pos, anch_t, anch_rate, was_playing))
                         if *lt == detected.title && *la == detected.artist && *was_playing == detected.is_playing =>
                     {
@@ -424,13 +425,20 @@ impl MediaController {
                         } else {
                             *anch_pos
                         };
-                        (detected.position_f64 - predicted).abs() > 0.35
+                        Some(detected.position_f64 - predicted)
                     }
-                    _ => true,
+                    _ => None,
                 };
+                let significant_clock_drift = clock_drift.map(|d| d.abs() > 0.35).unwrap_or(true);
+                let should_reconfirm = reconfirm_backward_drift
+                    && !meta_or_state_changed
+                    && detected.is_playing
+                    && detected.has_media;
 
                 // Only wake main UI thread when metadata/state changes or timeline actually drifted/seeked!
-                if meta_or_state_changed || significant_clock_drift {
+                if meta_or_state_changed || significant_clock_drift || should_reconfirm {
+                    reconfirm_backward_drift = !meta_or_state_changed
+                        && clock_drift.map(|d| d < -0.35 && d > -1.8).unwrap_or(false);
                     last_info = detected.clone();
                     last_clock_anchor = Some((
                         detected.title.clone(),
@@ -465,8 +473,13 @@ impl MediaController {
             .unwrap_or_default()
     }
 
+    #[allow(dead_code)]
     pub fn get_lyrics(&self) -> SyncedLyrics {
         self.lyrics_mgr.get_lyrics()
+    }
+
+    pub fn get_lyrics_arc(&self) -> (u64, Arc<SyncedLyrics>) {
+        self.lyrics_mgr.get_lyrics_arc()
     }
 
     pub fn get_active_lyric_if_changed(

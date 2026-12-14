@@ -16,18 +16,18 @@ mod ui;
 mod window;
 
 use physics::SpringRect;
-use render::{BackdropBlur, PixelBuffer, TextRenderer};
+use render::{AsyncLuminanceProbe, BackdropBlur, PixelBuffer, TextRenderer, WM_APP_LUMINANCE_READY};
 use system::{
     enable_eco_qos, trim_working_set, AssistantManager, BrightnessListener, DisplayManager,
     DisplayTarget, KeyboardHook, MediaController, NetworkConnectionKind, NetworkListener,
     NotificationListener, PowerListener, PrivacyListener, ScreenshotWatcher,
     ToastNotificationPayload, VolumeListener, WeatherManager, clear_transition_pending,
-    update_display_hook, WM_APP_ASSISTANT_REPLY, WM_APP_BRIGHTNESS_CHANGED,
-    WM_APP_CALENDAR_UPDATED, WM_APP_CAPSLOCK_CHANGED, WM_APP_DISPLAY_CURSOR_MOVED,
-    WM_APP_MEDIA_CHANGED, WM_APP_NETWORK_CHANGED, WM_APP_NETWORK_TOPOLOGY_CHANGED,
-    WM_APP_NOTIFICATION_ARRIVED, WM_APP_POWER_CHANGED, WM_APP_PRIVACY_CHANGED,
-    WM_APP_SHELF_ITEM_READY, WM_APP_TIME_TICK, WM_APP_TODO_UPDATED, WM_APP_TRAY_NETWORK_CHANGED,
-    WM_APP_VOLUME_CHANGED, WM_APP_WEATHER_UPDATED,
+    update_display_hook, WM_APP_ASSISTANT_REPLY, WM_APP_AUDIO_DEVICE_CHANGED,
+    WM_APP_BRIGHTNESS_CHANGED, WM_APP_CALENDAR_UPDATED, WM_APP_CAPSLOCK_CHANGED,
+    WM_APP_DISPLAY_CURSOR_MOVED, WM_APP_MEDIA_CHANGED, WM_APP_NETWORK_CHANGED,
+    WM_APP_NETWORK_TOPOLOGY_CHANGED, WM_APP_NOTIFICATION_ARRIVED, WM_APP_POWER_CHANGED,
+    WM_APP_PRIVACY_CHANGED, WM_APP_SHELF_ITEM_READY, WM_APP_TIME_TICK, WM_APP_TODO_UPDATED,
+    WM_APP_TRAY_NETWORK_CHANGED, WM_APP_VOLUME_CHANGED, WM_APP_WEATHER_UPDATED,
 };
 use system::dock::WM_APP_DOCK_SHELL_SYNC;
 use ui::{ClickAction, ClipboardKind, ExpandedPage, IslandMode, IslandState, LayoutManager, Rect};
@@ -124,10 +124,12 @@ struct App {
     text_renderer: Arc<TextRenderer>,
     pixel_buffer: PixelBuffer,
     backdrop: BackdropBlur,
+    luminance_probe: Option<AsyncLuminanceProbe>,
     last_backdrop_capture: Instant,
+    luminance_reprobe_at: Option<Instant>,
     last_foreground_hwnd: HWND,
     media_ctrl: Option<MediaController>,
-    _volume_listener: Option<VolumeListener>,
+    volume_listener: Option<VolumeListener>,
     _power_listener: Option<PowerListener>,
     _brightness_listener: Option<BrightnessListener>,
     _notification_listener: Option<NotificationListener>,
@@ -154,6 +156,9 @@ struct App {
     is_animating: bool,
     island_was_kinetic: bool,
     last_tick: Instant,
+    last_wall_tick: Instant,
+    anim_time_secs: f64,
+    reset_physics_dt_next: bool,
     settled_since: Option<Instant>,
     last_trim: Instant,
     dirty_frame: bool,
@@ -167,11 +172,14 @@ struct App {
     boot_time: Instant,
     boot_trimmed: bool,
     last_hover_cursor: Option<(f32, f32)>,
+    last_hover_zone: Option<usize>,
 }
 
 unsafe impl Send for App {}
 
 static APP: Mutex<Option<App>> = Mutex::new(None);
+static EMPTY_LYRICS: std::sync::OnceLock<Arc<system::lyrics::SyncedLyrics>> =
+    std::sync::OnceLock::new();
 static SHELL_HOOK_MSG: AtomicU32 = AtomicU32::new(0);
 static IS_MENU_ACTIVE: AtomicBool = AtomicBool::new(false);
 static ISLAND_MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
@@ -204,7 +212,35 @@ static TRAY_DPI_SCALE_X100: AtomicU32 = AtomicU32::new(100);
 
 #[inline]
 fn frame_period_ns_for_hz(hz: u32) -> u64 {
-    1_000_000_000u64 / (hz.max(60) as u64)
+    let clamped = if hz == 0 { 60 } else { hz.clamp(30, 360) };
+    1_000_000_000u64 / (clamped as u64)
+}
+
+#[inline]
+fn mode_shows_live_audio_wave(mode: &IslandMode, is_playing: bool) -> bool {
+    is_playing
+        && matches!(
+            mode,
+            IslandMode::Closed
+                | IslandMode::Expanded(
+                    ExpandedPage::Music
+                        | ExpandedPage::Weather
+                        | ExpandedPage::ToDo
+                        | ExpandedPage::Calendar
+                        | ExpandedPage::Timer
+                        | ExpandedPage::Tools
+                )
+        )
+}
+
+#[inline]
+fn compute_physics_dt(raw_dt: f32, was_animating: bool, reset_dt: bool, monitor_hz: u32) -> f32 {
+    let frame_step = (1.0 / (monitor_hz.max(60) as f32)).min(1.0 / 60.0);
+    if reset_dt || (!was_animating && raw_dt > 0.05) {
+        frame_step
+    } else {
+        raw_dt.clamp(0.0, 0.05)
+    }
 }
 
 #[inline]
@@ -214,14 +250,78 @@ fn refresh_monitor_hz(hwnd: HWND, app: &mut App) {
     HIGH_FPS_HZ.store(hz, Ordering::Relaxed);
 }
 
+fn request_async_luminance_probe(app: &mut App, now: Instant, force_notify: bool) {
+    let show_shots = app.dock_config.show_in_screenshots;
+    let dock_rect = app.dock.as_ref().and_then(|d| {
+        if d.window.has_gpu_backdrop() {
+            d.ui.luminance_sample_screen_rect(
+                d.window.win_x,
+                d.window.win_y,
+                d.dpi_scale,
+                show_shots,
+            )
+        } else {
+            None
+        }
+    });
+    let tray_rect = app.tray.as_ref().and_then(|t| {
+        if t.window.has_gpu_backdrop() {
+            t.ui.luminance_sample_screen_rect(
+                t.window.win_x,
+                t.window.win_y,
+                t.dpi_scale,
+                show_shots,
+            )
+        } else {
+            None
+        }
+    });
+    let cur_x = app.springs.x.current;
+    let cur_y = app.springs.y.current;
+    let cur_w = app.springs.width.current;
+    let cur_h = app.springs.height.current;
+    let cur_opacity = app.springs.opacity.current.clamp(0.0, 1.0);
+    let sub_rect = app.island_state.sub_notification.as_ref().and_then(|sub| {
+        LayoutManager::compute_sub_notification_rect(
+            CANVAS_W as f32,
+            cur_y + cur_h + 8.0,
+            sub,
+            app.island_state.sub_notif_spring.current,
+            cur_opacity,
+        )
+        .map(|(sx, sy, sw, sh, _, _)| (sx, sy, sw, sh))
+    });
+    if let Some(ref probe) = app.luminance_probe {
+        probe.request(
+            app.window.win_x,
+            app.window.win_y,
+            app.window.width,
+            app.window.height,
+            app.dpi_scale,
+            (cur_x, cur_y, cur_w, cur_h),
+            sub_rect,
+            dock_rect,
+            tray_rect,
+            force_notify,
+        );
+        app.last_backdrop_capture = now;
+    }
+}
+
 fn capture_backdrop_for_mode(app: &mut App) {
+    let now = Instant::now();
     if app.window.has_gpu_backdrop() {
+        if app.luminance_probe.is_some() {
+            request_async_luminance_probe(app, now, true);
+            app.luminance_reprobe_at = Some(now + std::time::Duration::from_millis(140));
+            return;
+        }
         app.backdrop
             .capture_luminance_only(app.window.win_x, app.window.win_y);
     } else {
         app.backdrop.capture(app.window.win_x, app.window.win_y);
     }
-    app.last_backdrop_capture = Instant::now();
+    app.last_backdrop_capture = now;
     app.dirty_frame = true;
 }
 
@@ -236,9 +336,8 @@ fn set_app_timer(hwnd: HWND, app: &mut App, interval_ms: u32) {
 }
 
 fn wake_animation(hwnd: HWND, app: &mut App) {
-    let now = Instant::now();
-    // Self-healing: only assert Z-order/iconic restore when awakening from settled idle
-    if !app.is_animating && !IS_MENU_ACTIVE.load(Ordering::Relaxed) {
+    // Self-healing: only assert Z-order/iconic restore when genuinely waking from settled idle
+    if !app.is_animating && app.settled_since.is_some() && !IS_MENU_ACTIVE.load(Ordering::Relaxed) {
         unsafe {
             if IsIconic(hwnd).as_bool() {
                 let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
@@ -254,10 +353,12 @@ fn wake_animation(hwnd: HWND, app: &mut App) {
             );
         }
     }
+    if app.settled_since.is_some() {
+        app.gpu_trimmed = false;
+    }
     app.settled_since = None;
     app.dirty_frame = true;
     app.island_was_kinetic = true;
-    app.gpu_trimmed = false;
     HIGH_FPS_HZ.store(app.monitor_hz.max(60), Ordering::Relaxed);
     HIGH_FPS_ACTIVE.store(true, Ordering::Release);
     let timer_ms = if system::shelf::IS_SHELF_DRAG_OUT_ACTIVE.load(Ordering::Acquire) {
@@ -268,22 +369,22 @@ fn wake_animation(hwnd: HWND, app: &mut App) {
     set_app_timer(hwnd, app, timer_ms);
     if !app.is_animating {
         app.is_animating = true;
-        app.last_tick = now;
     }
 }
 
 /// Wakes ONLY the Dock / Tray animation cadence (capped at 60Hz) without dirtiness or Z-order churn on the Notch.
 fn wake_dock_animation(island_hwnd: HWND, app: &mut App) {
-    let now = Instant::now();
+    if app.settled_since.is_some() {
+        app.gpu_trimmed = false;
+    }
     app.settled_since = None;
-    app.gpu_trimmed = false;
     let target_hz = if app.island_was_kinetic {
         app.monitor_hz.max(60)
     } else {
         app.dock
             .as_ref()
-            .map(|d| d.monitor_hz.min(60))
-            .or_else(|| app.tray.as_ref().map(|t| t.monitor_hz.min(60)))
+            .map(|d| d.monitor_hz.clamp(60, 60))
+            .or_else(|| app.tray.as_ref().map(|t| t.monitor_hz.clamp(60, 60)))
             .unwrap_or(60)
     };
     HIGH_FPS_HZ.store(target_hz, Ordering::Relaxed);
@@ -291,7 +392,16 @@ fn wake_dock_animation(island_hwnd: HWND, app: &mut App) {
     set_app_timer(island_hwnd, app, 250);
     if !app.is_animating {
         app.is_animating = true;
-        app.last_tick = now;
+    }
+}
+
+/// Marks the hovered island dirty for interactive hover highlights without Z-order, timer, or clock churn.
+#[inline]
+fn request_island_hover_repaint(app: &mut App) {
+    app.dirty_frame = true;
+    if !HIGH_FPS_ACTIVE.load(Ordering::Acquire) {
+        HIGH_FPS_HZ.store(app.monitor_hz.max(60), Ordering::Relaxed);
+        HIGH_FPS_ACTIVE.store(true, Ordering::Release);
     }
 }
 
@@ -1632,7 +1742,7 @@ fn execute_dock_menu_command(
                         }
                         _ => {}
                     }
-                    app.last_tick = Instant::now();
+                    app.reset_physics_dt_next = true;
                     wake_dock_animation(island_hwnd, app);
                 }
             }
@@ -1645,7 +1755,7 @@ fn execute_dock_menu_command(
     {
         if let Ok(mut lock) = APP.lock() {
             if let Some(app) = lock.as_mut() {
-                app.last_tick = Instant::now();
+                app.reset_physics_dt_next = true;
                 wake_dock_animation(island_hwnd, app);
             }
         }
@@ -1703,9 +1813,10 @@ fn execute_tray_menu_command(island_hwnd: HWND, cmd_id: u32) {
             let tray_anchor = APP.lock().ok().and_then(|g| {
                 g.as_ref().and_then(|app| {
                     app.tray.as_ref().map(|t| {
-                        (
-                            t.window.win_x + t.window.width as i32 - (8.0 * t.dpi_scale).round() as i32,
-                            t.window.win_y + (t.ui.current_bar_y() * t.dpi_scale).round() as i32,
+                        t.ui.hidden_chevron_anchor_screen(
+                            t.window.win_x,
+                            t.window.win_y,
+                            t.dpi_scale,
                         )
                     })
                 })
@@ -1722,7 +1833,7 @@ fn execute_tray_menu_command(island_hwnd: HWND, cmd_id: u32) {
                 if let Some(app) = lock.as_mut() {
                     need_sync_runtime =
                         apply_dock_setting_toggle(app, DockSettingToggle::TrayUse24h);
-                    app.last_tick = Instant::now();
+                    app.reset_physics_dt_next = true;
                     wake_dock_animation(island_hwnd, app);
                 }
             }
@@ -1732,7 +1843,7 @@ fn execute_tray_menu_command(island_hwnd: HWND, cmd_id: u32) {
                 if let Some(app) = lock.as_mut() {
                     need_sync_runtime =
                         apply_dock_setting_toggle(app, DockSettingToggle::ShowSystemTray);
-                    app.last_tick = Instant::now();
+                    app.reset_physics_dt_next = true;
                     wake_dock_animation(island_hwnd, app);
                 }
             }
@@ -1749,7 +1860,7 @@ fn execute_tray_menu_command(island_hwnd: HWND, cmd_id: u32) {
     } else if !matches!(cmd_id, 5020 | 5021 | 3016) {
         if let Ok(mut lock) = APP.lock() {
             if let Some(app) = lock.as_mut() {
-                app.last_tick = Instant::now();
+                app.reset_physics_dt_next = true;
                 wake_dock_animation(island_hwnd, app);
             }
         }
@@ -1929,7 +2040,7 @@ fn execute_island_menu_command(hwnd: HWND, cmd_id: u32) {
                 }
                 _ => {}
             }
-            app.last_tick = Instant::now();
+            app.reset_physics_dt_next = true;
             wake_animation(hwnd, app);
         }
     }
@@ -2620,9 +2731,10 @@ pub unsafe extern "system" fn tray_window_proc(
                         .as_ref()
                         .and_then(|t| t.ui.hit_test_zone(lx, ly));
                     tray_anchor = app.tray.as_ref().map(|t| {
-                        (
-                            t.window.win_x + t.window.width as i32 - (8.0 * t.dpi_scale).round() as i32,
-                            t.window.win_y + (t.ui.current_bar_y() * t.dpi_scale).round() as i32,
+                        t.ui.hidden_chevron_anchor_screen(
+                            t.window.win_x,
+                            t.window.win_y,
+                            t.dpi_scale,
                         )
                     });
                     let pressed_cleared = app
@@ -2868,10 +2980,17 @@ fn tick_animation_frame_impl(hwnd: HWND, try_only: bool) {
     if let Some(mut lock) = lock_res {
         if let Some(app) = lock.as_mut() {
             let now = Instant::now();
-            let raw_dt = (now - app.last_tick).as_secs_f32().min(1.0);
-            let dt = raw_dt.min(0.05);
+            let wall_dt = now
+                .saturating_duration_since(app.last_wall_tick)
+                .as_secs_f32()
+                .min(1.0);
+            app.last_wall_tick = now;
+            let raw_dt = now.saturating_duration_since(app.last_tick).as_secs_f32();
             app.last_tick = now;
-            app.island_state.anim_time += raw_dt;
+            let reset_dt = std::mem::take(&mut app.reset_physics_dt_next);
+            let dt = compute_physics_dt(raw_dt, app.is_animating, reset_dt, app.monitor_hz);
+            app.anim_time_secs += wall_dt as f64;
+            app.island_state.anim_time = app.anim_time_secs as f32;
 
             let prev_media_sec = app.island_state.media_info.position_secs;
             let prev_call_sec = app.island_state.active_call.duration_secs;
@@ -2895,7 +3014,7 @@ fn tick_animation_frame_impl(hwnd: HWND, try_only: bool) {
 
             // Advance active call timer if running
             if app.island_state.active_call.is_active {
-                app.island_state.active_call.duration_accum += raw_dt;
+                app.island_state.active_call.duration_accum += wall_dt;
                 if app.island_state.active_call.duration_accum >= 1.0 {
                     let full_secs = app.island_state.active_call.duration_accum.floor() as u32;
                     app.island_state.active_call.duration_accum -= full_secs as f32;
@@ -2925,7 +3044,11 @@ fn tick_animation_frame_impl(hwnd: HWND, try_only: bool) {
                 }
             }
 
-            if app.island_state.media_info.position_secs != prev_media_sec
+            if (app.island_state.media_info.position_secs != prev_media_sec
+                && matches!(
+                    app.island_state.mode,
+                    IslandMode::Expanded(ExpandedPage::Music) | IslandMode::Lyrics
+                ))
                 || app.island_state.active_call.duration_secs != prev_call_sec
                 || (app.island_state.focus_timer.is_running
                     && !matches!(
@@ -2949,14 +3072,7 @@ fn tick_animation_frame_impl(hwnd: HWND, try_only: bool) {
                 app.settled_since = None;
             }
 
-            // Step Shelf & resting lyric transition animations
-            let is_shelf_items_moving = app.island_state.shelf.step_animations(dt);
-            let is_shelf_drop_hover_moving = app.island_state.shelf_drop_hover_spring.update(dt);
-            let is_shelf_drop_flash_moving = app.island_state.shelf_drop_flash_spring.update(dt);
-            let is_shelf_drag_out_moving = app.island_state.shelf_drag_out_spring.update(dt);
-            let is_resting_lyric_fading = app.island_state.resting_lyric_fade.update(dt);
-
-            // Live resting lyrics sync (hysteresis width update runs before target geometry!)
+            // Live resting lyrics sync (runs before spring update so lyric transitions trigger fade kinetics on the same frame)
             if matches!(app.island_state.mode, IslandMode::Closed)
                 && app.island_state.media_info.is_playing
                 && app.island_state.show_resting_lyrics
@@ -3021,6 +3137,13 @@ fn tick_animation_frame_impl(hwnd: HWND, try_only: bool) {
                     }
                 }
             }
+
+            // Step Shelf & resting lyric transition animations
+            let is_shelf_items_moving = app.island_state.shelf.step_animations(dt);
+            let is_shelf_drop_hover_moving = app.island_state.shelf_drop_hover_spring.update(dt);
+            let is_shelf_drop_flash_moving = app.island_state.shelf_drop_flash_spring.update(dt);
+            let is_shelf_drag_out_moving = app.island_state.shelf_drag_out_spring.update(dt);
+            let is_resting_lyric_fading = app.island_state.resting_lyric_fade.update(dt);
 
             // Compute target geometry anchored at top bezel (y = 0)
             let (tx, ty, tw, th, tr) = app
@@ -3093,11 +3216,19 @@ fn tick_animation_frame_impl(hwnd: HWND, try_only: bool) {
 
             // Query & lay out synced lyrics only while Lyrics view is active
             let (lyrics, lyric_dist) = if matches!(app.island_state.mode, IslandMode::Lyrics) {
-                let lyrics = app
+                let (lyrics_ver, lyrics_arc) = app
                     .media_ctrl
                     .as_ref()
-                    .map(|m| m.get_lyrics())
-                    .unwrap_or_default();
+                    .map(|m| m.get_lyrics_arc())
+                    .unwrap_or_else(|| {
+                        (
+                            0,
+                            Arc::clone(
+                                EMPTY_LYRICS
+                                    .get_or_init(|| Arc::new(system::lyrics::SyncedLyrics::default())),
+                            ),
+                        )
+                    });
 
                 // Smooth lyrics manual scroll & recenter
                 if let Some(until) = app.island_state.lyrics_manual_until {
@@ -3112,17 +3243,17 @@ fn tick_animation_frame_impl(hwnd: HWND, try_only: bool) {
 
                 // High-resolution active index & bounded spring translation
                 let playback_time = app.island_state.get_current_playback_time();
-                let active_idx = lyrics.get_active_index(playback_time);
-                let lyric_layouts = LayoutManager::compute_lyric_layouts(
+                let active_idx = lyrics_arc.get_active_index(playback_time);
+                let (active_y, max_scroll) = app.layout.sync_lyrics_layout(
                     &app.text_renderer,
-                    &lyrics,
+                    &lyrics_arc,
+                    lyrics_ver,
                     304.0,
                     app.island_state.show_romaji,
+                    active_idx,
                 );
-                let active_y = LayoutManager::get_lyric_target_y(&lyric_layouts, active_idx);
 
                 // Strict boundary clamping: cannot scroll above line 0 or below the last line!
-                let max_scroll = lyric_layouts.last().map(|l| l.y_offset).unwrap_or(0.0);
                 let bounded_target =
                     (active_y + app.island_state.lyrics_manual_scroll).clamp(0.0, max_scroll);
                 app.island_state.lyrics_manual_scroll = bounded_target - active_y;
@@ -3131,9 +3262,15 @@ fn tick_animation_frame_impl(hwnd: HWND, try_only: bool) {
                 let lyric_dist = (target_lyric_y - app.island_state.lyrics_scroll_y).abs();
                 app.island_state.lyrics_scroll_y +=
                     (target_lyric_y - app.island_state.lyrics_scroll_y) * (dt * 12.0).min(1.0);
-                (lyrics, lyric_dist)
+                (lyrics_arc, lyric_dist)
             } else {
-                (system::lyrics::SyncedLyrics::default(), 0.0)
+                (
+                    Arc::clone(
+                        EMPTY_LYRICS
+                            .get_or_init(|| Arc::new(system::lyrics::SyncedLyrics::default())),
+                    ),
+                    0.0,
+                )
             };
 
             // Real-time backdrop synchronization:
@@ -3150,6 +3287,7 @@ fn tick_animation_frame_impl(hwnd: HWND, try_only: bool) {
                 fg_changed = cur_fg != app.last_foreground_hwnd;
                 if fg_changed {
                     app.last_foreground_hwnd = cur_fg;
+                    app.luminance_reprobe_at = Some(now + std::time::Duration::from_millis(140));
                 }
                 if fg_changed && !menu_active_now {
                     if let Some(ref dock) = app.dock {
@@ -3183,67 +3321,65 @@ fn tick_animation_frame_impl(hwnd: HWND, try_only: bool) {
 
             let switcher_open = ui::dock_switcher::is_open();
             let switcher_hovered = ui::dock_switcher::is_pointer_inside();
-            let (ambient_timer_ms, ambient_needs_render): (Option<u32>, bool) = if app
-                .island_state
-                .media_info
-                .is_playing
-                && matches!(
-                    app.island_state.mode,
-                    IslandMode::Expanded(ExpandedPage::Music) | IslandMode::Lyrics
-                )
+            let shows_audio_wave = mode_shows_live_audio_wave(
+                &app.island_state.mode,
+                app.island_state.media_info.is_playing,
+            );
+            let needs_smooth_ambient = shows_audio_wave
                 || app.island_state.assistant.is_thinking
-            {
-                (Some(33), true)
-            } else if app.island_state.is_external_drag_over {
-                (Some(16), true)
-            } else if app.island_state.media_info.is_playing
-                && matches!(app.island_state.mode, IslandMode::Closed)
-            {
-                (Some(33), true)
-            } else if app.island_state.focus_timer.is_running
-                && matches!(
-                    app.island_state.focus_timer.mode,
-                    crate::system::timer::TimerMode::Stopwatch
-                )
-            {
-                (Some(100), true)
-            } else if app.island_state.todo.is_input_active
-                || app.island_state.calendar.is_input_active
-                || app.island_state.assistant.is_input_active
-            {
-                let interval = if app.island_state.active_call.is_active
+                || app.island_state.is_external_drag_over;
+            let (ambient_timer_ms, ambient_needs_render): (Option<u32>, bool) =
+                if needs_smooth_ambient {
+                    (Some(16), true)
+                } else if app.island_state.media_info.is_playing
+                    && matches!(app.island_state.mode, IslandMode::Lyrics)
+                {
+                    (Some(50), false)
+                } else if app.island_state.focus_timer.is_running
+                    && matches!(
+                        app.island_state.focus_timer.mode,
+                        crate::system::timer::TimerMode::Stopwatch
+                    )
+                {
+                    (Some(66), true)
+                } else if app.island_state.todo.is_input_active
+                    || app.island_state.calendar.is_input_active
+                    || app.island_state.assistant.is_input_active
+                {
+                    let interval = if app.island_state.active_call.is_active
+                        || app.island_state.focus_timer.is_running
+                    {
+                        200
+                    } else {
+                        500
+                    };
+                    (Some(interval), true)
+                } else if app.island_state.active_call.is_active
                     || app.island_state.focus_timer.is_running
                 {
-                    200
+                    (Some(200), false)
+                } else if app.island_state.unhover_deadline.is_some()
+                    || app.island_state.sub_notification.is_some()
+                    || matches!(app.island_state.mode, IslandMode::Notification(_))
+                    || app
+                        .dock
+                        .as_ref()
+                        .and_then(|d| d.ui.hide_grace_deadline)
+                        .is_some()
+                    || app
+                        .tray
+                        .as_ref()
+                        .and_then(|t| t.ui.hide_grace_deadline)
+                        .is_some()
+                    || app.dock_switcher_pending.is_some()
+                    || app.dock_switcher_close_deadline.is_some()
+                    || switcher_open
+                    || app.luminance_reprobe_at.is_some()
+                {
+                    (Some(60), false)
                 } else {
-                    500
+                    (None, false)
                 };
-                (Some(interval), true)
-            } else if app.island_state.active_call.is_active
-                || app.island_state.focus_timer.is_running
-            {
-                (Some(200), false)
-            } else if app.island_state.unhover_deadline.is_some()
-                || app.island_state.sub_notification.is_some()
-                || matches!(app.island_state.mode, IslandMode::Notification(_))
-                || app
-                    .dock
-                    .as_ref()
-                    .and_then(|d| d.ui.hide_grace_deadline)
-                    .is_some()
-                || app
-                    .tray
-                    .as_ref()
-                    .and_then(|t| t.ui.hide_grace_deadline)
-                    .is_some()
-                || app.dock_switcher_pending.is_some()
-                || app.dock_switcher_close_deadline.is_some()
-                || switcher_open
-            {
-                (Some(60), false)
-            } else {
-                (None, false)
-            };
 
             let is_busy = is_kinetic || ambient_timer_ms.is_some();
 
@@ -3267,112 +3403,145 @@ fn tick_animation_frame_impl(hwnd: HWND, try_only: bool) {
                     )
                 });
 
-                let min_interval = if fg_changed {
+                let reprobe_due = app
+                    .luminance_reprobe_at
+                    .map(|t| now >= t)
+                    .unwrap_or(false);
+                if reprobe_due {
+                    app.luminance_reprobe_at = None;
+                }
+
+                let min_interval = if fg_changed || reprobe_due {
                     std::time::Duration::from_millis(0)
-                } else if is_animating_kinetics {
-                    std::time::Duration::from_secs(3600)
-                } else if is_open_or_hovered {
-                    std::time::Duration::from_millis(750)
+                } else if is_open_or_hovered || needs_smooth_ambient || is_kinetic {
+                    std::time::Duration::from_millis(250)
                 } else {
-                    std::time::Duration::from_millis(1500)
+                    std::time::Duration::from_millis(600)
                 };
 
                 if !in_modal_shelf_drag && now.duration_since(app.last_backdrop_capture) >= min_interval {
-                    app.backdrop
-                        .capture_luminance_only(app.window.win_x, app.window.win_y);
-                    app.last_backdrop_capture = now;
-                    let bg_is_light =
-                        app.backdrop.get_region_luminance(cur_x, cur_y, cur_w, cur_h) > 135.0;
-                    let sub_is_light = sub_geom
-                        .map(|(sx, sy, sw, sh, _, _)| {
-                            app.backdrop.get_region_luminance(sx, sy, sw, sh) > 135.0
-                        })
-                        .unwrap_or(app.last_sub_is_light);
-                    if bg_is_light != app.last_bg_is_light || sub_is_light != app.last_sub_is_light
-                    {
-                        app.last_bg_is_light = bg_is_light;
-                        app.last_sub_is_light = sub_is_light;
-                        app.dirty_frame = true;
+                    if app.luminance_probe.is_some() {
+                        request_async_luminance_probe(app, now, fg_changed);
+                    } else {
+                        app.backdrop
+                            .capture_luminance_only(app.window.win_x, app.window.win_y);
+                        app.last_backdrop_capture = now;
+                        let bg_is_light =
+                            app.backdrop.get_region_luminance(cur_x, cur_y, cur_w, cur_h) > 135.0;
+                        let sub_is_light = sub_geom
+                            .map(|(sx, sy, sw, sh, _, _)| {
+                                app.backdrop.get_region_luminance(sx, sy, sw, sh) > 135.0
+                            })
+                            .unwrap_or(app.last_sub_is_light);
+                        if bg_is_light != app.last_bg_is_light || sub_is_light != app.last_sub_is_light
+                        {
+                            app.last_bg_is_light = bg_is_light;
+                            app.last_sub_is_light = sub_is_light;
+                            app.dirty_frame = true;
+                        }
                     }
                 }
 
                 let kinetic_ready = is_kinetic;
                 let gate_ms = ambient_timer_ms.unwrap_or(33).saturating_sub(10).max(16);
                 let ambient_ready = !is_kinetic
-                    && ambient_needs_render
-                    && now.duration_since(app.last_gpu_present)
-                        >= std::time::Duration::from_millis(gate_ms as u64);
+                    && (needs_smooth_ambient
+                        || (ambient_needs_render
+                            && now.duration_since(app.last_gpu_present)
+                                >= std::time::Duration::from_millis(gate_ms as u64)));
                 let should_render = kinetic_ready || ambient_ready || app.dirty_frame || timed_out;
 
                 if should_render {
-                    let make_clip = |x: f32, y: f32, w: f32, h: f32, r: f32| {
-                        if w > 10.0 && h > 10.0 && cur_opacity > 0.01 {
-                            let shape = match app.island_state.shape {
-                                ui::IslandShape::TopNotch => {
-                                    BackdropClipShape::TopNotch { x, w, h, r }
-                                }
-                                ui::IslandShape::FloatingPill => {
-                                    BackdropClipShape::FloatingPill { x, y, w, h, r }
-                                }
-                            };
-                            Some((shape, cur_opacity))
-                        } else {
-                            None
+                    let can_wave_fast_path = !is_kinetic
+                        && !app.dirty_frame
+                        && !timed_out
+                        && shows_audio_wave
+                        && !app.island_state.assistant.is_thinking
+                        && !app.island_state.is_external_drag_over;
+                    let mut rendered_fast = false;
+                    if can_wave_fast_path {
+                        if let Some(wave_dirty) = app.layout.redraw_sound_wave_only(
+                            &mut app.pixel_buffer,
+                            app.island_state.anim_time,
+                        ) {
+                            app.window
+                                .update_layered_surface(&app.pixel_buffer.data, Some(wave_dirty));
+                            app.last_gpu_present = now;
+                            app.dirty_frame = false;
+                            rendered_fast = true;
                         }
-                    };
-                    let main_clip = make_clip(cur_x, cur_y, cur_w, cur_h, cur_r)
-                        .map(|(sh, a)| (sh.scaled(island_scale), a));
-                    let target_main_clip = make_clip(tx, ty, tw, th, tr)
-                        .map(|(sh, a)| (sh.scaled(island_scale), a));
-                    let sub_geom_phys = sub_geom.map(|(sx, sy, sw, sh, sr, sa)| {
-                        (
-                            sx * island_scale,
-                            sy * island_scale,
-                            sw * island_scale,
-                            sh * island_scale,
-                            sr * island_scale,
-                            sa,
-                        )
-                    });
-
-                    let dirty_rect = app.window.update_gpu_backdrop_shapes(
-                        main_clip,
-                        sub_geom_phys,
-                        target_main_clip,
-                        is_spring_moving || is_sub_notif_moving,
-                    );
-                    let padded_dirty = dirty_rect.map(|(l, t, r, b)| {
-                        (
-                            l.saturating_sub(8),
-                            t.saturating_sub(8),
-                            (r + 8).min(app.pixel_buffer.width as u32),
-                            (b + 16).min(app.pixel_buffer.height as u32),
-                        )
-                    });
-                    if let Some(cur) = padded_dirty {
-                        if let Some(prev) = app.prev_island_clear_rect {
-                            app.pixel_buffer
-                                .clear_rect(window::gpu_backdrop::union_dirty_rect(prev, cur));
-                        } else {
-                            app.pixel_buffer.clear();
-                        }
-                        app.prev_island_clear_rect = Some(cur);
-                    } else if let Some(prev) = app.prev_island_clear_rect.take() {
-                        app.pixel_buffer.clear_rect(prev);
                     }
-                    app.layout.render(
-                        &mut app.pixel_buffer,
-                        &app.text_renderer,
-                        &app.springs,
-                        &app.island_state,
-                        &lyrics,
-                        cursor_pos,
-                        Some(&app.backdrop),
-                    );
-                    app.window
-                        .update_layered_surface(&app.pixel_buffer.data, padded_dirty);
-                    app.last_gpu_present = now;
-                    app.dirty_frame = false;
+
+                    if !rendered_fast {
+                        let make_clip = |x: f32, y: f32, w: f32, h: f32, r: f32| {
+                            if w > 10.0 && h > 10.0 && cur_opacity > 0.01 {
+                                let shape = match app.island_state.shape {
+                                    ui::IslandShape::TopNotch => {
+                                        BackdropClipShape::TopNotch { x, w, h, r }
+                                    }
+                                    ui::IslandShape::FloatingPill => {
+                                        BackdropClipShape::FloatingPill { x, y, w, h, r }
+                                    }
+                                };
+                                Some((shape, cur_opacity))
+                            } else {
+                                None
+                            }
+                        };
+                        let main_clip = make_clip(cur_x, cur_y, cur_w, cur_h, cur_r)
+                            .map(|(sh, a)| (sh.scaled(island_scale), a));
+                        let target_main_clip = make_clip(tx, ty, tw, th, tr)
+                            .map(|(sh, a)| (sh.scaled(island_scale), a));
+                        let sub_geom_phys = sub_geom.map(|(sx, sy, sw, sh, sr, sa)| {
+                            (
+                                sx * island_scale,
+                                sy * island_scale,
+                                sw * island_scale,
+                                sh * island_scale,
+                                sr * island_scale,
+                                sa,
+                            )
+                        });
+
+                        let dirty_rect = app.window.update_gpu_backdrop_shapes(
+                            main_clip,
+                            sub_geom_phys,
+                            target_main_clip,
+                            is_spring_moving || is_sub_notif_moving,
+                        );
+                        let padded_dirty = dirty_rect.map(|(l, t, r, b)| {
+                            (
+                                l.saturating_sub(8),
+                                t.saturating_sub(8),
+                                (r + 8).min(app.pixel_buffer.width as u32),
+                                (b + 16).min(app.pixel_buffer.height as u32),
+                            )
+                        });
+                        if let Some(cur) = padded_dirty {
+                            if let Some(prev) = app.prev_island_clear_rect {
+                                app.pixel_buffer
+                                    .clear_rect(window::gpu_backdrop::union_dirty_rect(prev, cur));
+                            } else {
+                                app.pixel_buffer.clear();
+                            }
+                            app.prev_island_clear_rect = Some(cur);
+                        } else if let Some(prev) = app.prev_island_clear_rect.take() {
+                            app.pixel_buffer.clear_rect(prev);
+                        }
+                        app.layout.render(
+                            &mut app.pixel_buffer,
+                            &app.text_renderer,
+                            &app.springs,
+                            &app.island_state,
+                            &lyrics,
+                            cursor_pos,
+                            Some(&app.backdrop),
+                        );
+                        app.window
+                            .update_layered_surface(&app.pixel_buffer.data, padded_dirty);
+                        app.last_gpu_present = now;
+                        app.dirty_frame = false;
+                    }
                 }
             } else {
                 // GDI Fallback path: StretchBlt readback + CPU optical blur + UpdateLayeredWindow
@@ -3409,23 +3578,11 @@ fn tick_animation_frame_impl(hwnd: HWND, try_only: bool) {
                 }
             }
 
-            // One-shot post-boot stabilization trim (~12s) + periodic working set & DXGI staging flush every 120s
+            // One-shot post-boot stabilization trim (~12s)
             if !app.boot_trimmed
                 && now.duration_since(app.boot_time) >= std::time::Duration::from_secs(12)
             {
                 app.boot_trimmed = true;
-                app.window.trim_gpu_memory();
-                if let Some(dock) = &app.dock {
-                    dock.window.trim_gpu_memory();
-                }
-                if let Some(tray) = &app.tray {
-                    tray.window.trim_gpu_memory();
-                }
-                trim_working_set();
-            }
-
-            if now.duration_since(app.last_trim) > std::time::Duration::from_secs(120) {
-                app.last_trim = now;
                 app.window.trim_gpu_memory();
                 if let Some(dock) = &app.dock {
                     dock.window.trim_gpu_memory();
@@ -3550,7 +3707,7 @@ fn tick_animation_frame_impl(hwnd: HWND, try_only: bool) {
                 let need_sync = !is_kinetic
                     && !is_currently_kinetic
                     && (app.dock_needs_item_sync
-                        || now.duration_since(app.dock_last_sync) >= std::time::Duration::from_millis(3000));
+                        || now.duration_since(app.dock_last_sync) >= std::time::Duration::from_millis(10000));
                 let mut items_changed = false;
                 if need_sync {
                     app.dock_needs_item_sync = false;
@@ -3611,6 +3768,19 @@ fn tick_animation_frame_impl(hwnd: HWND, try_only: bool) {
                             && !reassert_topmost_hwnds.contains(&tray.window.hwnd)
                         {
                             reassert_topmost_hwnds.push(tray.window.hwnd);
+                        }
+                    }
+                    if app.tray.is_some() {
+                        if let Some((level, muted)) = app
+                            .volume_listener
+                            .as_mut()
+                            .and_then(|vl| vl.sync_default_endpoint(false))
+                        {
+                            if app.island_state.sync_volume_silent(level, muted) {
+                                if let Some(tray) = app.tray.as_mut() {
+                                    tray.dirty = true;
+                                }
+                            }
                         }
                     }
                 }
@@ -3853,32 +4023,32 @@ fn tick_animation_frame_impl(hwnd: HWND, try_only: bool) {
             }
 
             let any_kinetic = is_kinetic || dock_is_kinetic || tray_is_kinetic;
+            if !any_kinetic
+                && !is_open_or_hovered
+                && now.duration_since(app.last_trim) > std::time::Duration::from_secs(120)
+            {
+                app.last_trim = now;
+                app.window.trim_gpu_memory();
+                if let Some(dock) = &app.dock {
+                    dock.window.trim_gpu_memory();
+                }
+                if let Some(tray) = &app.tray {
+                    tray.window.trim_gpu_memory();
+                }
+                trim_working_set();
+            }
+
+            let use_waitable_timer = any_kinetic || needs_smooth_ambient;
             if !any_kinetic {
-                HIGH_FPS_ACTIVE.store(false, Ordering::Release);
-                app.is_animating = false;
-                let any_dirty_pending = app.dirty_frame
-                    || app.dock.as_ref().map(|d| d.dirty).unwrap_or(false)
-                    || app.tray.as_ref().map(|t| t.dirty).unwrap_or(false);
-                let next_interval = if any_dirty_pending {
-                    16
-                } else if app.window.has_gpu_backdrop() {
-                    ambient_timer_ms.unwrap_or(if is_open_or_hovered { 250 } else { 1000 })
-                } else if let Some(amb) = ambient_timer_ms {
-                    amb.min(if is_open_or_hovered { 66 } else { 120 })
-                } else if is_open_or_hovered {
-                    33
-                } else {
-                    120
-                };
-                set_app_timer(hwnd, app, next_interval);
                 if app.settled_since.is_none() {
                     app.settled_since = Some(now);
                 } else if let Some(settled_time) = app.settled_since {
                     let settled_for = now - settled_time;
-                    let idle_trim = ambient_timer_ms.is_none()
+                    let idle_trim = !use_waitable_timer
+                        && ambient_timer_ms.is_none()
                         && settled_for >= std::time::Duration::from_millis(500);
                     let closed_trim = matches!(app.island_state.mode, IslandMode::Closed)
-                        && settled_for >= std::time::Duration::from_millis(1500);
+                        && settled_for >= std::time::Duration::from_millis(5000);
                     if !app.gpu_trimmed && (idle_trim || closed_trim) {
                         if idle_trim {
                             app.window.release_staging_and_trim();
@@ -3903,17 +4073,51 @@ fn tick_animation_frame_impl(hwnd: HWND, try_only: bool) {
                 }
             } else {
                 app.settled_since = None;
+                app.gpu_trimmed = false;
+            }
+
+            if !use_waitable_timer {
+                HIGH_FPS_ACTIVE.store(false, Ordering::Release);
+                app.is_animating = false;
+                if !is_busy && app.anim_time_secs > 3600.0 {
+                    app.anim_time_secs = 0.0;
+                    app.island_state.anim_time = 0.0;
+                }
+                let any_dirty_pending = app.dirty_frame
+                    || app.dock.as_ref().map(|d| d.dirty).unwrap_or(false)
+                    || app.tray.as_ref().map(|t| t.dirty).unwrap_or(false);
+                let next_interval = if any_dirty_pending {
+                    16
+                } else if app.window.has_gpu_backdrop() {
+                    ambient_timer_ms.unwrap_or(if is_open_or_hovered { 250 } else { 650 })
+                } else if let Some(amb) = ambient_timer_ms {
+                    amb.min(if is_open_or_hovered { 66 } else { 120 })
+                } else if is_open_or_hovered {
+                    33
+                } else {
+                    120
+                };
+                set_app_timer(hwnd, app, next_interval);
+            } else {
                 let target_hz = if is_kinetic {
                     app.monitor_hz.max(60)
-                } else {
+                } else if dock_is_kinetic || tray_is_kinetic {
                     app.dock
                         .as_ref()
-                        .map(|d| d.monitor_hz.min(60))
-                        .or_else(|| app.tray.as_ref().map(|t| t.monitor_hz.min(60)))
+                        .map(|d| d.monitor_hz.clamp(60, 60))
+                        .or_else(|| app.tray.as_ref().map(|t| t.monitor_hz.clamp(60, 60)))
                         .unwrap_or(60)
+                } else if shows_audio_wave
+                    && !app.island_state.assistant.is_thinking
+                    && !app.island_state.is_external_drag_over
+                {
+                    30
+                } else {
+                    60
                 };
                 HIGH_FPS_HZ.store(target_hz, Ordering::Relaxed);
                 HIGH_FPS_ACTIVE.store(true, Ordering::Release);
+                app.is_animating = true;
                 let timer_ms = if menu_active_now {
                     10
                 } else if in_modal_shelf_drag {
@@ -4043,8 +4247,25 @@ pub unsafe extern "system" fn window_proc(
                         refresh_monitor_hz(hwnd, app);
                         capture_backdrop_for_mode(app);
                         wake_animation(hwnd, app);
-                    } else if app.dock.is_some() || app.tray.is_some() {
-                        wake_animation(hwnd, app);
+                    } else {
+                        let now = Instant::now();
+                        if app.window.has_gpu_backdrop() && app.luminance_probe.is_some() {
+                            if now.duration_since(app.last_backdrop_capture)
+                                >= std::time::Duration::from_millis(80)
+                            {
+                                request_async_luminance_probe(app, now, false);
+                            }
+                            app.luminance_reprobe_at =
+                                Some(now + std::time::Duration::from_millis(140));
+                            if !HIGH_FPS_ACTIVE.load(Ordering::Acquire) {
+                                set_app_timer(hwnd, app, 60);
+                            }
+                        } else {
+                            capture_backdrop_for_mode(app);
+                        }
+                        if app.dock.is_some() || app.tray.is_some() {
+                            wake_dock_animation(hwnd, app);
+                        }
                     }
                 }
             }
@@ -4335,6 +4556,7 @@ pub unsafe extern "system" fn window_proc(
                             wake_animation(hwnd, app);
                         } else if !app.island_state.is_hovered {
                             app.last_hover_cursor = Some((cx, cy));
+                            app.last_hover_zone = None;
                             app.island_state.on_mouse_enter();
                             wake_animation(hwnd, app);
 
@@ -4348,19 +4570,16 @@ pub unsafe extern "system" fn window_proc(
                                 let _ = TrackMouseEvent(&mut tme);
                             }
                         } else {
-                            let moved_enough = app
-                                .last_hover_cursor
-                                .map(|(lx, ly)| (cx - lx).abs() >= 1.5 || (cy - ly).abs() >= 1.5)
-                                .unwrap_or(true);
-                            if moved_enough {
+                            let new_zone = app.layout.hover_zone_key(cx, cy);
+                            let moved_on_slider = new_zone == Some(usize::MAX)
+                                && app
+                                    .last_hover_cursor
+                                    .map(|(lx, ly)| (cx - lx).abs() >= 2.0 || (cy - ly).abs() >= 2.0)
+                                    .unwrap_or(true);
+                            if new_zone != app.last_hover_zone || moved_on_slider {
+                                app.last_hover_zone = new_zone;
                                 app.last_hover_cursor = Some((cx, cy));
-                                if !app.is_animating {
-                                    // While hovering, awaken animation if settled for interactive button hover highlighting
-                                    wake_animation(hwnd, app);
-                                } else {
-                                    app.dirty_frame = true;
-                                    HIGH_FPS_ACTIVE.store(true, Ordering::Release);
-                                }
+                                request_island_hover_repaint(app);
                             }
                         }
                     }
@@ -4404,6 +4623,7 @@ pub unsafe extern "system" fn window_proc(
             if let Ok(mut lock) = APP.lock() {
                 if let Some(app) = lock.as_mut() {
                     app.last_hover_cursor = None;
+                    app.last_hover_zone = None;
                     if !app.island_state.is_dragging_slider && !app.island_state.todo.is_input_active {
                         app.island_state.assistant.is_input_active = false;
                         app.island_state.on_mouse_leave();
@@ -5694,15 +5914,42 @@ pub unsafe extern "system" fn window_proc(
         }
 
         WM_APP_VOLUME_CHANGED => {
-            let level = wparam.0 as u32;
-            let muted = lparam.0 == 1;
+            let fallback_level = (wparam.0 as u32).min(100);
+            let fallback_muted = lparam.0 == 1;
             if let Ok(mut lock) = APP.lock() {
                 if let Some(app) = lock.as_mut() {
+                    let (level, muted) = app
+                        .volume_listener
+                        .as_mut()
+                        .and_then(|vl| vl.sync_default_endpoint(false))
+                        .unwrap_or((fallback_level, fallback_muted));
                     app.island_state.set_volume(level, muted);
                     if let Some(t) = app.tray.as_mut() {
                         t.dirty = true;
                     }
                     wake_animation(hwnd, app);
+                }
+            }
+            LRESULT(0)
+        }
+
+        WM_APP_AUDIO_DEVICE_CHANGED => {
+            if let Ok(mut lock) = APP.lock() {
+                if let Some(app) = lock.as_mut() {
+                    if let Some((level, muted)) = app
+                        .volume_listener
+                        .as_mut()
+                        .and_then(|vl| vl.sync_default_endpoint(true))
+                    {
+                        if app.island_state.sync_volume_silent(level, muted) {
+                            if let Some(t) = app.tray.as_mut() {
+                                t.dirty = true;
+                            }
+                            if app.tray.is_some() {
+                                wake_dock_animation(hwnd, app);
+                            }
+                        }
+                    }
                 }
             }
             LRESULT(0)
@@ -5799,6 +6046,20 @@ pub unsafe extern "system" fn window_proc(
                                 wm.trigger_refresh();
                             }
                             app.island_state.calendar.trigger_sync(hwnd);
+                            if let Some((level, muted)) = app
+                                .volume_listener
+                                .as_mut()
+                                .and_then(|vl| vl.sync_default_endpoint(true))
+                            {
+                                if app.island_state.sync_volume_silent(level, muted) {
+                                    if let Some(t) = app.tray.as_mut() {
+                                        t.dirty = true;
+                                    }
+                                    if app.tray.is_some() {
+                                        wake_dock_animation(hwnd, app);
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -6121,7 +6382,7 @@ pub unsafe extern "system" fn window_proc(
             IS_MENU_ACTIVE.store(false, Ordering::Relaxed);
             if let Ok(mut lock) = APP.lock() {
                 if let Some(app) = lock.as_mut() {
-                    app.last_tick = Instant::now();
+                    app.reset_physics_dt_next = true;
                     wake_animation(hwnd, app);
                 }
             }
@@ -6233,6 +6494,78 @@ pub unsafe extern "system" fn window_proc(
             LRESULT(0)
         }
 
+        WM_APP_LUMINANCE_READY => {
+            if let Ok(mut lock) = APP.lock() {
+                if let Some(app) = lock.as_mut() {
+                    if let Some(latest) = app
+                        .luminance_probe
+                        .as_ref()
+                        .and_then(|probe| probe.take_latest())
+                    {
+                        app.backdrop.apply_probe_buffer(
+                            latest.island_buf,
+                            latest.island_w,
+                            latest.island_h,
+                            latest.island_dpi_scale,
+                        );
+                        let cur_x = app.springs.x.current;
+                        let cur_y = app.springs.y.current;
+                        let cur_w = app.springs.width.current;
+                        let cur_h = app.springs.height.current;
+                        let cur_opacity = app.springs.opacity.current.clamp(0.0, 1.0);
+                        let sub_geom = app.island_state.sub_notification.as_ref().and_then(|sub| {
+                            LayoutManager::compute_sub_notification_rect(
+                                CANVAS_W as f32,
+                                cur_y + cur_h + 8.0,
+                                sub,
+                                app.island_state.sub_notif_spring.current,
+                                cur_opacity,
+                            )
+                        });
+                        let bg_is_light =
+                            app.backdrop.get_region_luminance(cur_x, cur_y, cur_w, cur_h) > 135.0;
+                        let sub_is_light = sub_geom
+                            .map(|(sx, sy, sw, sh, _, _)| {
+                                app.backdrop.get_region_luminance(sx, sy, sw, sh) > 135.0
+                            })
+                            .unwrap_or(app.last_sub_is_light);
+                        if bg_is_light != app.last_bg_is_light
+                            || sub_is_light != app.last_sub_is_light
+                        {
+                            app.last_bg_is_light = bg_is_light;
+                            app.last_sub_is_light = sub_is_light;
+                            app.dirty_frame = true;
+                            if !HIGH_FPS_ACTIVE.load(Ordering::Acquire) {
+                                HIGH_FPS_HZ.store(app.monitor_hz.max(60), Ordering::Relaxed);
+                                HIGH_FPS_ACTIVE.store(true, Ordering::Release);
+                            }
+                        }
+                        let mut wake_dock_or_tray = false;
+                        if let Some(dock_lum) = latest.dock_luminance {
+                            if let Some(dock) = app.dock.as_mut() {
+                                if dock.ui.apply_async_luminance(dock_lum) {
+                                    dock.dirty = true;
+                                    wake_dock_or_tray = true;
+                                }
+                            }
+                        }
+                        if let Some(tray_lum) = latest.tray_luminance {
+                            if let Some(tray) = app.tray.as_mut() {
+                                if tray.ui.apply_async_luminance(tray_lum) {
+                                    tray.dirty = true;
+                                    wake_dock_or_tray = true;
+                                }
+                            }
+                        }
+                        if wake_dock_or_tray {
+                            wake_dock_animation(hwnd, app);
+                        }
+                    }
+                }
+            }
+            LRESULT(0)
+        }
+
         WM_APP_DISPLAY_CURSOR_MOVED => {
             let mut cursor_pt = POINT::default();
             let _ = unsafe { GetCursorPos(&mut cursor_pt) };
@@ -6321,7 +6654,38 @@ pub unsafe extern "system" fn window_proc(
 
         WM_TIMER => {
             if wparam.0 == TIMER_ANIMATION_ID {
-                tick_animation_frame(hwnd);
+                let skip_redundant = HIGH_FPS_ACTIVE.load(Ordering::Acquire)
+                    && !IS_MENU_ACTIVE.load(Ordering::Relaxed)
+                    && !system::shelf::IS_SHELF_DRAG_OUT_ACTIVE.load(Ordering::Acquire)
+                    && APP
+                        .try_lock()
+                        .ok()
+                        .and_then(|g| {
+                            g.as_ref().map(|a| {
+                                a.last_tick.elapsed() < std::time::Duration::from_millis(180)
+                            })
+                        })
+                        .unwrap_or(false);
+                if !skip_redundant {
+                    tick_animation_frame(hwnd);
+                }
+            }
+            LRESULT(0)
+        }
+
+        0x0010 => {
+            // WM_CLOSE: explicitly restore taskbar before tearing down
+            system::dock::restore_windows_taskbar_if_modified();
+            unsafe {
+                let _ = DestroyWindow(hwnd);
+            }
+            LRESULT(0)
+        }
+
+        0x0016 => {
+            // WM_ENDSESSION: Windows shutting down or signing out
+            if wparam.0 != 0 {
+                system::dock::restore_windows_taskbar_if_modified();
             }
             LRESULT(0)
         }
@@ -6347,6 +6711,11 @@ pub unsafe extern "system" fn window_proc(
 }
 
 fn main() {
+    if let Some((parent_pid, orig_autohide)) = system::dock::parse_watchdog_args() {
+        system::dock::run_taskbar_watchdog(parent_pid, orig_autohide);
+        return;
+    }
+
     // Install emergency panic handler to restore Windows Taskbar & capture panics into %APPDATA%\NotDynamicIsland\crash.log
     std::panic::set_hook(Box::new(|info| {
         system::dock::restore_windows_taskbar_if_modified();
@@ -6535,18 +6904,19 @@ fn main() {
 
     // 7. Store app state in global container
     {
-        let backdrop = if window.has_gpu_backdrop() {
+        let (backdrop, luminance_probe) = if window.has_gpu_backdrop() {
             let mut probe = BackdropBlur::new_luminance_probe_scaled(
                 init_phys_w,
                 init_phys_h,
                 initial_scale,
             );
             probe.capture_luminance_only(window.win_x, window.win_y);
-            probe
+            let async_probe = AsyncLuminanceProbe::new(hwnd, init_phys_w, init_phys_h, initial_scale);
+            (probe, Some(async_probe))
         } else {
             let mut bd = BackdropBlur::new_scaled(init_phys_w, init_phys_h, initial_scale);
             bd.capture(window.win_x, window.win_y);
-            bd
+            (bd, None)
         };
         let initial_bg_is_light =
             backdrop.get_region_luminance(initial_x, initial_y, initial_w, initial_h) > 135.0;
@@ -6564,10 +6934,12 @@ fn main() {
             text_renderer,
             pixel_buffer,
             backdrop,
+            luminance_probe,
             last_backdrop_capture: Instant::now(),
+            luminance_reprobe_at: None,
             last_foreground_hwnd: cur_fg,
             media_ctrl: Some(media_ctrl),
-            _volume_listener: Some(volume_listener),
+            volume_listener: Some(volume_listener),
             _power_listener: Some(power_listener),
             _brightness_listener: Some(brightness_listener),
             _notification_listener: Some(notification_listener),
@@ -6594,6 +6966,9 @@ fn main() {
             is_animating: true,
             island_was_kinetic: true,
             last_tick: Instant::now(),
+            last_wall_tick: Instant::now(),
+            anim_time_secs: 0.0,
+            reset_physics_dt_next: false,
             settled_since: None,
             last_trim: Instant::now(),
             dirty_frame: true,
@@ -6607,6 +6982,7 @@ fn main() {
             boot_time: Instant::now(),
             boot_trimmed: false,
             last_hover_cursor: None,
+            last_hover_zone: None,
         });
     }
 
@@ -6653,25 +7029,51 @@ fn main() {
 
         let mut msg = MSG::default();
         let mut next_frame_deadline: Option<Instant> = None;
+        let mut last_tick_instant: Option<Instant> = None;
         let mut timer_due = false;
 
         let quit_code: i32 = 'main_loop: loop {
+            let mut drained = 0u32;
             while PeekMessageW(&mut msg, HWND::default(), 0, 0, PM_REMOVE).as_bool() {
                 if msg.message == WM_QUIT {
                     break 'main_loop msg.wParam.0 as i32;
                 }
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
+                drained += 1;
+                if drained >= 16
+                    && HIGH_FPS_ACTIVE.load(Ordering::Acquire)
+                    && next_frame_deadline
+                        .map(|dl| Instant::now() >= dl)
+                        .unwrap_or(false)
+                {
+                    break;
+                }
             }
 
             if HIGH_FPS_ACTIVE.load(Ordering::Acquire) {
                 let hz = HIGH_FPS_HZ.load(Ordering::Relaxed);
                 let frame_period = std::time::Duration::from_nanos(frame_period_ns_for_hz(hz));
                 let now = Instant::now();
-                let should_tick = match next_frame_deadline {
-                    None => true,
-                    Some(dl) => timer_due || now >= dl,
-                };
+                let mut should_tick = false;
+                match next_frame_deadline {
+                    None => {
+                        if let Some(prev) = last_tick_instant {
+                            if now.saturating_duration_since(prev) < frame_period {
+                                next_frame_deadline = Some(prev + frame_period);
+                            } else {
+                                should_tick = true;
+                            }
+                        } else {
+                            should_tick = true;
+                        }
+                    }
+                    Some(dl) => {
+                        if timer_due || now >= dl {
+                            should_tick = true;
+                        }
+                    }
+                }
                 timer_due = false;
 
                 if should_tick {
@@ -6680,6 +7082,7 @@ fn main() {
                         _ => now + frame_period,
                     };
                     next_frame_deadline = Some(next_dl);
+                    last_tick_instant = Some(now);
                     tick_animation_frame(hwnd);
                 }
 
@@ -6722,14 +7125,16 @@ fn main() {
         println!("[Main] Message loop exited. exit_code: {}", quit_code);
         ui::glass_menu::close_active_menu();
         ui::dock_switcher::close();
-        let (dropped_dock, dropped_tray) = if let Ok(mut lock) = APP.lock() {
+        let (dropped_dock, dropped_tray, dropped_probe) = if let Ok(mut lock) = APP.lock() {
             (
                 lock.as_mut().and_then(|a| a.dock.take()),
                 lock.as_mut().and_then(|a| a.tray.take()),
+                lock.as_mut().and_then(|a| a.luminance_probe.take()),
             )
         } else {
-            (None, None)
+            (None, None, None)
         };
+        drop(dropped_probe);
         drop(dropped_dock);
         drop(dropped_tray);
         system::dock::restore_windows_taskbar_if_modified();
@@ -6789,10 +7194,56 @@ mod tests {
     #[test]
     fn test_frame_period_ns_for_hz() {
         assert_eq!(frame_period_ns_for_hz(0), 16_666_666);
+        assert_eq!(frame_period_ns_for_hz(30), 33_333_333);
         assert_eq!(frame_period_ns_for_hz(60), 16_666_666);
         assert_eq!(frame_period_ns_for_hz(120), 8_333_333);
         assert_eq!(frame_period_ns_for_hz(144), 6_944_444);
         assert_eq!(frame_period_ns_for_hz(180), 5_555_555);
         assert_eq!(frame_period_ns_for_hz(240), 4_166_666);
+    }
+
+    #[test]
+    fn test_mode_shows_live_audio_wave() {
+        let wave_modes = [
+            IslandMode::Closed,
+            IslandMode::Expanded(ExpandedPage::Music),
+            IslandMode::Expanded(ExpandedPage::Weather),
+            IslandMode::Expanded(ExpandedPage::ToDo),
+            IslandMode::Expanded(ExpandedPage::Calendar),
+            IslandMode::Expanded(ExpandedPage::Timer),
+            IslandMode::Expanded(ExpandedPage::Tools),
+        ];
+        for mode in &wave_modes {
+            assert!(mode_shows_live_audio_wave(mode, true));
+            assert!(!mode_shows_live_audio_wave(mode, false));
+        }
+
+        let no_wave_modes = [
+            IslandMode::Resting,
+            IslandMode::Lyrics,
+            IslandMode::Expanded(ExpandedPage::Shelf),
+            IslandMode::Expanded(ExpandedPage::Assistant),
+            IslandMode::Notification(ui::NotificationKind::Volume { level: 50, muted: false }),
+        ];
+        for mode in &no_wave_modes {
+            assert!(!mode_shows_live_audio_wave(mode, true));
+            assert!(!mode_shows_live_audio_wave(mode, false));
+        }
+    }
+
+    #[test]
+    fn test_compute_physics_dt() {
+        // Normal active frame within 50ms passes through clamped
+        assert!((compute_physics_dt(0.016, true, false, 60) - 0.016).abs() < 1e-5);
+        assert!((compute_physics_dt(0.008, true, false, 144) - 0.008).abs() < 1e-5);
+        assert!((compute_physics_dt(0.25, true, false, 60) - 0.05).abs() < 1e-5);
+
+        // Waking from long idle gap uses one crisp monitor step
+        let dt_144 = compute_physics_dt(2.5, false, false, 144);
+        assert!((dt_144 - (1.0 / 144.0)).abs() < 1e-5);
+
+        // Modal dismissal reset uses one crisp monitor step
+        let dt_reset = compute_physics_dt(0.04, true, true, 120);
+        assert!((dt_reset - (1.0 / 120.0)).abs() < 1e-5);
     }
 }

@@ -22,18 +22,21 @@ pub struct SyncedLyrics {
     pub has_cjk: bool,
 }
 
+/// Compensates typical Windows GSMTC + WASAPI audio pipeline buffer lead (~0.40s)
+/// so synced lyrics highlight in lockstep with audible vocals.
+pub const LYRIC_TIMING_OFFSET_SECS: f32 = -0.40;
+
 impl SyncedLyrics {
     /// Returns true if romanized lyrics are available for Japanese or Korean songs
     pub fn has_romaji(&self) -> bool {
         self.has_cjk && !self.romaji_lines.is_empty()
     }
     /// Returns the active index in `lines` based on current high-resolution playback time.
-    /// Incorporates a calibrated 0.30s vocal anticipation lead so lyrics highlight right as the singer articulates.
     pub fn get_active_index(&self, position_secs: f32) -> usize {
         if self.lines.is_empty() {
             return 0;
         }
-        let effective_time = position_secs + 0.30;
+        let effective_time = (position_secs + LYRIC_TIMING_OFFSET_SECS).max(0.0);
         let mut active_idx = 0;
         for (i, (t, _)) in self.lines.iter().enumerate() {
             if *t <= effective_time {
@@ -77,7 +80,7 @@ impl SyncedLyrics {
 }
 
 pub struct LyricsManager {
-    current: Arc<Mutex<SyncedLyrics>>,
+    current: Arc<Mutex<Arc<SyncedLyrics>>>,
     last_fetched_key: Arc<Mutex<String>>,
     version: Arc<AtomicU64>,
 }
@@ -85,14 +88,24 @@ pub struct LyricsManager {
 impl LyricsManager {
     pub fn new() -> Self {
         Self {
-            current: Arc::new(Mutex::new(SyncedLyrics::default())),
+            current: Arc::new(Mutex::new(Arc::new(SyncedLyrics::default()))),
             last_fetched_key: Arc::new(Mutex::new(String::new())),
-            version: Arc::new(AtomicU64::new(0)),
+            version: Arc::new(AtomicU64::new(1)),
         }
     }
 
+    pub fn get_lyrics_arc(&self) -> (u64, Arc<SyncedLyrics>) {
+        let ver = self.version.load(Ordering::Acquire);
+        let arc = self
+            .current
+            .lock()
+            .map(|l| Arc::clone(&*l))
+            .unwrap_or_else(|_| Arc::new(SyncedLyrics::default()));
+        (ver, arc)
+    }
+
     pub fn get_lyrics(&self) -> SyncedLyrics {
-        self.current.lock().map(|l| l.clone()).unwrap_or_default()
+        (*self.get_lyrics_arc().1).clone()
     }
 
     /// Lightweight query used by the resting pill: only clones the active single line when index or lyrics version changes.
@@ -147,10 +160,10 @@ impl LyricsManager {
             *last = track_key.clone();
             // Clear stale lyrics immediately so the previous track's lines never bleed onto a new song
             if let Ok(mut lock) = self.current.lock() {
-                *lock = SyncedLyrics {
+                *lock = Arc::new(SyncedLyrics {
                     track_title: title_clean.clone(),
                     ..Default::default()
-                };
+                });
             }
             generation = self.version.fetch_add(1, Ordering::AcqRel) + 1;
         }
@@ -159,7 +172,7 @@ impl LyricsManager {
         if let Some(cached) = load_lyrics_from_disk(&title_clean, &artist_clean) {
             if !cached.has_cjk || (!cached.romaji_lines.is_empty() && cached.romaji_lines.len() == cached.lines.len()) {
                 if let Ok(mut lock) = self.current.lock() {
-                    *lock = cached;
+                    *lock = Arc::new(cached);
                 }
                 self.version.fetch_add(1, Ordering::AcqRel);
                 return;
@@ -191,7 +204,7 @@ impl LyricsManager {
             }
 
             if let Ok(mut lock) = current_arc.lock() {
-                *lock = lyrics.clone();
+                *lock = Arc::new(lyrics.clone());
             }
             ver_arc.fetch_add(1, Ordering::AcqRel);
 
@@ -210,9 +223,9 @@ impl LyricsManager {
                         };
                         updated_romaji.push((*t, text));
                     }
-                    lyrics.romaji_lines = updated_romaji.clone();
+                    lyrics.romaji_lines = updated_romaji;
                     if let Ok(mut lock) = current_arc.lock() {
-                        lock.romaji_lines = updated_romaji;
+                        *lock = Arc::new(lyrics.clone());
                     }
                     ver_arc.fetch_add(1, Ordering::AcqRel);
                     save_lyrics_to_disk(&title_clean, &artist_clean, &lyrics);
@@ -668,5 +681,22 @@ mod tests {
             clean_lyrics_query("Hype Boy (feat. Someone)", "NewJeansVEVO"),
             ("Hype Boy".to_string(), "NewJeans".to_string())
         );
+    }
+
+    #[test]
+    fn test_get_active_index_timing_calibration() {
+        let lyrics = SyncedLyrics {
+            track_title: "Calibration".to_string(),
+            lines: vec![
+                (5.0, "First line".to_string()),
+                (10.0, "Second line".to_string()),
+                (16.0, "Third line".to_string()),
+            ],
+            romaji_lines: Vec::new(),
+            has_cjk: false,
+        };
+        assert_eq!(lyrics.get_active_index(9.8), 0);
+        assert_eq!(lyrics.get_active_index(10.1), 0);
+        assert_eq!(lyrics.get_active_index(10.45), 1);
     }
 }

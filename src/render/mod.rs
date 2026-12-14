@@ -4,7 +4,7 @@ pub mod icons;
 pub mod primitives;
 pub mod text;
 
-pub use backdrop::BackdropBlur;
+pub use backdrop::{AsyncLuminanceProbe, BackdropBlur, WM_APP_LUMINANCE_READY};
 pub use buffer::PixelBuffer;
 pub use icons::*;
 #[allow(unused_imports)]

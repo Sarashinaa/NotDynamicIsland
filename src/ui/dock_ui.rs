@@ -633,6 +633,43 @@ impl DockUiState {
         self.last_luminance_sample = None;
     }
 
+    /// Computes screen-space sampling rect for off-thread background luminance probing.
+    pub fn luminance_sample_screen_rect(
+        &self,
+        win_x: i32,
+        win_y: i32,
+        dpi_scale: f32,
+        show_in_screenshots: bool,
+    ) -> Option<(i32, i32, i32, i32)> {
+        if self.was_hidden_last_frame || self.reveal_spring.current <= 0.05 {
+            return None;
+        }
+        let lay = self.last_layout.as_ref()?;
+        let s = dpi_scale.clamp(0.75, 3.0);
+        let sx = win_x + ((lay.bar_x + 8.0) * s).round() as i32;
+        let sw = ((lay.bar_w - 16.0).max(8.0) * s).round() as i32;
+        if show_in_screenshots {
+            let strip_off = (24.0 * s).round() as i32;
+            let sy = win_y - strip_off + (4.0 * s).round() as i32;
+            let sh = (16.0 * s).round().max(4.0) as i32;
+            Some((sx, sy, sw, sh))
+        } else {
+            let bar_y_clamped = lay.bar_y.min(DOCK_CANVAS_H as f32 - 2.0);
+            let sy = win_y + ((bar_y_clamped + 4.0) * s).round() as i32;
+            let sh = ((lay.bar_h - 8.0).max(8.0) * s).round() as i32;
+            Some((sx, sy, sw, sh))
+        }
+    }
+
+    /// Updates cached background luminance from an async sample; returns true when text polarity flipped.
+    pub fn apply_async_luminance(&mut self, lum: f32) -> bool {
+        let prev_dark_fg = self.last_bg_luminance > 135.0;
+        let next_dark_fg = lum > 135.0;
+        self.last_bg_luminance = lum;
+        self.last_luminance_sample = Some(Instant::now());
+        prev_dark_fg != next_dark_fg
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn render_frame(
         &mut self,
@@ -714,7 +751,7 @@ impl DockUiState {
             false
         } else {
             self.last_luminance_sample
-                .map(|t| t.elapsed().as_millis() >= 650)
+                .map(|t| t.elapsed().as_millis() >= 200)
                 .unwrap_or(true)
         };
         if should_sample {

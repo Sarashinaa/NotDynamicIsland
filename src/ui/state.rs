@@ -171,6 +171,7 @@ pub struct IslandState {
     pub playback_anchor_time: Instant,
     pub playback_rate: f64,
     pub playback_clock_track_key: String,
+    negative_drift_streak: u8,
     pub is_dragging_slider: bool,
     pub drag_seek_secs: Option<u32>,
     pub wheel_accum: i32,
@@ -252,6 +253,7 @@ impl IslandState {
             playback_anchor_time: Instant::now(),
             playback_rate: 1.0,
             playback_clock_track_key: String::new(),
+            negative_drift_streak: 0,
             is_dragging_slider: false,
             drag_seek_secs: None,
             wheel_accum: 0,
@@ -432,6 +434,7 @@ impl IslandState {
         self.playback_anchor_pos = clamped;
         self.playback_anchor_time = Instant::now();
         self.media_progress_accum = 0.0;
+        self.negative_drift_streak = 0;
         self.media_info.position_f64 = clamped;
         self.media_info.position_secs = clamped.floor() as u32;
     }
@@ -595,9 +598,20 @@ impl IslandState {
     }
 
     pub fn set_volume(&mut self, level: u32, muted: bool) {
-        self.volume_level = level as f32;
+        let clamped = level.min(100);
+        self.volume_level = clamped as f32;
         self.is_muted = muted;
-        self.show_notification(NotificationKind::Volume { level, muted }, 2400);
+        self.show_notification(NotificationKind::Volume { level: clamped, muted }, 2400);
+    }
+
+    pub fn sync_volume_silent(&mut self, level: u32, muted: bool) -> bool {
+        let clamped = level.min(100);
+        if (self.volume_level.round() as u32) == clamped && self.is_muted == muted {
+            return false;
+        }
+        self.volume_level = clamped as f32;
+        self.is_muted = muted;
+        true
     }
 
     pub fn set_caps_lock(&mut self, enabled: bool) {
@@ -696,6 +710,7 @@ impl IslandState {
             self.playback_anchor_pos = reported_pos.max(0.0);
             self.playback_anchor_time = Instant::now();
             self.media_progress_accum = 0.0;
+            self.negative_drift_streak = 0;
             self.lyrics_manual_scroll = 0.0;
             self.lyrics_manual_until = None;
             self.reset_resting_lyrics();
@@ -708,30 +723,51 @@ impl IslandState {
             };
             self.playback_anchor_time = Instant::now();
             self.media_progress_accum = 0.0;
+            self.negative_drift_streak = 0;
         } else if !was_playing {
-            // Resumed from pause: accept authoritative player timestamp only on meaningful diff
+            // Resumed from pause: accept authoritative player timestamp symmetrically on meaningful diff
             let drift = (reported_pos - cur_est).abs();
-            self.playback_anchor_pos = if drift > 1.2 {
+            self.playback_anchor_pos = if drift > 0.35 {
                 reported_pos.max(0.0)
             } else {
-                cur_est.max(reported_pos).max(0.0)
+                cur_est.max(0.0)
             };
             self.playback_anchor_time = Instant::now();
             self.media_progress_accum = 0.0;
+            self.negative_drift_streak = 0;
         } else {
-            // Continuously playing same track: monotonic clock prevents GSMTC integer/polling jitter
-            // from stepping backward across a lyric line threshold.
+            // Continuously playing same track: ignore single-sample polling jitter while correcting
+            // persistent backward lead (e.g. startup buffering) or large seeks.
             let drift = reported_pos - cur_est;
             if drift.abs() > 1.8 {
                 // Genuine user seek (forward jump or rewind >= ~2s)
                 self.playback_anchor_pos = reported_pos.max(0.0);
                 self.playback_anchor_time = Instant::now();
                 self.media_progress_accum = 0.0;
+                self.negative_drift_streak = 0;
             } else if drift > 0.45 {
-                // Gently catch up without skipping large chunks
+                // Gently catch up forward without skipping large chunks
                 self.playback_anchor_pos = (cur_est + drift * 0.4).max(0.0);
                 self.playback_anchor_time = Instant::now();
                 self.media_progress_accum = 0.0;
+                self.negative_drift_streak = 0;
+            } else if drift <= -0.95 {
+                // Player timeline lags significantly behind our estimate -> pull back immediately
+                self.playback_anchor_pos = reported_pos.max(0.0);
+                self.playback_anchor_time = Instant::now();
+                self.media_progress_accum = 0.0;
+                self.negative_drift_streak = 0;
+            } else if drift < -0.35 {
+                if self.negative_drift_streak >= 1 {
+                    self.playback_anchor_pos = (cur_est + drift * 0.65).max(0.0);
+                    self.playback_anchor_time = Instant::now();
+                    self.media_progress_accum = 0.0;
+                    self.negative_drift_streak = 0;
+                } else {
+                    self.negative_drift_streak = 1;
+                }
+            } else {
+                self.negative_drift_streak = 0;
             }
         }
 
@@ -980,5 +1016,72 @@ mod tests {
         };
         s.update_media(next_track);
         assert!(s.get_current_playback_time() < 1.0);
+    }
+
+    #[test]
+    fn test_sync_volume_silent_updates_without_toast() {
+        let mut s = IslandState::new();
+        s.mode = IslandMode::Resting;
+        s.volume_level = 0.0;
+        s.is_muted = true;
+
+        assert!(s.sync_volume_silent(16, false));
+        assert_eq!(s.volume_level, 16.0);
+        assert!(!s.is_muted);
+        assert_eq!(s.mode, IslandMode::Resting);
+
+        // No-op when unchanged
+        assert!(!s.sync_volume_silent(16, false));
+
+        // Clamps above 100
+        assert!(s.sync_volume_silent(140, false));
+        assert_eq!(s.volume_level, 100.0);
+        assert_eq!(s.mode, IslandMode::Resting);
+    }
+
+    #[test]
+    fn test_update_media_corrects_persistent_negative_drift() {
+        let mut s = IslandState::new();
+        let base = MediaTrackInfo {
+            has_media: true,
+            is_playing: true,
+            title: "Song C".into(),
+            artist: "Artist C".into(),
+            position_secs: 30,
+            position_f64: 30.0,
+            duration_secs: 180,
+            duration_f64: 180.0,
+            playback_rate: 1.0,
+            ..Default::default()
+        };
+        s.update_media(base.clone());
+
+        // 1st -0.7s sample held back (jitter immunity)
+        let mut behind = base.clone();
+        behind.position_f64 = 29.3;
+        behind.position_secs = 29;
+        s.update_media(behind.clone());
+        assert!(s.get_current_playback_time() >= 29.95);
+
+        // 2nd consecutive -0.7s sample pulls clock backward
+        s.update_media(behind);
+        assert!(s.get_current_playback_time() < 29.75);
+
+        // Large -1.1s lead snaps back immediately
+        s.seek_clock(40.0);
+        let mut big_lag = base.clone();
+        big_lag.position_f64 = 38.9;
+        big_lag.position_secs = 38;
+        s.update_media(big_lag);
+        assert!(s.get_current_playback_time() < 39.1);
+
+        // Resume from pause does not ratchet forward when player reports earlier timestamp
+        s.media_info.is_playing = false;
+        s.seek_clock(50.0);
+        let mut resume = base;
+        resume.position_f64 = 49.4;
+        resume.position_secs = 49;
+        s.update_media(resume);
+        assert!(s.get_current_playback_time() < 49.6);
     }
 }

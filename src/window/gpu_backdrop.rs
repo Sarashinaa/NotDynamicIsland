@@ -16,7 +16,7 @@ use windows::System::DispatcherQueueController;
 use windows::UI::Composition::Desktop::DesktopWindowTarget;
 use windows::UI::Composition::{
     CompositionClip, CompositionEffectBrush, CompositionEffectSourceParameter,
-    CompositionGeometricClip, CompositionGeometry, CompositionPath,
+    CompositionGeometricClip, CompositionGeometry, CompositionPath, CompositionPathGeometry,
     CompositionRoundedRectangleGeometry, Compositor, ContainerVisual, SpriteVisual,
 };
 use windows::Win32::Foundation::{E_INVALIDARG, HWND, RECT};
@@ -380,6 +380,7 @@ pub struct GpuBackdropCompositor {
     has_presented_full: bool,
     prev_dirty: [(u32, u32, u32, u32); 2],
     main_pill_geom: CompositionRoundedRectangleGeometry,
+    main_notch_geom: Option<CompositionPathGeometry>,
     main_clip: CompositionGeometricClip,
     sub_pill_geom: CompositionRoundedRectangleGeometry,
     sub_backdrop_visual: SpriteVisual,
@@ -658,6 +659,7 @@ impl GpuBackdropCompositor {
             has_presented_full: false,
             prev_dirty: [(0, 0, width as u32, height as u32); 2],
             main_pill_geom,
+            main_notch_geom: None,
             main_clip,
             sub_pill_geom,
             sub_backdrop_visual,
@@ -766,11 +768,22 @@ impl GpuBackdropCompositor {
                             }
                             .into();
                             if let Ok(path) = CompositionPath::Create(&src) {
-                                if let Ok(path_geom) = self.compositor.CreatePathGeometryWithPath(&path) {
+                                if let Some(ref notch_geom) = self.main_notch_geom {
+                                    let _ = notch_geom.SetPath(&path);
+                                    if self.last_main_was_pill {
+                                        if let Ok(g) = notch_geom.cast::<CompositionGeometry>() {
+                                            let _ = self.main_clip.SetGeometry(&g);
+                                        }
+                                    }
+                                    self.last_main_was_pill = false;
+                                } else if let Ok(path_geom) =
+                                    self.compositor.CreatePathGeometryWithPath(&path)
+                                {
                                     if let Ok(g) = path_geom.cast::<CompositionGeometry>() {
                                         let _ = self.main_clip.SetGeometry(&g);
                                         self.last_main_was_pill = false;
                                     }
+                                    self.main_notch_geom = Some(path_geom);
                                 }
                             }
                         }

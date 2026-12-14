@@ -297,6 +297,68 @@ impl TrayUiState {
         self.last_luminance_sample = None;
     }
 
+    /// Returns screen-space `(chevron_center_x, bar_top_y)` anchored directly to the `^` hidden icons button.
+    pub fn hidden_chevron_anchor_screen(
+        &self,
+        win_x: i32,
+        win_y: i32,
+        dpi_scale: f32,
+    ) -> (i32, i32) {
+        let s = dpi_scale.clamp(0.75, 3.0);
+        let (cx_logical, top_y_logical) = if let Some(ref layout) = self.last_layout {
+            (
+                layout.hidden_rect.x + layout.hidden_rect.w * 0.5,
+                layout.bar_y,
+            )
+        } else {
+            (
+                (self.logical_w - TRAY_RIGHT_MARGIN_PX as f32 - 240.0).max(24.0),
+                self.current_bar_y(),
+            )
+        };
+        (
+            win_x + (cx_logical * s).round() as i32,
+            win_y + (top_y_logical * s).round() as i32,
+        )
+    }
+
+    /// Computes screen-space sampling rect for off-thread background luminance probing.
+    pub fn luminance_sample_screen_rect(
+        &self,
+        win_x: i32,
+        win_y: i32,
+        dpi_scale: f32,
+        show_in_screenshots: bool,
+    ) -> Option<(i32, i32, i32, i32)> {
+        if self.was_hidden_last_frame || self.reveal_spring.current <= 0.05 {
+            return None;
+        }
+        let lay = self.last_layout.as_ref()?;
+        let s = dpi_scale.clamp(0.75, 3.0);
+        let sx = win_x + ((lay.bar_x + 8.0) * s).round() as i32;
+        let sw = ((lay.bar_w - 16.0).max(8.0) * s).round() as i32;
+        if show_in_screenshots {
+            let strip_off = (24.0 * s).round() as i32;
+            let sy = win_y - strip_off + (4.0 * s).round() as i32;
+            let sh = (16.0 * s).round().max(4.0) as i32;
+            Some((sx, sy, sw, sh))
+        } else {
+            let bar_y_clamped = lay.bar_y.min(TRAY_CANVAS_H as f32 - 2.0);
+            let sy = win_y + ((bar_y_clamped + 4.0) * s).round() as i32;
+            let sh = ((lay.bar_h - 8.0).max(8.0) * s).round() as i32;
+            Some((sx, sy, sw, sh))
+        }
+    }
+
+    /// Updates cached background luminance from an async sample; returns true when text polarity flipped.
+    pub fn apply_async_luminance(&mut self, lum: f32) -> bool {
+        let prev_dark_fg = self.last_bg_luminance > 135.0;
+        let next_dark_fg = lum > 135.0;
+        self.last_bg_luminance = lum;
+        self.last_luminance_sample = Some(Instant::now());
+        prev_dark_fg != next_dark_fg
+    }
+
     pub fn set_auto_hidden(&mut self, hidden: bool) {
         if self.auto_hidden != hidden {
             self.auto_hidden = hidden;
@@ -536,7 +598,7 @@ impl TrayUiState {
             false
         } else {
             self.last_luminance_sample
-                .map(|t| t.elapsed().as_millis() >= 650)
+                .map(|t| t.elapsed().as_millis() >= 200)
                 .unwrap_or(true)
         };
         if should_sample {
@@ -936,6 +998,17 @@ fn draw_ethernet_icon(buf: &mut PixelBuffer, cx: f32, cy: f32, color: Color) {
     draw_aa_segment(buf, cx - 3.8, cy + 5.0, cx + 3.8, cy + 5.0, 0.75, color);
 }
 
+#[inline]
+pub(crate) fn tray_speaker_icon_level(volume_level: f32, muted: bool) -> u8 {
+    if muted || volume_level <= 0.5 {
+        0
+    } else if volume_level < 50.0 {
+        1
+    } else {
+        2
+    }
+}
+
 fn draw_tray_speaker_icon(
     buf: &mut PixelBuffer,
     x: f32,
@@ -985,7 +1058,8 @@ fn draw_tray_speaker_icon(
         }
     }
 
-    if muted || volume_level <= 0.5 {
+    let icon_level = tray_speaker_icon_level(volume_level, muted);
+    if icon_level == 0 {
         let rx = x + 12.2;
         let ry = y + 8.0;
         let red = Color::rgba(239, 68, 68, 0.94 * reveal);
@@ -994,7 +1068,7 @@ fn draw_tray_speaker_icon(
     } else {
         let origin_x = (x + 6.4) * s;
         let origin_y = (y + 8.0) * s;
-        let show_second = volume_level >= 50.0;
+        let show_second = icon_level >= 2;
         let min_x = (origin_x + 2.0 * s).floor().max(0.0) as usize;
         let max_x = (origin_x + 9.5 * s).ceil().min(buf.width as f32) as usize;
         let min_y = (origin_y - 7.0 * s).floor().max(0.0) as usize;
@@ -1357,5 +1431,61 @@ mod tests {
             assert!(out.hit_rgn.is_some());
             assert!(buf.data.iter().any(|&px| px != 0));
         }
+    }
+
+    #[test]
+    fn test_tray_speaker_icon_level() {
+        assert_eq!(tray_speaker_icon_level(16.0, true), 0);
+        assert_eq!(tray_speaker_icon_level(0.0, false), 0);
+        assert_eq!(tray_speaker_icon_level(0.4, false), 0);
+        assert_eq!(tray_speaker_icon_level(16.0, false), 1);
+        assert_eq!(tray_speaker_icon_level(49.9, false), 1);
+        assert_eq!(tray_speaker_icon_level(50.0, false), 2);
+        assert_eq!(tray_speaker_icon_level(100.0, false), 2);
+    }
+
+    #[test]
+    fn test_hidden_chevron_anchor_screen() {
+        let tr = TextRenderer::new();
+        let tel = TrayTelemetry {
+            network: NetworkConnectionKind::Wifi,
+            volume_level: 50.0,
+            is_muted: false,
+            battery_percent: 80,
+            is_charging: false,
+            is_energy_saver: false,
+            has_battery: true,
+            unread_notifications: false,
+            use_24h: false,
+        };
+        let mut ui = TrayUiState::new_scaled(true, (TRAY_CANVAS_W as f32 * 1.5) as usize, (TRAY_CANVAS_H as f32 * 1.5) as usize, 1.5);
+        let mut buf = PixelBuffer::new_scaled(TRAY_CANVAS_W, TRAY_CANVAS_H, 1.5);
+        ui.render_frame(
+            &mut buf,
+            &tr,
+            &tel,
+            "1:14 PM".to_string(),
+            "12/14/2026".to_string(),
+            1000,
+            900,
+            true,
+            false,
+            1.0,
+            false,
+        );
+        let lay = ui.last_layout.as_ref().expect("layout snapshot stored").clone();
+        let (ax, ay) = ui.hidden_chevron_anchor_screen(1000, 900, 1.5);
+        let expected_x = 1000 + ((lay.hidden_rect.x + lay.hidden_rect.w * 0.5) * 1.5).round() as i32;
+        let expected_y = 900 + (lay.bar_y * 1.5).round() as i32;
+        assert_eq!(ax, expected_x);
+        assert_eq!(ay, expected_y);
+        // Chevron anchor must stay on the left end of the tray bar, far left of tray's right edge
+        let right_edge_x = 1000 + ((TRAY_CANVAS_W as f32 * 1.5) as i32);
+        assert!(
+            ax < right_edge_x - 180,
+            "expected chevron ax={} < right_edge_x - 180 ({})",
+            ax,
+            right_edge_x - 180
+        );
     }
 }
