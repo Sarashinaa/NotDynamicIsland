@@ -20,6 +20,7 @@ pub mod romaji;
 pub mod shelf;
 pub mod snip;
 pub mod screenshot;
+pub mod startup;
 pub mod timer;
 pub mod todo;
 pub mod weather;
@@ -28,7 +29,10 @@ pub mod weather;
 pub use assistant::{AssistantManager, AssistantState, WM_APP_ASSISTANT_REPLY};
 #[allow(unused_imports)]
 pub use artwork::ArtworkManager;
-pub use audio::{VolumeListener, WM_APP_AUDIO_DEVICE_CHANGED, WM_APP_VOLUME_CHANGED};
+pub use audio::{
+    unpack_media_volume_message, MediaVolumeController, VolumeListener,
+    WM_APP_AUDIO_DEVICE_CHANGED, WM_APP_MEDIA_VOLUME_CHANGED, WM_APP_VOLUME_CHANGED,
+};
 pub use brightness::{BrightnessListener, WM_APP_BRIGHTNESS_CHANGED};
 #[allow(unused_imports)]
 pub use calendar::{CalendarEvent, CalendarManager, WM_APP_CALENDAR_UPDATED};

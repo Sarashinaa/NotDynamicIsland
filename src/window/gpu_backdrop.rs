@@ -374,6 +374,7 @@ pub struct GpuBackdropCompositor {
     width: usize,
     height: usize,
     blur_sigma: f32,
+    host_backdrop_enabled: bool,
     last_main: Option<(BackdropClipShape, f32)>,
     last_sub: Option<(f32, f32, f32, f32, f32, f32)>,
     last_main_was_pill: bool,
@@ -653,6 +654,7 @@ impl GpuBackdropCompositor {
             width,
             height,
             blur_sigma,
+            host_backdrop_enabled: true,
             last_main: None,
             last_sub: None,
             last_main_was_pill: true,
@@ -725,6 +727,13 @@ impl GpuBackdropCompositor {
         main: Option<(BackdropClipShape, f32)>,
         sub_pill: Option<(f32, f32, f32, f32, f32, f32)>,
     ) {
+        if !self.host_backdrop_enabled {
+            let _ = self.main_backdrop_visual.SetIsVisible(false);
+            let _ = self.sub_backdrop_visual.SetIsVisible(false);
+            self.last_main = None;
+            self.last_sub = None;
+            return;
+        }
         if !clip_approx_eq(self.last_main, main) {
             self.last_main = main;
             match main {
@@ -938,6 +947,34 @@ impl GpuBackdropCompositor {
                 }
             }
         }
+    }
+
+    pub fn set_host_backdrop_enabled(&mut self, enabled: bool) {
+        if self.host_backdrop_enabled == enabled {
+            return;
+        }
+        self.host_backdrop_enabled = enabled;
+        if enabled {
+            self.refresh_host_backdrop();
+        } else {
+            let _ = self.main_backdrop_visual.SetIsVisible(false);
+            let _ = self.sub_backdrop_visual.SetIsVisible(false);
+            self.last_main = None;
+            self.last_sub = None;
+            self.has_presented_full = false;
+        }
+    }
+
+    pub fn refresh_host_backdrop(&mut self) {
+        if let Ok(new_brush) = create_blur_brush(&self.compositor, self.blur_sigma) {
+            let _ = self.main_backdrop_visual.SetBrush(&new_brush);
+            let _ = self.sub_backdrop_visual.SetBrush(&new_brush);
+            self.blur_brush = new_brush;
+        }
+        self.last_main = None;
+        self.last_sub = None;
+        self.has_presented_full = false;
+        self.prev_dirty = [(0, 0, self.width as u32, self.height as u32); 2];
     }
 
     pub fn release_staging_and_trim(&mut self) {

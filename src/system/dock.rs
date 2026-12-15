@@ -49,13 +49,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, CopyIcon, DestroyIcon, EnumChildWindows, EnumWindows, FindWindowExW,
     FindWindowW, GetClassLongPtrW, GetClassNameW, GetClientRect, GetForegroundWindow, GetIconInfo,
     GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId,
-    IsIconic, IsWindowVisible, IsZoomed, PostMessageW, SendMessageTimeoutW, SetForegroundWindow,
-    SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, ShowWindowAsync,
-    SwitchToThisWindow, GCLP_HICON, GCLP_HICONSM, GWL_EXSTYLE, GW_HWNDPREV, GW_OWNER, HICON,
-    HWND_TOPMOST, ICONINFO, LWA_ALPHA, SC_TASKLIST, SMTO_ABORTIFHUNG, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_MINIMIZE, SW_RESTORE,
-    SW_SHOW, SW_SHOWNORMAL, SW_SHOWNOACTIVATE, WM_CLOSE, WM_GETICON, WM_SYSCOMMAND,
-    WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+    IsIconic, IsWindowVisible, IsZoomed, PeekMessageW, PostMessageW, SendMessageTimeoutW,
+    SetForegroundWindow, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos,
+    ShowWindowAsync, SwitchToThisWindow, GCLP_HICON, GCLP_HICONSM, GWL_EXSTYLE, GW_HWNDPREV,
+    GW_OWNER, HICON, HWND_TOPMOST, ICONINFO, LWA_ALPHA, MSG, PM_NOREMOVE, SC_TASKLIST,
+    SMTO_ABORTIFHUNG, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, SW_SHOWNOACTIVATE, WM_CLOSE,
+    WM_GETICON, WM_SYSCOMMAND, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
+    WS_EX_TRANSPARENT,
 };
 
 #[link(name = "powrprof")]
@@ -109,6 +110,8 @@ static OVERFLOW_WATCH_GEN: AtomicU64 = AtomicU64::new(0);
 static ORIGINAL_TASKBAR_AUTOHIDE: AtomicBool = AtomicBool::new(false);
 static TASKBAR_HIDE_MUTEX: Mutex<()> = Mutex::new(());
 static WATCHDOG_STOP_EVENT: AtomicIsize = AtomicIsize::new(0);
+static TASKBAR_DESIRED_AUTOHIDE: AtomicBool = AtomicBool::new(false);
+static TASKBAR_ASYNC_PENDING: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PinnedDockApp {
@@ -1128,6 +1131,46 @@ pub fn set_windows_taskbar_autohide(enable_replace: bool) {
     }
 }
 
+/// Offloads SHAppBarMessage taskbar hiding/restoring off the UI thread so a busy
+/// Explorer shell at Windows boot never freezes the Island/Dock message pump.
+pub fn set_windows_taskbar_autohide_async(enable_replace: bool) {
+    TASKBAR_DESIRED_AUTOHIDE.store(enable_replace, Ordering::SeqCst);
+    if TASKBAR_ASYNC_PENDING
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    std::thread::spawn(|| loop {
+        let mut desired = TASKBAR_DESIRED_AUTOHIDE.load(Ordering::SeqCst);
+        if desired {
+            // If instant logon launched us before Explorer finished creating Shell_TrayWnd,
+            // wait briefly in 250ms steps off the UI thread so taskbar hiding still applies cleanly.
+            for _ in 0..36 {
+                if !TASKBAR_DESIRED_AUTOHIDE.load(Ordering::SeqCst) {
+                    desired = false;
+                    break;
+                }
+                if find_taskbar_hwnd().is_some() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(250));
+            }
+        }
+        set_windows_taskbar_autohide(desired);
+        TASKBAR_ASYNC_PENDING.store(false, Ordering::Release);
+        if TASKBAR_DESIRED_AUTOHIDE.load(Ordering::SeqCst) == desired {
+            break;
+        }
+        if TASKBAR_ASYNC_PENDING
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            break;
+        }
+    });
+}
+
 pub(crate) fn parse_watchdog_args_from<I, S>(args: I) -> Option<(u32, bool)>
 where
     I: IntoIterator<Item = S>,
@@ -1244,6 +1287,12 @@ fn force_restore_windows_taskbar(orig_autohide: bool) {
 
 pub fn run_taskbar_watchdog(parent_pid: u32, orig_autohide: bool) {
     crate::system::eco_qos::enable_watchdog_efficiency_mode();
+    // Signal User32 input-idle immediately so spawning this GUI-subsystem watchdog
+    // never triggers Windows's 5-7s IDC_APPSTARTING loading cursor.
+    unsafe {
+        let mut msg = MSG::default();
+        let _ = PeekMessageW(&mut msg, HWND::default(), 0, 0, PM_NOREMOVE);
+    }
     let Ok(h_parent) = (unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, parent_pid) }) else {
         force_restore_windows_taskbar(orig_autohide);
         return;

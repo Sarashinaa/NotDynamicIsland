@@ -1475,3 +1475,178 @@ pub fn draw_send_arrow(buf: &mut PixelBuffer, cx: f32, cy: f32, size: f32, color
         draw_circle(buf, ix2, iy2, 0.8, color);
     }
 }
+
+/// Returns discrete speaker wave tier: 0 = muted/silent, 1 = low (<50%), 2 = high (>=50%).
+#[inline]
+pub fn volume_icon_level(volume_percent: f32, muted: bool) -> u8 {
+    if muted || !volume_percent.is_finite() || volume_percent <= 0.5 {
+        0
+    } else if volume_percent < 50.0 {
+        1
+    } else {
+        2
+    }
+}
+
+fn draw_aa_line_segment(
+    buf: &mut PixelBuffer,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    half_w: f32,
+    color: Color,
+) {
+    if color.a <= 0.001 {
+        return;
+    }
+    let s = buf.scale;
+    let x0 = x0 * s;
+    let y0 = y0 * s;
+    let x1 = x1 * s;
+    let y1 = y1 * s;
+    let half_w = half_w * s;
+    let pad = half_w + 1.5;
+    let min_x = (x0.min(x1) - pad).floor().max(0.0) as usize;
+    let max_x = (x0.max(x1) + pad).ceil().min(buf.width as f32) as usize;
+    let min_y = (y0.min(y1) - pad).floor().max(0.0) as usize;
+    let max_y = (y0.max(y1) + pad).ceil().min(buf.height as f32) as usize;
+
+    let vx = x1 - x0;
+    let vy = y1 - y0;
+    let v_len_sq = (vx * vx + vy * vy).max(1e-6);
+
+    for py in min_y..max_y {
+        let pyf = py as f32 + 0.5;
+        for px in min_x..max_x {
+            let pxf = px as f32 + 0.5;
+            let wx = pxf - x0;
+            let wy = pyf - y0;
+            let t = ((wx * vx + wy * vy) / v_len_sq).clamp(0.0, 1.0);
+            let dx = wx - vx * t;
+            let dy = wy - vy * t;
+            let dist = dx.hypot(dy) - half_w;
+            if dist < 0.75 {
+                let cov = (0.75 - dist).clamp(0.0, 1.0);
+                buf.blend_pixel(px, py, color.r, color.g, color.b, color.a * cov);
+            }
+        }
+    }
+}
+
+/// Renders a crisp anti-aliased speaker icon matching the System Tray Island speaker geometry,
+/// scaled to `size` DIPs with dynamic 0/1/2 wave arcs and red muted X.
+pub fn draw_volume_speaker_icon(
+    buf: &mut PixelBuffer,
+    x: f32,
+    y: f32,
+    size: f32,
+    volume_percent: f32,
+    muted: bool,
+    color: Color,
+) {
+    if color.a <= 0.001 || size <= 0.0 {
+        return;
+    }
+    let k = size / 16.0;
+    let box_w = 3.2 * k;
+    let box_h = 5.4 * k;
+    let box_y = y + (size - box_h) * 0.5;
+    draw_rounded_rect(buf, x + 0.8 * k, box_y, box_w, box_h, 1.1 * k, color);
+
+    let s = buf.scale;
+    let cone_x0 = (x + 3.4 * k) * s;
+    let cone_w = (4.6 * k) * s;
+    let y_s = y * s;
+    let size_s = size * s;
+    let box_y_s = box_y * s;
+    let box_h_s = box_h * s;
+    let cone_min_x = cone_x0.floor().max(0.0) as usize;
+    let cone_max_x = (cone_x0 + cone_w + 1.0).ceil().min(buf.width as f32) as usize;
+    let cone_min_y = (y_s + 1.5 * k * s).floor().max(0.0) as usize;
+    let cone_max_y = (y_s + size_s - 1.5 * k * s).ceil().min(buf.height as f32) as usize;
+    let tip_top = y_s + 2.6 * k * s;
+    let tip_bot = y_s + size_s - 2.6 * k * s;
+
+    for py in cone_min_y..cone_max_y {
+        let pyf = py as f32 + 0.5;
+        for px in cone_min_x..cone_max_x {
+            let pxf = px as f32 + 0.5;
+            let t = ((pxf - cone_x0) / cone_w).clamp(0.0, 1.0);
+            if pxf >= cone_x0 - 0.5 && pxf <= cone_x0 + cone_w + 0.5 {
+                let top_y = box_y_s + (tip_top - box_y_s) * t;
+                let bot_y = (box_y_s + box_h_s) + (tip_bot - (box_y_s + box_h_s)) * t;
+                let v_dist = (top_y - pyf).max(pyf - bot_y);
+                let h_dist = (cone_x0 - pxf).max(pxf - (cone_x0 + cone_w));
+                let dist = v_dist.max(h_dist);
+                if dist < 0.7 {
+                    let cov = (0.7 - dist).clamp(0.0, 1.0);
+                    buf.blend_pixel(px, py, color.r, color.g, color.b, color.a * cov);
+                }
+            }
+        }
+    }
+
+    let icon_level = volume_icon_level(volume_percent, muted);
+    if icon_level == 0 {
+        let rx = x + 12.2 * k;
+        let ry = y + 8.0 * k;
+        let arm = 2.1 * k;
+        let red = Color::rgba(239, 68, 68, color.a);
+        draw_aa_line_segment(buf, rx - arm, ry - arm, rx + arm, ry + arm, 0.78 * k, red);
+        draw_aa_line_segment(buf, rx - arm, ry + arm, rx + arm, ry - arm, 0.78 * k, red);
+    } else {
+        let origin_x = (x + 6.4 * k) * s;
+        let origin_y = (y + 8.0 * k) * s;
+        let show_second = icon_level >= 2;
+        let min_x = (origin_x + 2.0 * k * s).floor().max(0.0) as usize;
+        let max_x = (origin_x + 9.5 * k * s).ceil().min(buf.width as f32) as usize;
+        let min_y = (origin_y - 7.0 * k * s).floor().max(0.0) as usize;
+        let max_y = (origin_y + 7.0 * k * s).ceil().min(buf.height as f32) as usize;
+        let tan_max = 42.0f32.to_radians().tan();
+        let half_w = 0.74f32 * k * s;
+
+        for py in min_y..max_y {
+            let dy = ((py as f32 + 0.5) - origin_y).abs();
+            for px in min_x..max_x {
+                let dx = (px as f32 + 0.5) - origin_x;
+                if dx <= 0.8 * k * s || dy > dx * tan_max + k * s {
+                    continue;
+                }
+                let r = dx.hypot(dy);
+                let mut min_d = (r - 4.1 * k * s).abs();
+                if show_second {
+                    min_d = min_d.min((r - 6.9 * k * s).abs());
+                }
+                let d = min_d - half_w;
+                if d < 0.75 {
+                    let mut cov = (0.75 - d).clamp(0.0, 1.0);
+                    let ratio = dy / dx;
+                    if ratio > tan_max - 0.14 {
+                        cov *= ((tan_max + 0.08 - ratio) / 0.22).clamp(0.0, 1.0);
+                    }
+                    if cov > 0.01 {
+                        buf.blend_pixel(px, py, color.r, color.g, color.b, color.a * cov);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_volume_icon_level() {
+        assert_eq!(volume_icon_level(65.0, true), 0);
+        assert_eq!(volume_icon_level(0.0, false), 0);
+        assert_eq!(volume_icon_level(0.5, false), 0);
+        assert_eq!(volume_icon_level(f32::NAN, false), 0);
+        assert_eq!(volume_icon_level(12.0, false), 1);
+        assert_eq!(volume_icon_level(49.9, false), 1);
+        assert_eq!(volume_icon_level(50.0, false), 2);
+        assert_eq!(volume_icon_level(100.0, false), 2);
+    }
+}

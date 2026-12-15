@@ -56,6 +56,8 @@ pub struct MediaTrackInfo {
     pub artwork_pixels: Option<Vec<u32>>,
     pub artwork_w: usize,
     pub artwork_h: usize,
+    pub source_app_id: String,
+    pub source_pid: Option<u32>,
 }
 
 impl Default for MediaTrackInfo {
@@ -75,6 +77,8 @@ impl Default for MediaTrackInfo {
             artwork_pixels: None,
             artwork_w: 0,
             artwork_h: 0,
+            source_app_id: String::new(),
+            source_pid: None,
         }
     }
 }
@@ -91,6 +95,8 @@ impl PartialEq for MediaTrackInfo {
             && self.artwork_w == other.artwork_w
             && self.artwork_h == other.artwork_h
             && self.artwork_pixels == other.artwork_pixels
+            && self.source_app_id == other.source_app_id
+            && self.source_pid == other.source_pid
     }
 }
 
@@ -294,6 +300,11 @@ impl MediaController {
                                                 }
                                             };
 
+                                            let source_app_id = s
+                                                .SourceAppUserModelId()
+                                                .map(|a| a.to_string_lossy())
+                                                .unwrap_or_default();
+
                                             detected = MediaTrackInfo {
                                                 title,
                                                 artist,
@@ -309,6 +320,8 @@ impl MediaController {
                                                 artwork_pixels,
                                                 artwork_w,
                                                 artwork_h,
+                                                source_app_id,
+                                                source_pid: None,
                                             };
                                             found_session = Some(s.clone());
                                             if is_playing {
@@ -360,6 +373,11 @@ impl MediaController {
                                                 }
                                             };
 
+                                            let source_app_id = cur
+                                                .SourceAppUserModelId()
+                                                .map(|a| a.to_string_lossy())
+                                                .unwrap_or_default();
+
                                             detected = MediaTrackInfo {
                                                 title,
                                                 artist,
@@ -375,6 +393,8 @@ impl MediaController {
                                                 artwork_pixels,
                                                 artwork_w,
                                                 artwork_h,
+                                                source_app_id,
+                                                source_pid: None,
                                             };
                                             found_session = Some(cur);
                                         }
@@ -414,7 +434,9 @@ impl MediaController {
                     || detected.duration_secs != last_info.duration_secs
                     || detected.artwork_w != last_info.artwork_w
                     || detected.artwork_h != last_info.artwork_h
-                    || detected.artwork_pixels.is_some() != last_info.artwork_pixels.is_some();
+                    || detected.artwork_pixels.is_some() != last_info.artwork_pixels.is_some()
+                    || detected.source_app_id != last_info.source_app_id
+                    || detected.source_pid != last_info.source_pid;
 
                 let clock_drift = match &last_clock_anchor {
                     Some((lt, la, anch_pos, anch_t, anch_rate, was_playing))
@@ -550,15 +572,12 @@ impl Drop for MediaController {
     }
 }
 
-/// Verifies whether `pid` belongs to `spotify.exe` so non-Spotify Chromium/Electron windows are ignored.
-fn is_spotify_process(pid: u32) -> bool {
+fn query_process_exe_basename(pid: u32) -> Option<String> {
     if pid == 0 {
-        return false;
+        return None;
     }
     unsafe {
-        let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
-            return false;
-        };
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
         let mut buf = [0u16; 260];
         let mut len = buf.len() as u32;
         let ok = QueryFullProcessImageNameW(
@@ -570,11 +589,21 @@ fn is_spotify_process(pid: u32) -> bool {
         .is_ok();
         let _ = CloseHandle(handle);
         if !ok || len == 0 {
-            return false;
+            return None;
         }
         let path = String::from_utf16_lossy(&buf[..len as usize]).to_ascii_lowercase();
-        path.ends_with("\\spotify.exe")
+        let name = path.rsplit(['\\', '/']).next().unwrap_or("").to_string();
+        if name.is_empty() {
+            None
+        } else {
+            Some(name)
+        }
     }
+}
+
+/// Verifies whether `pid` belongs to `spotify.exe` so non-Spotify Chromium/Electron windows are ignored.
+fn is_spotify_process(pid: u32) -> bool {
+    query_process_exe_basename(pid).as_deref() == Some("spotify.exe")
 }
 
 /// Scans top-level windows specifically for Spotify and active YouTube tabs.
@@ -631,6 +660,8 @@ fn scan_media_windows() -> Option<MediaTrackInfo> {
                                     album: String::new(),
                                     is_playing: true,
                                     has_media: true,
+                                    source_app_id: "spotify.exe".to_string(),
+                                    source_pid: Some(wnd_pid),
                                     ..Default::default()
                                 });
                                 return BOOL(0); // Found Spotify!
@@ -651,6 +682,8 @@ fn scan_media_windows() -> Option<MediaTrackInfo> {
                                 album: "YouTube".to_string(),
                                 is_playing: true,
                                 has_media: true,
+                                source_app_id: query_process_exe_basename(wnd_pid).unwrap_or_default(),
+                                source_pid: Some(wnd_pid),
                                 ..Default::default()
                             });
                             return BOOL(0);
@@ -662,6 +695,8 @@ fn scan_media_windows() -> Option<MediaTrackInfo> {
                             album: String::new(),
                             is_playing: true,
                             has_media: true,
+                            source_app_id: query_process_exe_basename(wnd_pid).unwrap_or_default(),
+                            source_pid: Some(wnd_pid),
                             ..Default::default()
                         });
                         return BOOL(0);

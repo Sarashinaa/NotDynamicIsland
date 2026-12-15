@@ -15,7 +15,7 @@ use crate::render::{
     draw_todo_checkbox, draw_todo_checkbox_ex, draw_top_notch_liquid_glass_gpu_overlay,
     draw_top_notch_liquid_glass_interpolated, draw_top_notch_liquid_glass_with_backdrop,
     draw_floating_pill_liquid_glass_gpu_overlay, draw_floating_pill_liquid_glass_interpolated,
-    draw_floating_pill_liquid_glass_with_backdrop,
+    draw_floating_pill_liquid_glass_with_backdrop, draw_volume_speaker_icon,
     draw_weather_icon,
     BackdropBlur, Color, PixelBuffer, TextRenderer,
 };
@@ -29,6 +29,7 @@ pub enum ClickAction {
     SkipPrev,
     SeekRelative(i32),
     SeekMedia(u32),
+    ToggleMediaMute,
     ToggleLyrics,
     ToggleRomaji,
     ToggleGlassTheme,
@@ -193,6 +194,7 @@ pub struct LayoutManager {
     last_wave_region: Option<WaveMicroRegion>,
     wave_bg_backup: Vec<u32>,
     progress_bar_rect: Option<Rect>,
+    media_volume_bar_rect: Option<Rect>,
 }
 
 impl LayoutManager {
@@ -209,6 +211,7 @@ impl LayoutManager {
             last_wave_region: None,
             wave_bg_backup: Vec::new(),
             progress_bar_rect: None,
+            media_volume_bar_rect: None,
         }
     }
 
@@ -301,7 +304,8 @@ impl LayoutManager {
         Some((l, t, r, b))
     }
 
-    /// Returns a stable key for the interactive target under `(px, py)` (`usize::MAX` for media seek bar).
+    /// Returns a stable key for the interactive target under `(px, py)` (`usize::MAX` for media seek bar,
+    /// `usize::MAX - 1` for per-app media volume slider).
     pub fn hover_zone_key(&self, px: f32, py: f32) -> Option<usize> {
         if self
             .progress_bar_rect
@@ -310,12 +314,42 @@ impl LayoutManager {
         {
             return Some(usize::MAX);
         }
+        if self
+            .media_volume_bar_rect
+            .map(|r| r.contains(px, py))
+            .unwrap_or(false)
+        {
+            return Some(usize::MAX - 1);
+        }
         for (idx, (rect, _)) in self.click_targets.iter().enumerate().rev() {
             if rect.contains(px, py) {
                 return Some(idx);
             }
         }
         None
+    }
+
+    /// Exact geometry for the Music-card per-app volume control (positioned next to Lyrics button).
+    /// Returns `(mute_btn_rect, slider_hit_rect, track_x, track_w)`.
+    pub fn media_volume_rects(cur_x: f32, cur_y: f32, cur_w: f32) -> (Rect, Rect, f32, f32) {
+        let ctrl_y = cur_y + 140.0;
+        let center_x = cur_x + cur_w * 0.5;
+        let prev_left = center_x - 48.0;
+        let mute_rect = Rect {
+            x: cur_x + 46.0,
+            y: ctrl_y - 11.0,
+            w: 20.0,
+            h: 22.0,
+        };
+        let track_x = cur_x + 70.0;
+        let track_w = (prev_left - 12.0 - track_x).clamp(28.0, 68.0);
+        let slider_hit_rect = Rect {
+            x: track_x - 3.0,
+            y: ctrl_y - 10.0,
+            w: track_w + 8.0,
+            h: 20.0,
+        };
+        (mute_rect, slider_hit_rect, track_x, track_w)
     }
 
     /// Computes `(x, y, w, h, corner_radius, opacity)` for the floating sub-notification pill,
@@ -638,6 +672,7 @@ impl LayoutManager {
         self.click_targets.clear();
         self.last_wave_region = None;
         self.progress_bar_rect = None;
+        self.media_volume_bar_rect = None;
 
         let cur_x = springs.x.current;
         let cur_y = springs.y.current;
@@ -1472,14 +1507,124 @@ impl LayoutManager {
         draw_lyrics_button_ex(buf, x + 28.0, ctrl_y, 18.0, false, lyrics_hover, opacity, is_light);
         self.click_targets.push((lyrics_rect, ClickAction::ToggleLyrics));
 
-        // Center Media Controls: Previous, Play/Pause, Next
-        let center_x = x + w * 0.5;
-
+        // Per-App Media Volume Control (Mute Toggle + Slider) right next to Lyrics button
+        let (mute_rect, slider_hit_rect, vtrack_x, vtrack_w) = Self::media_volume_rects(x, y, w);
+        let vol_available = state.media_app_vol_available;
+        let vol_opacity = if vol_available { opacity } else { opacity * 0.35 };
+        let effective_vol = if state.is_dragging_media_volume {
+            state.drag_media_volume.unwrap_or(state.media_app_volume)
+        } else {
+            state.media_app_volume
+        };
+        let effective_muted = if state.is_dragging_media_volume {
+            false
+        } else {
+            state.media_app_muted
+        };
         let hover_circle = if is_light {
             Color::rgba(0, 0, 0, 0.08 * opacity)
         } else {
             Color::rgba(255, 255, 255, 0.16 * opacity)
         };
+        let mute_hover = vol_available
+            && cursor_pos
+                .map(|(px, py)| mute_rect.contains(px, py))
+                .unwrap_or(false);
+        if mute_hover {
+            draw_circle(
+                buf,
+                mute_rect.x + mute_rect.w * 0.5,
+                ctrl_y,
+                10.0,
+                hover_circle,
+            );
+        }
+        let vol_icon_color = Color::rgba(
+            icon_primary_color.r,
+            icon_primary_color.g,
+            icon_primary_color.b,
+            icon_primary_color.a * if vol_available { 1.0 } else { 0.35 },
+        );
+        draw_volume_speaker_icon(
+            buf,
+            mute_rect.x + 2.5,
+            ctrl_y - 7.5,
+            15.0,
+            if vol_available { effective_vol } else { 50.0 },
+            vol_available && effective_muted,
+            vol_icon_color,
+        );
+        if vol_available {
+            self.click_targets.push((mute_rect, ClickAction::ToggleMediaMute));
+            self.media_volume_bar_rect = Some(slider_hit_rect);
+        }
+
+        let is_vol_hovered = vol_available
+            && cursor_pos
+                .map(|(mx, my)| slider_hit_rect.contains(mx, my))
+                .unwrap_or(false);
+        let is_vol_active = vol_available && (is_vol_hovered || state.is_dragging_media_volume);
+        let vbar_h = if is_vol_active { 5.5 } else { 3.5 };
+        let vbar_bg = if is_light {
+            if is_vol_active {
+                Color::rgba(0, 0, 0, 0.22 * vol_opacity)
+            } else {
+                Color::rgba(0, 0, 0, 0.12 * vol_opacity)
+            }
+        } else {
+            if is_vol_active {
+                Color::rgba(255, 255, 255, 0.28 * vol_opacity)
+            } else {
+                Color::rgba(255, 255, 255, 0.16 * vol_opacity)
+            }
+        };
+        let vbar_fill = if is_light {
+            if is_vol_active {
+                Color::rgba(15, 23, 42, 0.98 * vol_opacity)
+            } else {
+                Color::rgba(15, 23, 42, 0.88 * vol_opacity)
+            }
+        } else {
+            if is_vol_active {
+                Color::rgba(255, 255, 255, 1.0 * vol_opacity)
+            } else {
+                Color::rgba(255, 255, 255, 0.95 * vol_opacity)
+            }
+        };
+        let v_fill = if !vol_available || effective_muted {
+            0.0
+        } else {
+            (effective_vol / 100.0).clamp(0.0, 1.0)
+        };
+        draw_progress_bar(
+            buf,
+            vtrack_x,
+            ctrl_y - (vbar_h * 0.5),
+            vtrack_w,
+            vbar_h,
+            v_fill,
+            vbar_bg,
+            vbar_fill,
+        );
+        if is_vol_active {
+            let vthumb_x = vtrack_x + v_fill * vtrack_w;
+            let (halo_color, knob_color) = if is_light {
+                (
+                    Color::rgba(15, 23, 42, 0.25 * opacity),
+                    Color::rgba(15, 23, 42, 0.98 * opacity),
+                )
+            } else {
+                (
+                    Color::rgba(255, 255, 255, 0.38 * opacity),
+                    Color::rgba(255, 255, 255, 1.0 * opacity),
+                )
+            };
+            draw_circle(buf, vthumb_x, ctrl_y, 6.0, halo_color);
+            draw_circle(buf, vthumb_x, ctrl_y, 4.2, knob_color);
+        }
+
+        // Center Media Controls: Previous, Play/Pause, Next
+        let center_x = x + w * 0.5;
 
         // Prev Button
         let prev_rect = Rect {
@@ -6603,10 +6748,35 @@ mod tests {
             w: 180.0,
             h: 16.0,
         });
+        lm.media_volume_bar_rect = Some(Rect {
+            x: 67.0,
+            y: 130.0,
+            w: 74.0,
+            h: 20.0,
+        });
 
         assert_eq!(lm.hover_zone_key(30.0, 30.0), Some(0));
         assert_eq!(lm.hover_zone_key(120.0, 30.0), Some(1));
         assert_eq!(lm.hover_zone_key(10.0, 10.0), None);
         assert_eq!(lm.hover_zone_key(120.0, 108.0), Some(usize::MAX));
+        assert_eq!(lm.hover_zone_key(90.0, 140.0), Some(usize::MAX - 1));
+    }
+
+    #[test]
+    fn test_media_volume_rects_non_overlapping() {
+        let cur_x = 100.0;
+        let cur_y = 0.0;
+        let cur_w = 392.0;
+        let (mute_rect, slider_rect, track_x, track_w) =
+            LayoutManager::media_volume_rects(cur_x, cur_y, cur_w);
+
+        let lyrics_right = cur_x + 16.0 + 24.0;
+        let prev_left = cur_x + cur_w * 0.5 - 48.0;
+
+        assert!(mute_rect.x > lyrics_right);
+        assert!(slider_rect.x > mute_rect.x + mute_rect.w);
+        assert!(slider_rect.x + slider_rect.w < prev_left);
+        assert!(track_x >= slider_rect.x);
+        assert!(track_x + track_w <= slider_rect.x + slider_rect.w);
     }
 }

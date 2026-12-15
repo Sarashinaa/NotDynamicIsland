@@ -6,7 +6,7 @@ use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, Ordering};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{
-    BOOL, COLORREF, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM,
+    BOOL, COLORREF, ERROR_SUCCESS, E_INVALIDARG, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_HOSTBACKDROPBRUSH};
 use windows::Win32::Graphics::Gdi::{
@@ -15,14 +15,19 @@ use windows::Win32::Graphics::Gdi::{
     HDC,
 };
 use windows::Win32::System::Ole::{RegisterDragDrop, RevokeDragDrop, IDropTarget};
+use windows::Win32::System::Registry::{
+    RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, REG_DWORD,
+    REG_VALUE_TYPE,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::Shell::DragAcceptFiles;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DestroyWindow, LoadIconW, RegisterClassExW, SetForegroundWindow,
-    SetWindowDisplayAffinity, SetWindowPos, ShowWindow, CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_SHOW, SW_SHOWNOACTIVATE, ULW_ALPHA,
-    WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WINDOW_EX_STYLE, WNDCLASSEXW, WS_EX_LAYERED,
-    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    CreateWindowExW, DestroyWindow, LoadCursorW, LoadIconW, RegisterClassExW,
+    SetForegroundWindow, SetWindowDisplayAffinity, SetWindowPos, ShowWindow, CS_HREDRAW,
+    CS_VREDRAW, HWND_TOPMOST, IDC_ARROW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SW_SHOW, SW_SHOWNOACTIVATE, ULW_ALPHA, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
+    WINDOW_EX_STYLE, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP,
 };
 
 use super::gpu_backdrop::{
@@ -36,6 +41,78 @@ pub const AC_SRC_OVER: u32 = 0x00;
 pub const AC_SRC_ALPHA: u32 = 0x01;
 
 pub(crate) static SKIP_QUIT_ON_FALLBACK_DESTROY: AtomicBool = AtomicBool::new(false);
+
+#[cfg_attr(not(test), allow(dead_code))]
+#[inline]
+pub(crate) fn is_host_backdrop_unsupported_hr(hr: i32) -> bool {
+    hr == E_INVALIDARG.0
+}
+
+/// Returns `false` when Windows Settings or tweakers explicitly disable system transparency
+/// (`HKCU\...\Personalize\EnableTransparency == 0`); defaults to `true` otherwise.
+pub fn is_system_transparency_enabled() -> bool {
+    unsafe {
+        let mut hkey = HKEY::default();
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
+            0,
+            KEY_READ,
+            &mut hkey,
+        )
+        .is_err()
+        {
+            return true;
+        }
+        let mut reg_type = REG_VALUE_TYPE::default();
+        let mut raw: u32 = 1;
+        let mut byte_len = size_of::<u32>() as u32;
+        let res = RegQueryValueExW(
+            hkey,
+            w!("EnableTransparency"),
+            None,
+            Some(&mut reg_type),
+            Some(&mut raw as *mut u32 as *mut u8),
+            Some(&mut byte_len),
+        );
+        let _ = RegCloseKey(hkey);
+        if res == ERROR_SUCCESS && reg_type == REG_DWORD && byte_len == size_of::<u32>() as u32 {
+            return raw != 0;
+        }
+        true
+    }
+}
+
+#[inline]
+pub(crate) fn should_use_gpu_host_backdrop(transparency_enabled: bool, energy_saver: bool) -> bool {
+    transparency_enabled && !energy_saver
+}
+
+/// Re-asserts `DWMWA_USE_HOSTBACKDROPBRUSH` and notifies DWM frame composition non-destructively.
+/// Caller must NOT hold global UI locks across `SetWindowPos`.
+pub fn reapply_hwnd_host_backdrop(hwnd: HWND) {
+    if hwnd.is_invalid() || hwnd.0.is_null() {
+        return;
+    }
+    unsafe {
+        let enable = BOOL(1);
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_HOSTBACKDROPBRUSH,
+            &enable as *const _ as *const _,
+            size_of::<BOOL>() as u32,
+        );
+        let _ = SetWindowPos(
+            hwnd,
+            HWND::default(),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
+    }
+}
 
 type SimpleRect = (i32, i32, i32, i32); // (left, top, right, bottom)
 
@@ -301,6 +378,20 @@ impl Win32LayeredWindow {
         }
     }
 
+    pub fn refresh_gpu_backdrop_brushes(&mut self) {
+        self.last_rgn_rect = None;
+        if let Some(gpu) = self.gpu.as_mut() {
+            gpu.refresh_host_backdrop();
+        }
+    }
+
+    pub fn set_gpu_host_backdrop_enabled(&mut self, enabled: bool) {
+        self.last_rgn_rect = None;
+        if let Some(gpu) = self.gpu.as_mut() {
+            gpu.set_host_backdrop_enabled(enabled);
+        }
+    }
+
     pub fn set_exclude_from_capture(&self, exclude: bool) {
         let effective_exclude = exclude || !self.has_gpu_backdrop();
         unsafe {
@@ -469,6 +560,7 @@ impl Win32LayeredWindow {
             let hinstance = windows::Win32::System::LibraryLoader::GetModuleHandleW(None)?;
 
             let hicon = LoadIconW(hinstance, PCWSTR(1 as _)).unwrap_or_default();
+            let hcursor = LoadCursorW(None, IDC_ARROW).unwrap_or_default();
 
             let wnd_class = WNDCLASSEXW {
                 cbSize: size_of::<WNDCLASSEXW>() as u32,
@@ -476,6 +568,7 @@ impl Win32LayeredWindow {
                 lpfnWndProc: Some(wnd_proc),
                 hInstance: hinstance.into(),
                 hIcon: hicon,
+                hCursor: hcursor,
                 hIconSm: hicon,
                 lpszClassName: class_name,
                 ..Default::default()
@@ -503,42 +596,63 @@ impl Win32LayeredWindow {
             let mut gpu_opt = None;
             let mut gpu_hwnd_opt = None;
 
-            if !matches!(gpu_mode, GpuWindowMode::GdiOnly) {
-                // 1. Try Native GPU Composition path first (WS_EX_NOREDIRECTIONBITMAP + HostBackdropBlur)
-                let gpu_hwnd = create_hwnd(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP)?;
+            let allow_gpu = !matches!(gpu_mode, GpuWindowMode::GdiOnly)
+                && should_use_gpu_host_backdrop(
+                    is_system_transparency_enabled(),
+                    crate::system::power::PowerListener::query_power_status().is_energy_saver,
+                );
+
+            if allow_gpu {
+                // 1. Try Native GPU Composition path first (WS_EX_NOREDIRECTIONBITMAP + HostBackdropBlur).
+                // On Windows 10 (< Build 22000), DWMWA_USE_HOSTBACKDROPBRUSH returns E_INVALIDARG and
+                // we immediately fall back to GDI frosted-glass without rendering a black box.
+                let gpu_hwnd =
+                    create_hwnd(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP)?;
                 let use_host_backdrop = BOOL(1);
-                let _ = DwmSetWindowAttribute(
+                let dwm_ok = match DwmSetWindowAttribute(
                     gpu_hwnd,
                     DWMWA_USE_HOSTBACKDROPBRUSH,
                     &use_host_backdrop as *const _ as *const _,
                     size_of::<BOOL>() as u32,
-                );
-                let blur_sigma = super::gpu_backdrop::GPU_BLUR_STANDARD_DEVIATION * dpi_scale;
-                let comp_res = match gpu_mode {
-                    GpuWindowMode::Primary => {
-                        GpuBackdropCompositor::new_with_blur(gpu_hwnd, width, height, blur_sigma)
+                ) {
+                    Ok(()) => true,
+                    Err(err) => {
+                        let _ = is_host_backdrop_unsupported_hr(err.code().0);
+                        false
                     }
-                    GpuWindowMode::Shared(shared) => {
-                        GpuBackdropCompositor::new_shared_with_blur(
-                            gpu_hwnd,
-                            width,
-                            height,
-                            shared,
-                            blur_sigma,
-                        )
-                    }
-                    GpuWindowMode::GdiOnly => unreachable!(),
                 };
-                match comp_res {
-                    Ok(gpu) => {
+                if dwm_ok {
+                    let blur_sigma = super::gpu_backdrop::GPU_BLUR_STANDARD_DEVIATION * dpi_scale;
+                    let comp_res = match gpu_mode {
+                        GpuWindowMode::Primary => GpuBackdropCompositor::new_with_blur(
+                            gpu_hwnd, width, height, blur_sigma,
+                        ),
+                        GpuWindowMode::Shared(shared) => {
+                            GpuBackdropCompositor::new_shared_with_blur(
+                                gpu_hwnd,
+                                width,
+                                height,
+                                shared,
+                                blur_sigma,
+                            )
+                        }
+                        GpuWindowMode::GdiOnly => unreachable!(),
+                    };
+                    if let Ok(gpu) = comp_res {
+                        let _ = DwmSetWindowAttribute(
+                            gpu_hwnd,
+                            DWMWA_USE_HOSTBACKDROPBRUSH,
+                            &use_host_backdrop as *const _ as *const _,
+                            size_of::<BOOL>() as u32,
+                        );
                         gpu_opt = Some(gpu);
                         gpu_hwnd_opt = Some(gpu_hwnd);
                     }
-                    Err(_) => {
-                        SKIP_QUIT_ON_FALLBACK_DESTROY.store(true, Ordering::SeqCst);
-                        let _ = DestroyWindow(gpu_hwnd);
-                        SKIP_QUIT_ON_FALLBACK_DESTROY.store(false, Ordering::SeqCst);
-                    }
+                }
+                if gpu_hwnd_opt.is_none() {
+                    SKIP_QUIT_ON_FALLBACK_DESTROY.store(true, Ordering::SeqCst);
+                    let _ = DestroyWindow(gpu_hwnd);
+                    SKIP_QUIT_ON_FALLBACK_DESTROY.store(false, Ordering::SeqCst);
                 }
             }
 
@@ -826,6 +940,20 @@ mod tests {
             Some((180, 0, 640, 176))
         ));
         assert!(should_expand_animating_rgn(None, Some((260, 0, 560, 52))));
+    }
+
+    #[test]
+    fn test_is_host_backdrop_unsupported_hr() {
+        assert!(is_host_backdrop_unsupported_hr(E_INVALIDARG.0));
+        assert!(!is_host_backdrop_unsupported_hr(0));
+    }
+
+    #[test]
+    fn test_should_use_gpu_host_backdrop() {
+        assert!(should_use_gpu_host_backdrop(true, false));
+        assert!(!should_use_gpu_host_backdrop(false, false));
+        assert!(!should_use_gpu_host_backdrop(true, true));
+        assert!(!should_use_gpu_host_backdrop(false, true));
     }
 }
 

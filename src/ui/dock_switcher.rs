@@ -13,8 +13,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    DefWindowProcW, GetClientRect, PostMessageW, HTCLIENT, HTTRANSPARENT, WM_DESTROY,
-    WM_ERASEBKGND, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCHITTEST, WM_PAINT,
+    DefWindowProcW, GetClientRect, LoadCursorW, PostMessageW, SetCursor, HTCLIENT, HTTRANSPARENT,
+    IDC_ARROW, WM_DESTROY, WM_ERASEBKGND, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
+    WM_NCHITTEST, WM_PAINT, WM_SETCURSOR,
 };
 
 use crate::render::{
@@ -853,6 +854,17 @@ unsafe extern "system" fn dock_switcher_window_proc(
                 LRESULT(HTCLIENT as isize)
             } else {
                 LRESULT(HTTRANSPARENT as isize)
+            }
+        }
+
+        WM_SETCURSOR => {
+            if ((lparam.0 & 0xFFFF) as i16 as isize) == (HTCLIENT as isize) {
+                unsafe {
+                    let _ = SetCursor(LoadCursorW(None, IDC_ARROW).unwrap_or_default());
+                }
+                LRESULT(1)
+            } else {
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
             }
         }
 

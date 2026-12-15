@@ -18,16 +18,17 @@ mod window;
 use physics::SpringRect;
 use render::{AsyncLuminanceProbe, BackdropBlur, PixelBuffer, TextRenderer, WM_APP_LUMINANCE_READY};
 use system::{
-    enable_eco_qos, trim_working_set, AssistantManager, BrightnessListener, DisplayManager,
-    DisplayTarget, KeyboardHook, MediaController, NetworkConnectionKind, NetworkListener,
-    NotificationListener, PowerListener, PrivacyListener, ScreenshotWatcher,
-    ToastNotificationPayload, VolumeListener, WeatherManager, clear_transition_pending,
-    update_display_hook, WM_APP_ASSISTANT_REPLY, WM_APP_AUDIO_DEVICE_CHANGED,
-    WM_APP_BRIGHTNESS_CHANGED, WM_APP_CALENDAR_UPDATED, WM_APP_CAPSLOCK_CHANGED,
-    WM_APP_DISPLAY_CURSOR_MOVED, WM_APP_MEDIA_CHANGED, WM_APP_NETWORK_CHANGED,
-    WM_APP_NETWORK_TOPOLOGY_CHANGED, WM_APP_NOTIFICATION_ARRIVED, WM_APP_POWER_CHANGED,
-    WM_APP_PRIVACY_CHANGED, WM_APP_SHELF_ITEM_READY, WM_APP_TIME_TICK, WM_APP_TODO_UPDATED,
-    WM_APP_TRAY_NETWORK_CHANGED, WM_APP_VOLUME_CHANGED, WM_APP_WEATHER_UPDATED,
+    enable_eco_qos, trim_working_set, unpack_media_volume_message, AssistantManager,
+    BrightnessListener, DisplayManager, DisplayTarget, KeyboardHook, MediaController,
+    MediaVolumeController, NetworkConnectionKind, NetworkListener, NotificationListener,
+    PowerListener, PrivacyListener, ScreenshotWatcher, ToastNotificationPayload, VolumeListener,
+    WeatherManager, clear_transition_pending, update_display_hook, WM_APP_ASSISTANT_REPLY,
+    WM_APP_AUDIO_DEVICE_CHANGED, WM_APP_BRIGHTNESS_CHANGED, WM_APP_CALENDAR_UPDATED,
+    WM_APP_CAPSLOCK_CHANGED, WM_APP_DISPLAY_CURSOR_MOVED, WM_APP_MEDIA_CHANGED,
+    WM_APP_MEDIA_VOLUME_CHANGED, WM_APP_NETWORK_CHANGED, WM_APP_NETWORK_TOPOLOGY_CHANGED,
+    WM_APP_NOTIFICATION_ARRIVED, WM_APP_POWER_CHANGED, WM_APP_PRIVACY_CHANGED,
+    WM_APP_SHELF_ITEM_READY, WM_APP_TIME_TICK, WM_APP_TODO_UPDATED, WM_APP_TRAY_NETWORK_CHANGED,
+    WM_APP_VOLUME_CHANGED, WM_APP_WEATHER_UPDATED,
 };
 use system::dock::WM_APP_DOCK_SHELL_SYNC;
 use ui::{ClickAction, ClipboardKind, ExpandedPage, IslandMode, IslandState, LayoutManager, Rect};
@@ -62,9 +63,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     ShowWindow, TranslateMessage, WaitMessage, HTCLIENT, HTTRANSPARENT, HWND_BOTTOM,
     HWND_NOTOPMOST, HWND_TOPMOST, MSG, MWMO_INPUTAVAILABLE, PM_REMOVE, QS_ALLINPUT, SC_MINIMIZE,
     SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_SHOWNORMAL, SW_SHOWNOACTIVATE,
-    WINDOWPOS, WM_CHAR, WM_DESTROY, WM_DROPFILES, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCHITTEST, WM_PAINT, WM_POWERBROADCAST, WM_QUIT,
-    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SYSCOMMAND, WM_TIMER, WM_WINDOWPOSCHANGING,
+    WINDOWPOS, WM_CHAR, WM_DESTROY, WM_DROPFILES, WM_DWMCOLORIZATIONCOLORCHANGED,
+    WM_DWMCOMPOSITIONCHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_NCHITTEST, WM_PAINT, WM_POWERBROADCAST, WM_QUIT, WM_RBUTTONDOWN,
+    WM_RBUTTONUP, WM_SETCURSOR, WM_SYSCOMMAND, WM_THEMECHANGED, WM_TIMER, WM_WINDOWPOSCHANGING,
 };
 
 const WM_MBUTTONUP: u32 = 0x0208;
@@ -129,6 +131,7 @@ struct App {
     luminance_reprobe_at: Option<Instant>,
     last_foreground_hwnd: HWND,
     media_ctrl: Option<MediaController>,
+    media_volume_ctrl: Option<MediaVolumeController>,
     volume_listener: Option<VolumeListener>,
     _power_listener: Option<PowerListener>,
     _brightness_listener: Option<BrightnessListener>,
@@ -171,6 +174,8 @@ struct App {
     prev_island_clear_rect: Option<(u32, u32, u32, u32)>,
     boot_time: Instant,
     boot_trimmed: bool,
+    backdrop_heal_deadlines: Vec<Instant>,
+    last_system_transparency: bool,
     last_hover_cursor: Option<(f32, f32)>,
     last_hover_zone: Option<usize>,
 }
@@ -181,6 +186,7 @@ static APP: Mutex<Option<App>> = Mutex::new(None);
 static EMPTY_LYRICS: std::sync::OnceLock<Arc<system::lyrics::SyncedLyrics>> =
     std::sync::OnceLock::new();
 static SHELL_HOOK_MSG: AtomicU32 = AtomicU32::new(0);
+static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
 static IS_MENU_ACTIVE: AtomicBool = AtomicBool::new(false);
 static ISLAND_MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
 
@@ -393,6 +399,135 @@ fn wake_dock_animation(island_hwnd: HWND, app: &mut App) {
     if !app.is_animating {
         app.is_animating = true;
     }
+}
+
+fn schedule_backdrop_heals(app: &mut App, now: Instant, offsets_ms: &[u64]) {
+    for &offset in offsets_ms {
+        let target = now + std::time::Duration::from_millis(offset);
+        let already_near = app.backdrop_heal_deadlines.iter().any(|existing| {
+            let diff = if *existing >= target {
+                existing.duration_since(target)
+            } else {
+                target.duration_since(*existing)
+            };
+            diff < std::time::Duration::from_millis(250)
+        });
+        if !already_near {
+            app.backdrop_heal_deadlines.push(target);
+        }
+    }
+    app.backdrop_heal_deadlines.sort_unstable();
+    app.backdrop_heal_deadlines.truncate(4);
+}
+
+fn refresh_all_gpu_backdrops(island_hwnd: HWND) {
+    let sys_trans = window::win32::is_system_transparency_enabled();
+    let mut allow_host = true;
+    let mut gpu_hwnds = Vec::with_capacity(3);
+    if let Ok(mut lock) = APP.lock() {
+        if let Some(app) = lock.as_mut() {
+            app.last_system_transparency = sys_trans;
+            allow_host = window::win32::should_use_gpu_host_backdrop(
+                sys_trans,
+                app.island_state.is_energy_saver,
+            );
+            if allow_host {
+                if app.window.has_gpu_backdrop() {
+                    gpu_hwnds.push(app.window.hwnd);
+                }
+                if let Some(ref dock) = app.dock {
+                    if dock.window.has_gpu_backdrop() {
+                        gpu_hwnds.push(dock.window.hwnd);
+                    }
+                }
+                if let Some(ref tray) = app.tray {
+                    if tray.window.has_gpu_backdrop() {
+                        gpu_hwnds.push(tray.window.hwnd);
+                    }
+                }
+            }
+        }
+    }
+
+    // Re-apply DWM attributes & SWP_FRAMECHANGED OUTSIDE APP.lock() to avoid re-entrant deadlocks.
+    for gh in gpu_hwnds {
+        window::win32::reapply_hwnd_host_backdrop(gh);
+    }
+
+    if let Ok(mut lock) = APP.lock() {
+        if let Some(app) = lock.as_mut() {
+            let now = Instant::now();
+            let reset_ts = now
+                .checked_sub(std::time::Duration::from_secs(10))
+                .unwrap_or(app.boot_time);
+            app.window.set_gpu_host_backdrop_enabled(allow_host);
+            if allow_host {
+                app.window.refresh_gpu_backdrop_brushes();
+            }
+            app.prev_island_clear_rect = None;
+            app.dirty_frame = true;
+            app.last_backdrop_capture = reset_ts;
+            app.luminance_reprobe_at = Some(now + std::time::Duration::from_millis(80));
+            let mut has_dock_or_tray = false;
+            if let Some(dock) = app.dock.as_mut() {
+                dock.window.set_gpu_host_backdrop_enabled(allow_host);
+                if allow_host {
+                    dock.window.refresh_gpu_backdrop_brushes();
+                }
+                dock.ui.invalidate_luminance_cache();
+                dock.dirty = true;
+                has_dock_or_tray = true;
+            }
+            if let Some(tray) = app.tray.as_mut() {
+                tray.window.set_gpu_host_backdrop_enabled(allow_host);
+                if allow_host {
+                    tray.window.refresh_gpu_backdrop_brushes();
+                }
+                tray.ui.invalidate_luminance_cache();
+                tray.dirty = true;
+                has_dock_or_tray = true;
+            }
+            wake_animation(island_hwnd, app);
+            if has_dock_or_tray {
+                wake_dock_animation(island_hwnd, app);
+            }
+        }
+    }
+}
+
+fn apply_power_status_update(hwnd: HWND, app: &mut App, status: system::power::PowerState) {
+    let energy_saver_changed = app.island_state.is_energy_saver != status.is_energy_saver;
+    let changed = app.island_state.battery_percent != status.battery_percent
+        || app.island_state.is_charging != status.is_charging
+        || energy_saver_changed
+        || app.tray_has_battery != status.has_battery;
+    app.tray_has_battery = status.has_battery;
+    if changed {
+        app.island_state.set_power_status(
+            status.is_charging,
+            status.is_energy_saver,
+            status.battery_percent,
+        );
+        if energy_saver_changed {
+            schedule_backdrop_heals(app, Instant::now(), &[0, 600]);
+        }
+        if let Some(t) = app.tray.as_mut() {
+            t.dirty = true;
+        }
+        wake_animation(hwnd, app);
+    }
+}
+
+/// Maps a pointer X position onto the Music-card volume slider track, returning `(fraction, percent)` in `0.0..=1.0` and `0.0..=100.0`.
+#[inline]
+fn compute_media_volume_drag(cx: f32, cur_x: f32, cur_y: f32, cur_w: f32) -> (f32, f32) {
+    let (_, _, track_x, track_w) = LayoutManager::media_volume_rects(cur_x, cur_y, cur_w);
+    let frac = if track_w > 0.0 {
+        ((cx - track_x) / track_w).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    (frac, (frac * 100.0).clamp(0.0, 100.0))
 }
 
 /// Marks the hovered island dirty for interactive hover highlights without Z-order, timer, or clock churn.
@@ -1387,7 +1522,7 @@ fn sync_dock_runtime(island_hwnd: HWND) {
     }
 
     // Apply or restore Windows Taskbar Auto-Hide OUTSIDE APP.lock()
-    system::dock::set_windows_taskbar_autohide(autohide_taskbar);
+    system::dock::set_windows_taskbar_autohide_async(autohide_taskbar);
 
     let fallback_mon = system::MonitorInfo {
         hmonitor: 0,
@@ -1867,7 +2002,53 @@ fn execute_tray_menu_command(island_hwnd: HWND, cmd_id: u32) {
     }
 }
 
+fn maybe_refresh_media_volume(app: &App) {
+    if matches!(
+        app.island_state.mode,
+        IslandMode::Expanded(ExpandedPage::Music)
+    ) && app.island_state.media_info.has_media
+        && !app.island_state.media_app_vol_available
+    {
+        if let Some(mvc) = &app.media_volume_ctrl {
+            mvc.refresh();
+        }
+    }
+}
+
 fn execute_island_menu_command(hwnd: HWND, cmd_id: u32) {
+    if cmd_id == 1058 {
+        let target_enabled = !system::startup::is_auto_start_enabled();
+        let res = system::startup::set_auto_start(target_enabled);
+        if let Ok(mut lock) = APP.lock() {
+            if let Some(app) = lock.as_mut() {
+                match res {
+                    Ok(()) if target_enabled => {
+                        app.island_state.show_banner(
+                            "Startup".to_string(),
+                            "Run on Startup Enabled".to_string(),
+                            "NotDynamicIsland will launch automatically at sign-in.".to_string(),
+                        );
+                    }
+                    Ok(()) => {
+                        app.island_state.show_banner(
+                            "Startup".to_string(),
+                            "Run on Startup Disabled".to_string(),
+                            "Removed NotDynamicIsland from Windows startup.".to_string(),
+                        );
+                    }
+                    Err(err) => {
+                        app.island_state.show_banner(
+                            "Startup".to_string(),
+                            "Startup Setting Unchanged".to_string(),
+                            err,
+                        );
+                    }
+                }
+                wake_animation(hwnd, app);
+            }
+        }
+        return;
+    }
     if cmd_id == 1099 {
         unsafe {
             let _ = DestroyWindow(hwnd);
@@ -1899,6 +2080,7 @@ fn execute_island_menu_command(hwnd: HWND, cmd_id: u32) {
                         app.island_state.mode = IslandMode::Closed;
                     } else {
                         app.island_state.mode = IslandMode::Expanded(app.island_state.active_page);
+                        maybe_refresh_media_volume(app);
                     }
                 }
                 1030 => {
@@ -2077,6 +2259,23 @@ pub unsafe extern "system" fn dock_window_proc(
                 LRESULT(HTCLIENT as isize)
             } else {
                 LRESULT(HTTRANSPARENT as isize)
+            }
+        }
+
+        WM_SETCURSOR => {
+            if ((lparam.0 & 0xFFFF) as i16 as isize) == (HTCLIENT as isize) {
+                unsafe {
+                    let _ = windows::Win32::UI::WindowsAndMessaging::SetCursor(
+                        windows::Win32::UI::WindowsAndMessaging::LoadCursorW(
+                            None,
+                            windows::Win32::UI::WindowsAndMessaging::IDC_ARROW,
+                        )
+                        .unwrap_or_default(),
+                    );
+                }
+                LRESULT(1)
+            } else {
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
             }
         }
 
@@ -2630,6 +2829,23 @@ pub unsafe extern "system" fn tray_window_proc(
             }
         }
 
+        WM_SETCURSOR => {
+            if ((lparam.0 & 0xFFFF) as i16 as isize) == (HTCLIENT as isize) {
+                unsafe {
+                    let _ = windows::Win32::UI::WindowsAndMessaging::SetCursor(
+                        windows::Win32::UI::WindowsAndMessaging::LoadCursorW(
+                            None,
+                            windows::Win32::UI::WindowsAndMessaging::IDC_ARROW,
+                        )
+                        .unwrap_or_default(),
+                    );
+                }
+                LRESULT(1)
+            } else {
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
+        }
+
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE),
 
         WM_MOUSEMOVE => {
@@ -3072,6 +3288,14 @@ fn tick_animation_frame_impl(hwnd: HWND, try_only: bool) {
                 app.settled_since = None;
             }
 
+            let mut need_backdrop_heal = false;
+            if !try_only && !app.backdrop_heal_deadlines.is_empty() {
+                if app.backdrop_heal_deadlines.iter().any(|&dl| now >= dl) {
+                    app.backdrop_heal_deadlines.retain(|&dl| dl > now);
+                    need_backdrop_heal = true;
+                }
+            }
+
             // Live resting lyrics sync (runs before spring update so lyric transitions trigger fade kinetics on the same frame)
             if matches!(app.island_state.mode, IslandMode::Closed)
                 && app.island_state.media_info.is_playing
@@ -3203,7 +3427,10 @@ fn tick_animation_frame_impl(hwnd: HWND, try_only: bool) {
                 SUB_MAX_X.store(0, Ordering::Relaxed);
             }
 
-            IS_DRAGGING_SLIDER.store(app.island_state.is_dragging_slider, Ordering::Relaxed);
+            IS_DRAGGING_SLIDER.store(
+                app.island_state.is_dragging_slider || app.island_state.is_dragging_media_volume,
+                Ordering::Relaxed,
+            );
 
             // Get cursor position in logical DIPs for hover states
             let mut cursor_pt = POINT::default();
@@ -3316,6 +3543,7 @@ fn tick_animation_frame_impl(hwnd: HWND, try_only: bool) {
 
             let is_kinetic = is_animating_kinetics
                 || app.island_state.is_dragging_slider
+                || app.island_state.is_dragging_media_volume
                 || app.island_state.pending_shelf_drag.is_some()
                 || app.island_state.is_color_picker_active
                 || lyric_dist > 0.05
@@ -3379,6 +3607,8 @@ fn tick_animation_frame_impl(hwnd: HWND, try_only: bool) {
                     || app.luminance_reprobe_at.is_some()
                 {
                     (Some(60), false)
+                } else if !app.backdrop_heal_deadlines.is_empty() {
+                    (Some(250), false)
                 } else {
                     (None, false)
                 };
@@ -4130,6 +4360,9 @@ fn tick_animation_frame_impl(hwnd: HWND, try_only: bool) {
                 set_app_timer(hwnd, app, timer_ms);
             }
             drop(lock);
+            if need_backdrop_heal {
+                refresh_all_gpu_backdrops(hwnd);
+            }
             match switcher_cmd {
                 SwitcherTickCmd::None => {}
                 SwitcherTickCmd::Close => {
@@ -4300,6 +4533,22 @@ pub unsafe extern "system" fn window_proc(
         return LRESULT(0);
     }
 
+    let taskbar_msg = TASKBAR_CREATED_MSG.load(Ordering::Relaxed);
+    if taskbar_msg != 0 && msg == taskbar_msg {
+        unsafe {
+            let _ = RegisterShellHookWindow(hwnd);
+        }
+        refresh_all_gpu_backdrops(hwnd);
+        if let Ok(mut lock) = APP.lock() {
+            if let Some(app) = lock.as_mut() {
+                schedule_backdrop_heals(app, Instant::now(), &[1500]);
+                wake_animation(hwnd, app);
+            }
+        }
+        system::dock::enforce_hidden_taskbar_if_enabled();
+        return LRESULT(0);
+    }
+
     match msg {
         WM_HOTKEY => {
             if (wparam.0 as i32) == HOTKEY_AI_ASSISTANT_ID {
@@ -4392,16 +4641,20 @@ pub unsafe extern "system" fn window_proc(
         }
 
         WM_SETCURSOR => {
-            unsafe {
-                let _ = windows::Win32::UI::WindowsAndMessaging::SetCursor(
-                    windows::Win32::UI::WindowsAndMessaging::LoadCursorW(
-                        None,
-                        windows::Win32::UI::WindowsAndMessaging::IDC_ARROW,
-                    )
-                    .unwrap_or_default(),
-                );
+            if ((lparam.0 & 0xFFFF) as i16 as isize) == (HTCLIENT as isize) {
+                unsafe {
+                    let _ = windows::Win32::UI::WindowsAndMessaging::SetCursor(
+                        windows::Win32::UI::WindowsAndMessaging::LoadCursorW(
+                            None,
+                            windows::Win32::UI::WindowsAndMessaging::IDC_ARROW,
+                        )
+                        .unwrap_or_default(),
+                    );
+                }
+                LRESULT(1)
+            } else {
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
             }
-            LRESULT(1)
         }
 
         WM_LBUTTONDOWN => {
@@ -4441,6 +4694,27 @@ pub unsafe extern "system" fn window_proc(
                                 }
                                 wake_animation(hwnd, app);
                                 return LRESULT(0);
+                            }
+                            if app.island_state.media_app_vol_available {
+                                let (_, slider_hit_rect, _, _) =
+                                    LayoutManager::media_volume_rects(cur_x, cur_y, cur_w);
+                                if slider_hit_rect.contains(cx, cy) {
+                                    let (frac, pct) =
+                                        compute_media_volume_drag(cx, cur_x, cur_y, cur_w);
+                                    app.island_state.is_dragging_media_volume = true;
+                                    app.island_state.drag_media_volume = Some(pct);
+                                    app.island_state.media_app_volume = pct;
+                                    app.island_state.media_app_muted = false;
+                                    IS_DRAGGING_SLIDER.store(true, Ordering::Relaxed);
+                                    if let Some(mvc) = &app.media_volume_ctrl {
+                                        mvc.set_volume(frac, true);
+                                    }
+                                    unsafe {
+                                        let _ = SetCapture(hwnd);
+                                    }
+                                    wake_animation(hwnd, app);
+                                    return LRESULT(0);
+                                }
                             }
                         }
                         IslandMode::Lyrics => {
@@ -4510,6 +4784,9 @@ pub unsafe extern "system" fn window_proc(
                 if let Some(app) = lock.as_mut() {
                     app.island_state.pending_shelf_drag = None;
                     app.island_state.is_dragging_slider = false;
+                    app.island_state.is_dragging_media_volume = false;
+                    app.island_state.drag_media_volume = None;
+                    IS_DRAGGING_SLIDER.store(false, Ordering::Relaxed);
                     app.island_state.is_color_picker_active = false;
                 }
             }
@@ -4556,10 +4833,23 @@ pub unsafe extern "system" fn window_proc(
                             let seek_secs = (frac * app.island_state.media_info.duration_secs as f32) as u32;
                             app.island_state.drag_seek_secs = Some(seek_secs);
                             wake_animation(hwnd, app);
+                        } else if app.island_state.is_dragging_media_volume {
+                            let cur_x = app.springs.x.current;
+                            let cur_y = app.springs.y.current;
+                            let cur_w = app.springs.width.current;
+                            let (frac, pct) = compute_media_volume_drag(cx, cur_x, cur_y, cur_w);
+                            app.island_state.drag_media_volume = Some(pct);
+                            app.island_state.media_app_volume = pct;
+                            app.island_state.media_app_muted = false;
+                            if let Some(mvc) = &app.media_volume_ctrl {
+                                mvc.set_volume(frac, true);
+                            }
+                            wake_animation(hwnd, app);
                         } else if !app.island_state.is_hovered {
                             app.last_hover_cursor = Some((cx, cy));
                             app.last_hover_zone = None;
                             app.island_state.on_mouse_enter();
+                            maybe_refresh_media_volume(app);
                             wake_animation(hwnd, app);
 
                             let mut tme = TRACKMOUSEEVENT {
@@ -4573,7 +4863,7 @@ pub unsafe extern "system" fn window_proc(
                             }
                         } else {
                             let new_zone = app.layout.hover_zone_key(cx, cy);
-                            let moved_on_slider = new_zone == Some(usize::MAX)
+                            let moved_on_slider = matches!(new_zone, Some(z) if z == usize::MAX || z == usize::MAX - 1)
                                 && app
                                     .last_hover_cursor
                                     .map(|(lx, ly)| (cx - lx).abs() >= 2.0 || (cy - ly).abs() >= 2.0)
@@ -4626,7 +4916,10 @@ pub unsafe extern "system" fn window_proc(
                 if let Some(app) = lock.as_mut() {
                     app.last_hover_cursor = None;
                     app.last_hover_zone = None;
-                    if !app.island_state.is_dragging_slider && !app.island_state.todo.is_input_active {
+                    if !app.island_state.is_dragging_slider
+                        && !app.island_state.is_dragging_media_volume
+                        && !app.island_state.todo.is_input_active
+                    {
                         app.island_state.assistant.is_input_active = false;
                         app.island_state.on_mouse_leave();
                         wake_animation(hwnd, app);
@@ -4673,6 +4966,26 @@ pub unsafe extern "system" fn window_proc(
                         return LRESULT(0);
                     }
 
+                    if app.island_state.is_dragging_media_volume {
+                        app.island_state.is_dragging_media_volume = false;
+                        IS_DRAGGING_SLIDER.store(false, Ordering::Relaxed);
+                        unsafe {
+                            let _ = ReleaseCapture();
+                        }
+                        let cur_x = app.springs.x.current;
+                        let cur_y = app.springs.y.current;
+                        let cur_w = app.springs.width.current;
+                        let (frac, pct) = compute_media_volume_drag(cx, cur_x, cur_y, cur_w);
+                        app.island_state.drag_media_volume = None;
+                        app.island_state.media_app_volume = pct;
+                        app.island_state.media_app_muted = false;
+                        if let Some(mvc) = &app.media_volume_ctrl {
+                            mvc.set_volume(frac, true);
+                        }
+                        wake_animation(hwnd, app);
+                        return LRESULT(0);
+                    }
+
                     // Check if eyedropper color picker was active
                     if app.island_state.is_color_picker_active {
                         app.island_state.is_color_picker_active = false;
@@ -4708,6 +5021,7 @@ pub unsafe extern "system" fn window_proc(
                                     wm.trigger_refresh();
                                 }
                             }
+                            maybe_refresh_media_volume(app);
                             wake_animation(hwnd, app);
                         }
                         Some(ClickAction::NextPage) => {
@@ -4717,6 +5031,7 @@ pub unsafe extern "system" fn window_proc(
                                     wm.trigger_refresh();
                                 }
                             }
+                            maybe_refresh_media_volume(app);
                             wake_animation(hwnd, app);
                         }
                         Some(ClickAction::SelectPage(page)) => {
@@ -4726,6 +5041,7 @@ pub unsafe extern "system" fn window_proc(
                                 }
                             }
                             app.island_state.select_page(page);
+                            maybe_refresh_media_volume(app);
                             wake_animation(hwnd, app);
                         }
                         Some(ClickAction::ToggleLyrics) => {
@@ -4782,6 +5098,15 @@ pub unsafe extern "system" fn window_proc(
                             app.island_state.seek_clock(secs as f64);
                             app.island_state.reset_lyrics_manual_scroll();
                             wake_animation(hwnd, app);
+                        }
+                        Some(ClickAction::ToggleMediaMute) => {
+                            if app.island_state.media_app_vol_available {
+                                app.island_state.media_app_muted = !app.island_state.media_app_muted;
+                                if let Some(mvc) = &app.media_volume_ctrl {
+                                    mvc.toggle_mute();
+                                }
+                                wake_animation(hwnd, app);
+                            }
                         }
                         Some(ClickAction::OpenShelfItem(idx)) => {
                             if let Some(item) = app.island_state.shelf.items.get(idx).cloned() {
@@ -5031,6 +5356,7 @@ pub unsafe extern "system" fn window_proc(
                             match app.island_state.mode {
                                 IslandMode::Resting | IslandMode::Closed => {
                                     app.island_state.on_mouse_enter();
+                                    maybe_refresh_media_volume(app);
                                     wake_animation(hwnd, app);
                                 }
                                 _ => {}
@@ -5087,6 +5413,7 @@ pub unsafe extern "system" fn window_proc(
 
             let mut pt = POINT::default();
             if unsafe { GetCursorPos(&mut pt) }.is_ok() {
+                let start_with_windows = system::startup::is_auto_start_enabled();
                 let snapshot = if let Ok(lock) = APP.lock() {
                     lock.as_ref().map(|app| {
                         (
@@ -5213,6 +5540,7 @@ pub unsafe extern "system" fn window_proc(
                             ],
                         },
                         chk(1057, "Resting Live Lyrics", show_resting_lyrics),
+                        chk(1058, "Run on Startup", start_with_windows),
                         GlassMenuItem::Submenu {
                             label: "Dock (Bottom Bar)".to_string(),
                             items: vec![
@@ -5589,6 +5917,7 @@ pub unsafe extern "system" fn window_proc(
                                         wm.trigger_refresh();
                                     }
                                 }
+                                maybe_refresh_media_volume(app);
                                 wake_animation(hwnd, app);
                             }
                         };
@@ -5691,6 +6020,31 @@ pub unsafe extern "system" fn window_proc(
                         } else {
                             do_page_nav!(delta);
                         }
+                    } else if let IslandMode::Expanded(ExpandedPage::Music) = app.island_state.mode {
+                        if app.island_state.media_app_vol_available {
+                            let (mute_rect, vol_rect, _, _) =
+                                LayoutManager::media_volume_rects(cur_x, cur_y, cur_w);
+                            if mute_rect.contains(mouse_x, mouse_y)
+                                || vol_rect.contains(mouse_x, mouse_y)
+                            {
+                                let step = if delta > 0 { 5.0 } else { -5.0 };
+                                let new_pct = (app.island_state.media_app_volume + step)
+                                    .clamp(0.0, 100.0);
+                                let unmute = delta > 0;
+                                app.island_state.media_app_volume = new_pct;
+                                if unmute {
+                                    app.island_state.media_app_muted = false;
+                                }
+                                if let Some(mvc) = &app.media_volume_ctrl {
+                                    mvc.set_volume(new_pct / 100.0, unmute);
+                                }
+                                wake_animation(hwnd, app);
+                            } else {
+                                do_page_nav!(delta);
+                            }
+                        } else {
+                            do_page_nav!(delta);
+                        }
                     } else {
                         // On other pages: accumulate until full mouse wheel click (|accum| >= 120) before switching
                         do_page_nav!(delta);
@@ -5720,6 +6074,7 @@ pub unsafe extern "system" fn window_proc(
                                 wm.trigger_refresh();
                             }
                         }
+                        maybe_refresh_media_volume(app);
                         wake_animation(hwnd, app);
                     } else if app.island_state.wheel_accum <= -80 {
                         app.island_state.wheel_accum = 0;
@@ -5735,6 +6090,7 @@ pub unsafe extern "system" fn window_proc(
                                 wm.trigger_refresh();
                             }
                         }
+                        maybe_refresh_media_volume(app);
                         wake_animation(hwnd, app);
                     }
                 }
@@ -5952,6 +6308,9 @@ pub unsafe extern "system" fn window_proc(
                             }
                         }
                     }
+                    if let Some(mvc) = &app.media_volume_ctrl {
+                        mvc.refresh();
+                    }
                 }
             }
             LRESULT(0)
@@ -5962,7 +6321,53 @@ pub unsafe extern "system" fn window_proc(
                 if let Some(app) = lock.as_mut() {
                     if let Some(mc) = &app.media_ctrl {
                         let info = mc.get_info();
+                        let has_media = info.has_media;
+                        let source_app_id = info.source_app_id.clone();
+                        let source_pid = info.source_pid;
+                        let is_playing = info.is_playing;
                         app.island_state.update_media(info);
+                        if !has_media {
+                            app.island_state.media_app_vol_available = false;
+                            app.island_state.is_dragging_media_volume = false;
+                            app.island_state.drag_media_volume = None;
+                        }
+                        if let Some(mvc) = &app.media_volume_ctrl {
+                            mvc.set_target(has_media, source_app_id, source_pid, is_playing);
+                        }
+                        wake_animation(hwnd, app);
+                    }
+                }
+            }
+            LRESULT(0)
+        }
+
+        WM_APP_MEDIA_VOLUME_CHANGED => {
+            let (available, vol_pct, muted) = unpack_media_volume_message(wparam, lparam);
+            if let Ok(mut lock) = APP.lock() {
+                if let Some(app) = lock.as_mut() {
+                    let prev_avail = app.island_state.media_app_vol_available;
+                    let prev_vol = app.island_state.media_app_volume;
+                    let prev_muted = app.island_state.media_app_muted;
+
+                    app.island_state.media_app_vol_available = available;
+                    if !available {
+                        app.island_state.is_dragging_media_volume = false;
+                        app.island_state.drag_media_volume = None;
+                    } else if !app.island_state.is_dragging_media_volume {
+                        app.island_state.media_app_volume = vol_pct;
+                        app.island_state.media_app_muted = muted;
+                    }
+
+                    let changed = prev_avail != app.island_state.media_app_vol_available
+                        || (prev_vol - app.island_state.media_app_volume).abs() > 0.05
+                        || prev_muted != app.island_state.media_app_muted;
+
+                    if changed
+                        && matches!(
+                            app.island_state.mode,
+                            IslandMode::Expanded(ExpandedPage::Music)
+                        )
+                    {
                         wake_animation(hwnd, app);
                     }
                 }
@@ -6001,22 +6406,7 @@ pub unsafe extern "system" fn window_proc(
                     let status = PowerListener::query_power_status();
                     if let Ok(mut lock) = APP.lock() {
                         if let Some(app) = lock.as_mut() {
-                            let changed = app.island_state.battery_percent != status.battery_percent
-                                || app.island_state.is_charging != status.is_charging
-                                || app.island_state.is_energy_saver != status.is_energy_saver
-                                || app.tray_has_battery != status.has_battery;
-                            app.tray_has_battery = status.has_battery;
-                            if changed {
-                                app.island_state.set_power_status(
-                                    status.is_charging,
-                                    status.is_energy_saver,
-                                    status.battery_percent,
-                                );
-                                if let Some(t) = app.tray.as_mut() {
-                                    t.dirty = true;
-                                }
-                                wake_animation(hwnd, app);
-                            }
+                            apply_power_status_update(hwnd, app, status);
                         }
                     }
                 }
@@ -6024,22 +6414,7 @@ pub unsafe extern "system" fn window_proc(
                 let status = PowerListener::query_power_status();
                 if let Ok(mut lock) = APP.lock() {
                     if let Some(app) = lock.as_mut() {
-                        let changed = app.island_state.battery_percent != status.battery_percent
-                            || app.island_state.is_charging != status.is_charging
-                            || app.island_state.is_energy_saver != status.is_energy_saver
-                            || app.tray_has_battery != status.has_battery;
-                        app.tray_has_battery = status.has_battery;
-                        if changed {
-                            app.island_state.set_power_status(
-                                status.is_charging,
-                                status.is_energy_saver,
-                                status.battery_percent,
-                            );
-                            if let Some(t) = app.tray.as_mut() {
-                                t.dirty = true;
-                            }
-                            wake_animation(hwnd, app);
-                        }
+                        apply_power_status_update(hwnd, app, status);
 
                         // System resume from Sleep / Hibernate:
                         // PBT_APMRESUMEAUTOMATIC (0x0012) or PBT_APMRESUMESUSPEND (0x0007)
@@ -6048,6 +6423,8 @@ pub unsafe extern "system" fn window_proc(
                                 wm.trigger_refresh();
                             }
                             app.island_state.calendar.trigger_sync(hwnd);
+                            schedule_backdrop_heals(app, Instant::now(), &[1500]);
+                            wake_animation(hwnd, app);
                             if let Some((level, muted)) = app
                                 .volume_listener
                                 .as_mut()
@@ -6073,22 +6450,7 @@ pub unsafe extern "system" fn window_proc(
             let status = PowerListener::query_power_status();
             if let Ok(mut lock) = APP.lock() {
                 if let Some(app) = lock.as_mut() {
-                    let changed = app.island_state.battery_percent != status.battery_percent
-                        || app.island_state.is_charging != status.is_charging
-                        || app.island_state.is_energy_saver != status.is_energy_saver
-                        || app.tray_has_battery != status.has_battery;
-                    app.tray_has_battery = status.has_battery;
-                    if changed {
-                        app.island_state.set_power_status(
-                            status.is_charging,
-                            status.is_energy_saver,
-                            status.battery_percent,
-                        );
-                        if let Some(t) = app.tray.as_mut() {
-                            t.dirty = true;
-                        }
-                        wake_animation(hwnd, app);
-                    }
+                    apply_power_status_update(hwnd, app, status);
                 }
             }
             LRESULT(0)
@@ -6596,6 +6958,11 @@ pub unsafe extern "system" fn window_proc(
             LRESULT(0)
         }
 
+        WM_DWMCOMPOSITIONCHANGED | WM_DWMCOLORIZATIONCOLORCHANGED | WM_THEMECHANGED => {
+            refresh_all_gpu_backdrops(hwnd);
+            LRESULT(0)
+        }
+
         windows::Win32::UI::WindowsAndMessaging::WM_DISPLAYCHANGE => {
             let mut cursor_pt = POINT::default();
             let _ = unsafe { GetCursorPos(&mut cursor_pt) };
@@ -6624,10 +6991,16 @@ pub unsafe extern "system" fn window_proc(
 
         WM_SETTINGCHANGE => {
             system::dock::enforce_hidden_taskbar_if_enabled();
+            let cur_trans = window::win32::is_system_transparency_enabled();
+            let mut transparency_changed = false;
             let mut cursor_pt = POINT::default();
             let _ = unsafe { GetCursorPos(&mut cursor_pt) };
             let dock_mon = if let Ok(mut lock) = APP.try_lock() {
                 if let Some(app) = lock.as_mut() {
+                    if app.last_system_transparency != cur_trans {
+                        app.last_system_transparency = cur_trans;
+                        transparency_changed = true;
+                    }
                     app.display_manager.refresh();
                     app.display_manager.get_target_monitor(Some(cursor_pt))
                 } else {
@@ -6636,6 +7009,9 @@ pub unsafe extern "system" fn window_proc(
             } else {
                 None
             };
+            if transparency_changed {
+                refresh_all_gpu_backdrops(hwnd);
+            }
             if let Some(mon) = dock_mon {
                 relocate_and_scale_island(hwnd, &mon);
                 relocate_dock_for_monitor(hwnd, &mon);
@@ -6767,6 +7143,7 @@ fn main() {
 
     // 1. Enable Windows EcoQoS: Execution scheduled on Efficiency Cores & deep C-state timer resolution
     enable_eco_qos();
+    system::startup::refresh_auto_start_path_if_enabled();
 
     // 2. Initialize OLE for Drag-and-Drop, Clipboard, Core Audio, and GSMTC
     unsafe {
@@ -6803,7 +7180,7 @@ fn main() {
     let (init_phys_w, init_phys_h) = island_phys_dims(initial_scale);
     let (initial_win_x, initial_win_y) = compute_island_origin(&initial_mon, init_phys_w);
 
-    let window = match Win32LayeredWindow::create_with_scale(
+    let window = match Win32LayeredWindow::create_hidden_with_scale(
         "Project Nova - Dynamic Island",
         windows::core::w!("NotDynamicIsland_Class"),
         window_proc,
@@ -6879,6 +7256,7 @@ fn main() {
 
     let media_ctrl = MediaController::new(hwnd);
     media_ctrl.start();
+    let media_volume_ctrl = MediaVolumeController::new(hwnd);
 
     let mut power_listener = PowerListener::new();
     power_listener.start(hwnd);
@@ -6934,6 +7312,11 @@ fn main() {
         HIGH_FPS_ACTIVE.store(true, Ordering::Release);
 
         let mut lock = APP.lock().unwrap();
+        let boot_now = Instant::now();
+        let past_sync = boot_now
+            .checked_sub(std::time::Duration::from_secs(2))
+            .unwrap_or(boot_now);
+        let backdrop_heal_deadlines = Vec::new();
         *lock = Some(App {
             window,
             springs,
@@ -6943,10 +7326,11 @@ fn main() {
             pixel_buffer,
             backdrop,
             luminance_probe,
-            last_backdrop_capture: Instant::now(),
+            last_backdrop_capture: boot_now,
             luminance_reprobe_at: None,
             last_foreground_hwnd: cur_fg,
             media_ctrl: Some(media_ctrl),
+            media_volume_ctrl: Some(media_volume_ctrl),
             volume_listener: Some(volume_listener),
             _power_listener: Some(power_listener),
             _brightness_listener: Some(brightness_listener),
@@ -6968,40 +7352,50 @@ fn main() {
             tray_has_battery: initial_has_battery,
             tray_unread_notifications: false,
             dock_needs_item_sync: true,
-            dock_last_sync: Instant::now() - std::time::Duration::from_secs(2),
+            dock_last_sync: past_sync,
             dock_switcher_pending: None,
             dock_switcher_close_deadline: None,
             is_animating: true,
             island_was_kinetic: true,
-            last_tick: Instant::now(),
-            last_wall_tick: Instant::now(),
+            last_tick: boot_now,
+            last_wall_tick: boot_now,
             anim_time_secs: 0.0,
             reset_physics_dt_next: false,
             settled_since: None,
-            last_trim: Instant::now(),
+            last_trim: boot_now,
             dirty_frame: true,
             last_bg_is_light: initial_bg_is_light,
             last_sub_is_light: initial_bg_is_light,
             gpu_trimmed: false,
             current_timer_ms: 250,
             monitor_hz: initial_hz,
-            last_gpu_present: Instant::now() - std::time::Duration::from_secs(1),
+            last_gpu_present: past_sync,
             prev_island_clear_rect: None,
-            boot_time: Instant::now(),
+            boot_time: boot_now,
             boot_trimmed: false,
+            backdrop_heal_deadlines,
+            last_system_transparency: window::win32::is_system_transparency_enabled(),
             last_hover_cursor: None,
             last_hover_zone: None,
         });
     }
 
-    if dock_enabled_at_boot {
-        sync_dock_runtime(hwnd);
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
     }
 
-    // 8. Register Shell Hook for instant 0ms notification when active window changes (Alt-Tab, window focus)
+    if dock_enabled_at_boot {
+        unsafe {
+            let _ = PostMessageW(hwnd, WM_APP_DOCK_SHELL_SYNC, WPARAM(1), LPARAM(0));
+        }
+    }
+
+    // 8. Register Shell Hook and TaskbarCreated message for Z-order & Explorer/DWM recovery
     unsafe {
         let shell_msg = RegisterWindowMessageW(windows::core::w!("SHELLHOOK"));
         SHELL_HOOK_MSG.store(shell_msg, Ordering::Relaxed);
+        let taskbar_msg = RegisterWindowMessageW(windows::core::w!("TaskbarCreated"));
+        TASKBAR_CREATED_MSG.store(taskbar_msg, Ordering::Relaxed);
         let _ = RegisterShellHookWindow(hwnd);
     }
 
@@ -7253,5 +7647,34 @@ mod tests {
         // Modal dismissal reset uses one crisp monitor step
         let dt_reset = compute_physics_dt(0.04, true, true, 120);
         assert!((dt_reset - (1.0 / 120.0)).abs() < 1e-5);
+    }
+
+    #[test]
+    fn test_compute_media_volume_drag() {
+        let (cur_x, cur_y, cur_w) = (100.0, 0.0, 392.0);
+        let (_, _, track_x, track_w) = LayoutManager::media_volume_rects(cur_x, cur_y, cur_w);
+
+        let (frac0, pct0) = compute_media_volume_drag(track_x, cur_x, cur_y, cur_w);
+        assert_eq!(frac0, 0.0);
+        assert_eq!(pct0, 0.0);
+
+        let (frac_mid, pct_mid) =
+            compute_media_volume_drag(track_x + track_w * 0.5, cur_x, cur_y, cur_w);
+        assert!((frac_mid - 0.5).abs() < 1e-5);
+        assert!((pct_mid - 50.0).abs() < 1e-3);
+
+        let (frac1, pct1) = compute_media_volume_drag(track_x + track_w, cur_x, cur_y, cur_w);
+        assert_eq!(frac1, 1.0);
+        assert_eq!(pct1, 100.0);
+
+        // Out-of-bounds clicks inside padding clamp cleanly to [0, 100]
+        assert_eq!(
+            compute_media_volume_drag(track_x - 20.0, cur_x, cur_y, cur_w),
+            (0.0, 0.0)
+        );
+        assert_eq!(
+            compute_media_volume_drag(track_x + track_w + 25.0, cur_x, cur_y, cur_w),
+            (1.0, 100.0)
+        );
     }
 }
