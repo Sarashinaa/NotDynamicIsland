@@ -23,6 +23,7 @@ pub mod screenshot;
 pub mod startup;
 pub mod timer;
 pub mod todo;
+pub mod updater;
 pub mod weather;
 
 #[allow(unused_imports)]
@@ -57,6 +58,8 @@ pub use privacy::{PrivacyListener, PrivacyStatus, WM_APP_PRIVACY_CHANGED};
 pub use shelf::{FileShelf, ScreenshotWatcher, ShelfFile, WM_APP_SHELF_ITEM_READY};
 #[allow(unused_imports)]
 pub use todo::{TodoItem, TodoList, WM_APP_TODO_UPDATED};
+#[allow(unused_imports)]
+pub use updater::{UpdateManager, WM_APP_UPDATE_APPLY_QUIT, WM_APP_UPDATE_STATUS};
 #[allow(unused_imports)]
 pub use weather::{WeatherCondition, WeatherInfo, WeatherManager, WM_APP_WEATHER_UPDATED};
 

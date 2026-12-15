@@ -45,10 +45,11 @@ jobs:
              - To-Do List, Calendar (HTTPS iCal Sync), Focus Timer & Stopwatch
              - Groq AI Assistant, Screen Snip (+ Markup click), Eyedropper & Mic Mute
              - Per-Monitor V2 DPI Scaling (1080p/2K/4K) & High-Refresh 60-240Hz+
+             - One-Click Auto-Updater langsung dari menu klik kanan (cek, verifikasi SHA-256 & restart otomatis)
           4. Navigasi:
              - Scroll / klik tab navbar atas atau panah < / > untuk berpindah halaman.
              - Drag file atau teks ke atas notch untuk langsung membuka & menjatuhkan ke Shelf.
-             - Klik kanan pada Notch, Dock, atau Tray untuk pengaturan Display, DPI, Tema & Exit.
+             - Klik kanan pada Notch, Dock, atau Tray untuk pengaturan Display, DPI, Tema, Update & Exit.
 
           Tidak butuh install apa pun, portable (< 1.5 MB, < 10 MB idle RAM, 0.0% idle CPU).
           Pengaturan pribadi (tasks, calendar_sync.txt, dll.) tersimpan di %APPDATA%\NotDynamicIsland\.

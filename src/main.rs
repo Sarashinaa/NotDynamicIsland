@@ -21,13 +21,14 @@ use system::{
     enable_eco_qos, trim_working_set, unpack_media_volume_message, AssistantManager,
     BrightnessListener, DisplayManager, DisplayTarget, KeyboardHook, MediaController,
     MediaVolumeController, NetworkConnectionKind, NetworkListener, NotificationListener,
-    PowerListener, PrivacyListener, ScreenshotWatcher, ToastNotificationPayload, VolumeListener,
-    WeatherManager, clear_transition_pending, update_display_hook, WM_APP_ASSISTANT_REPLY,
-    WM_APP_AUDIO_DEVICE_CHANGED, WM_APP_BRIGHTNESS_CHANGED, WM_APP_CALENDAR_UPDATED,
-    WM_APP_CAPSLOCK_CHANGED, WM_APP_DISPLAY_CURSOR_MOVED, WM_APP_MEDIA_CHANGED,
-    WM_APP_MEDIA_VOLUME_CHANGED, WM_APP_NETWORK_CHANGED, WM_APP_NETWORK_TOPOLOGY_CHANGED,
-    WM_APP_NOTIFICATION_ARRIVED, WM_APP_POWER_CHANGED, WM_APP_PRIVACY_CHANGED,
-    WM_APP_SHELF_ITEM_READY, WM_APP_TIME_TICK, WM_APP_TODO_UPDATED, WM_APP_TRAY_NETWORK_CHANGED,
+    PowerListener, PrivacyListener, ScreenshotWatcher, ToastNotificationPayload, UpdateManager,
+    VolumeListener, WeatherManager, clear_transition_pending, update_display_hook,
+    WM_APP_ASSISTANT_REPLY, WM_APP_AUDIO_DEVICE_CHANGED, WM_APP_BRIGHTNESS_CHANGED,
+    WM_APP_CALENDAR_UPDATED, WM_APP_CAPSLOCK_CHANGED, WM_APP_DISPLAY_CURSOR_MOVED,
+    WM_APP_MEDIA_CHANGED, WM_APP_MEDIA_VOLUME_CHANGED, WM_APP_NETWORK_CHANGED,
+    WM_APP_NETWORK_TOPOLOGY_CHANGED, WM_APP_NOTIFICATION_ARRIVED, WM_APP_POWER_CHANGED,
+    WM_APP_PRIVACY_CHANGED, WM_APP_SHELF_ITEM_READY, WM_APP_TIME_TICK, WM_APP_TODO_UPDATED,
+    WM_APP_TRAY_NETWORK_CHANGED, WM_APP_UPDATE_APPLY_QUIT, WM_APP_UPDATE_STATUS,
     WM_APP_VOLUME_CHANGED, WM_APP_WEATHER_UPDATED,
 };
 use system::dock::WM_APP_DOCK_SHELL_SYNC;
@@ -141,6 +142,7 @@ struct App {
     _network_listener: Option<system::network::NetworkListener>,
     _screenshot_watcher: Option<ScreenshotWatcher>,
     weather_manager: Option<WeatherManager>,
+    update_manager: UpdateManager,
     assistant_manager: AssistantManager,
     pub display_manager: DisplayManager,
     ui_scale_pref: system::display::UiScalePref,
@@ -2052,6 +2054,16 @@ fn execute_island_menu_command(hwnd: HWND, cmd_id: u32) {
     if cmd_id == 1099 {
         unsafe {
             let _ = DestroyWindow(hwnd);
+        }
+        return;
+    }
+    if cmd_id == 1034 {
+        let updater_opt = APP
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|app| app.update_manager.clone()));
+        if let Some(updater) = updater_opt {
+            updater.trigger_from_menu();
         }
         return;
     }
@@ -4935,6 +4947,7 @@ pub unsafe extern "system" fn window_proc(
             let cy = (((lparam.0 >> 16) & 0xFFFF) as i16 as f32) / s;
             let mut app_to_activate: Option<String> = None;
             let mut open_screenshot_markup: Option<Option<std::path::PathBuf>> = None;
+            let mut updater_for_click: Option<UpdateManager> = None;
 
             if let Ok(mut lock) = APP.lock() {
                 if let Some(app) = lock.as_mut() {
@@ -5351,6 +5364,14 @@ pub unsafe extern "system" fn window_proc(
                             wake_animation(hwnd, app);
                             open_screenshot_markup = Some(shelf_hint);
                         }
+                        Some(ClickAction::InstallAvailableUpdate) => {
+                            app.island_state.dismiss_sub_notification();
+                            if matches!(app.island_state.mode, IslandMode::Notification(_)) {
+                                app.island_state.restore_previous_mode();
+                            }
+                            updater_for_click = Some(app.update_manager.clone());
+                            wake_animation(hwnd, app);
+                        }
                         None => {
                             // If user clicks anywhere on Resting or Closed notch, expand to active page!
                             match app.island_state.mode {
@@ -5384,6 +5405,10 @@ pub unsafe extern "system" fn window_proc(
                     );
                 }
                 system::snip::open_latest_screenshot_markup_async(shelf_hint);
+            }
+
+            if let Some(updater) = updater_for_click {
+                updater.trigger_from_banner_click();
             }
 
             LRESULT(0)
@@ -5436,6 +5461,7 @@ pub unsafe extern "system" fn window_proc(
                                 .as_ref()
                                 .map(|wm| wm.is_manual_location())
                                 .unwrap_or(false),
+                            app.update_manager.menu_label(),
                             app.island_state.theme_spring.current,
                             app.window.shared_gpu_context(),
                             Arc::clone(&app.text_renderer),
@@ -5459,6 +5485,7 @@ pub unsafe extern "system" fn window_proc(
                     show_resting_lyrics,
                     scale_pref,
                     is_manual_loc,
+                    update_menu_label,
                     theme_progress,
                     shared_gpu,
                     text_renderer,
@@ -5568,6 +5595,7 @@ pub unsafe extern "system" fn window_proc(
                         items.push(item(1035, "Use Auto Weather Location"));
                     }
                     items.push(GlassMenuItem::Separator);
+                    items.push(item(1034, &update_menu_label));
                     items.push(item(1031, "GitHub Repository"));
                     items.push(GlassMenuItem::Separator);
                     items.push(item(1099, "Exit NotDynamicIsland"));
@@ -6668,6 +6696,32 @@ pub unsafe extern "system" fn window_proc(
             LRESULT(0)
         }
 
+        WM_APP_UPDATE_STATUS => {
+            if let Ok(mut lock) = APP.lock() {
+                if let Some(app) = lock.as_mut() {
+                    if let Some(ev) = app.update_manager.take_pending_banner() {
+                        app.island_state.show_notification(
+                            ui::NotificationKind::Banner {
+                                app_name: "Update".to_string(),
+                                title: ev.title,
+                                message: ev.message,
+                            },
+                            ev.duration_ms,
+                        );
+                        wake_animation(hwnd, app);
+                    }
+                }
+            }
+            LRESULT(0)
+        }
+
+        WM_APP_UPDATE_APPLY_QUIT => {
+            unsafe {
+                let _ = DestroyWindow(hwnd);
+            }
+            LRESULT(0)
+        }
+
         WM_APP_ASSISTANT_REPLY => {
             if let Ok(mut lock) = APP.lock() {
                 if let Some(app) = lock.as_mut() {
@@ -7099,6 +7153,10 @@ fn main() {
         system::dock::run_taskbar_watchdog(parent_pid, orig_autohide);
         return;
     }
+    if let Some(update_args) = system::updater::parse_apply_update_args() {
+        system::updater::run_apply_update_helper(update_args);
+        return;
+    }
 
     // Install emergency panic handler to restore Windows Taskbar & capture panics into %APPDATA%\NotDynamicIsland\crash.log
     std::panic::set_hook(Box::new(|info| {
@@ -7282,6 +7340,8 @@ fn main() {
     screenshot_watcher.start(hwnd);
 
     let weather_manager = WeatherManager::new(hwnd);
+    let update_manager = UpdateManager::new(hwnd);
+    update_manager.check_on_startup_if_due();
     let assistant_manager = AssistantManager::new();
 
     let dock_config = system::dock::DockConfig::load();
@@ -7340,6 +7400,7 @@ fn main() {
             _network_listener: Some(network_listener),
             _screenshot_watcher: Some(screenshot_watcher),
             weather_manager: Some(weather_manager),
+            update_manager,
             assistant_manager,
             display_manager,
             ui_scale_pref,

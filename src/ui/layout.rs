@@ -69,6 +69,7 @@ pub enum ClickAction {
     AssistantCopyResponse,
     ActivateApp { app_name: String },
     OpenLatestScreenshotMarkup,
+    InstallAvailableUpdate,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -4528,7 +4529,9 @@ fn wrap_lyric_line<'a>(
 
         // Register clickable banner target: open screenshot markup editor for Snipping Tool,
         // or activate and bring regular application windows to foreground.
-        let action = if is_screenshot_app(app_name) {
+        let action = if app_name == "Update" {
+            ClickAction::InstallAvailableUpdate
+        } else if is_screenshot_app(app_name) {
             ClickAction::OpenLatestScreenshotMarkup
         } else {
             ClickAction::ActivateApp {
@@ -5228,7 +5231,9 @@ fn wrap_lyric_line<'a>(
                 );
 
                 if p > 0.4 && !sub.is_dismissing {
-                    let action = if is_screenshot_app(app_name) {
+                    let action = if app_name == "Update" {
+                        ClickAction::InstallAvailableUpdate
+                    } else if is_screenshot_app(app_name) {
                         ClickAction::OpenLatestScreenshotMarkup
                     } else {
                         ClickAction::ActivateApp {
@@ -6573,6 +6578,23 @@ mod tests {
             assert!(
                 lm_wa.click_targets.iter().any(|(_, a)| matches!(a, ClickAction::ActivateApp { app_name } if app_name == "WhatsApp")),
                 "WhatsApp notification must be clickable"
+            );
+
+            // Update banner must register InstallAvailableUpdate instead of ActivateApp
+            state.mode = IslandMode::Notification(NotificationKind::Banner {
+                app_name: "Update".to_string(),
+                title: "Update Available".to_string(),
+                message: "v3.1 is ready".to_string(),
+            });
+            let mut lm_upd = LayoutManager::new();
+            lm_upd.render(&mut buf, &tr, &springs, &state, &lyrics, None, None);
+            assert!(
+                lm_upd.click_targets.iter().any(|(_, a)| *a == ClickAction::InstallAvailableUpdate),
+                "Update banner must trigger InstallAvailableUpdate"
+            );
+            assert!(
+                !lm_upd.click_targets.iter().any(|(_, a)| matches!(a, ClickAction::ActivateApp { .. })),
+                "Update banner must not trigger generic ActivateApp"
             );
         }
 
