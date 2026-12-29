@@ -10,6 +10,7 @@ use crate::system::privacy::PrivacyStatus;
 use crate::system::shelf::FileShelf;
 use crate::system::timer::FocusTimer;
 use crate::system::todo::TodoList;
+use crate::system::updater::UpdateCardState;
 use crate::system::weather::WeatherInfo;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -105,6 +106,7 @@ pub enum IslandMode {
     Expanded(ExpandedPage),               // music.png / shelf.png / to-do.png
     Lyrics,                               // lyrics.png: side-by-side player & synced lyrics
     Notification(NotificationKind),       // charging.png / headphones.png / volume / capslock / banner
+    Update(UpdateCardState),              // in-island Liquid Glass updater card with live progress
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -191,6 +193,7 @@ pub struct IslandState {
     pub resting_lyric_target_w: f32,
     pub resting_lyric_last_shrink: Option<Instant>,
     pub resting_lyric_fade: Spring,
+    pub update_progress_spring: Spring,
     pub pending_shelf_drag: Option<(usize, f32, f32)>,
     pub is_external_drag_over: bool,
     pub shelf_drop_hover_spring: Spring,
@@ -227,6 +230,7 @@ impl IslandState {
         let sub_notif_spring = Spring::new(0.0, 320.0, 24.0, 1.0);
         let dock_pos = Spring::new(0.0, 260.0, 24.0, 1.0);
         let resting_lyric_fade = Spring::new(1.0, 320.0, 26.0, 1.0);
+        let update_progress_spring = Spring::new(0.0, 260.0, 26.0, 1.0);
         let shelf_drop_hover_spring = Spring::new(0.0, 380.0, 26.0, 1.0);
         let shelf_drop_flash_spring = Spring::new(0.0, 240.0, 20.0, 1.0);
         let shelf_drag_out_spring = Spring::new(0.0, 360.0, 26.0, 1.0);
@@ -278,6 +282,7 @@ impl IslandState {
             resting_lyric_target_w: 256.0,
             resting_lyric_last_shrink: None,
             resting_lyric_fade,
+            update_progress_spring,
             pending_shelf_drag: None,
             is_external_drag_over: false,
             shelf_drop_hover_spring,
@@ -659,7 +664,10 @@ impl IslandState {
 
     pub fn show_notification(&mut self, notif: NotificationKind, duration_ms: u64) {
         let is_user_interacting = self.is_hovered
-            || matches!(self.mode, IslandMode::Expanded(_) | IslandMode::Lyrics);
+            || matches!(
+                self.mode,
+                IslandMode::Expanded(_) | IslandMode::Lyrics | IslandMode::Update(_)
+            );
 
         if is_user_interacting {
             // When user is interacting with the expanded island, float notification underneath as an animated pill!
@@ -683,6 +691,49 @@ impl IslandState {
         if let Some(sub) = &mut self.sub_notification {
             sub.is_dismissing = true;
             self.sub_notif_spring.set_target(0.0);
+        }
+    }
+
+    pub fn show_update_card(&mut self, card: UpdateCardState) {
+        self.timeout_at = None;
+        self.unhover_deadline = None;
+        self.dismiss_sub_notification();
+
+        match &card {
+            UpdateCardState::Available { .. } => {
+                self.update_progress_spring.snap_to(0.0);
+            }
+            UpdateCardState::Downloading { percent, .. } => {
+                let t = (*percent as f32 / 100.0).clamp(0.0, 1.0);
+                if matches!(self.mode, IslandMode::Update(UpdateCardState::Downloading { .. })) {
+                    self.update_progress_spring.set_target(t);
+                } else {
+                    self.update_progress_spring.snap_to(t);
+                }
+            }
+            UpdateCardState::Verifying { .. } | UpdateCardState::Installing { .. } => {
+                self.update_progress_spring.set_target(1.0);
+            }
+            UpdateCardState::Failed { .. } => {}
+        }
+
+        if !matches!(self.mode, IslandMode::Update(_) | IslandMode::Notification(_)) {
+            self.previous_mode = self.mode.clone();
+        }
+        self.mode = IslandMode::Update(card);
+    }
+
+    pub fn dismiss_update_card(&mut self) {
+        if !matches!(self.mode, IslandMode::Update(_)) {
+            return;
+        }
+        self.timeout_at = None;
+        self.unhover_deadline = None;
+        self.is_pinned_open = false;
+        if self.media_info.is_playing {
+            self.mode = IslandMode::Closed;
+        } else {
+            self.mode = IslandMode::Resting;
         }
     }
 
@@ -1124,5 +1175,58 @@ mod tests {
         // Resuming music during call restores Closed mode for resting lyrics
         s.update_media(playing);
         assert_eq!(s.mode, IslandMode::Closed);
+    }
+
+    #[test]
+    fn test_update_card_lifecycle_and_sub_notification_preservation() {
+        let mut s = IslandState::new();
+        s.mode = IslandMode::Resting;
+        s.is_hovered = true;
+
+        s.show_update_card(UpdateCardState::Available {
+            tag: "v3.0.2".to_string(),
+            title: "Liquid Glass Updater".to_string(),
+            size_bytes: Some(1_297_920),
+        });
+        assert!(matches!(
+            s.mode,
+            IslandMode::Update(UpdateCardState::Available { .. })
+        ));
+        assert_eq!(s.update_progress_spring.current, 0.0);
+
+        // Incoming notification must float as sub-pill without replacing the Update Card
+        s.show_notification(NotificationKind::Volume { level: 60, muted: false }, 2000);
+        assert!(matches!(
+            s.mode,
+            IslandMode::Update(UpdateCardState::Available { .. })
+        ));
+        assert!(s.sub_notification.is_some());
+
+        // Transitioning into Downloading snaps initial progress, subsequent updates animate via target
+        s.show_update_card(UpdateCardState::Downloading {
+            tag: "v3.0.2".to_string(),
+            downloaded_bytes: 256_000,
+            total_bytes: Some(1_000_000),
+            percent: 25,
+        });
+        assert!((s.update_progress_spring.current - 0.25).abs() < 1e-4);
+
+        s.show_update_card(UpdateCardState::Downloading {
+            tag: "v3.0.2".to_string(),
+            downloaded_bytes: 750_000,
+            total_bytes: Some(1_000_000),
+            percent: 75,
+        });
+        assert!((s.update_progress_spring.target - 0.75).abs() < 1e-4);
+
+        // Verifying sets target to 1.0
+        s.show_update_card(UpdateCardState::Verifying {
+            tag: "v3.0.2".to_string(),
+        });
+        assert!((s.update_progress_spring.target - 1.0).abs() < 1e-4);
+
+        // Dismissing while hovered collapses cleanly instead of jumping into Expanded
+        s.dismiss_update_card();
+        assert_eq!(s.mode, IslandMode::Resting);
     }
 }

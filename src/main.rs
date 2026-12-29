@@ -32,6 +32,7 @@ use system::{
     WM_APP_VOLUME_CHANGED, WM_APP_WEATHER_UPDATED,
 };
 use system::dock::WM_APP_DOCK_SHELL_SYNC;
+use system::updater::{UpdateCardState, UpdateUiEvent};
 use ui::{ClickAction, ClipboardKind, ExpandedPage, IslandMode, IslandState, LayoutManager, Rect};
 use window::{
     BackdropClipShape, GpuWindowMode, Win32LayeredWindow, CANVAS_H, CANVAS_W, TIMER_ANIMATION_ID,
@@ -2343,7 +2344,18 @@ fn execute_island_menu_command(hwnd: HWND, cmd_id: u32) {
         if let Some(app) = lock.as_mut() {
             match cmd_id {
                 1000 => {
-                    if matches!(app.island_state.mode, IslandMode::Expanded(_) | IslandMode::Lyrics) {
+                    if matches!(
+                        app.island_state.mode,
+                        IslandMode::Update(
+                            UpdateCardState::Downloading { .. }
+                                | UpdateCardState::Verifying { .. }
+                                | UpdateCardState::Installing { .. }
+                        )
+                    ) {
+                        // Keep active update progress card visible
+                    } else if matches!(app.island_state.mode, IslandMode::Update(_)) {
+                        app.island_state.dismiss_update_card();
+                    } else if matches!(app.island_state.mode, IslandMode::Expanded(_) | IslandMode::Lyrics) {
                         app.island_state.mode = IslandMode::Closed;
                     } else {
                         app.island_state.mode = IslandMode::Expanded(app.island_state.active_page);
@@ -3731,6 +3743,7 @@ fn tick_animation_frame_impl(hwnd: HWND, try_only: bool) {
             let is_shelf_drop_flash_moving = app.island_state.shelf_drop_flash_spring.update(dt);
             let is_shelf_drag_out_moving = app.island_state.shelf_drag_out_spring.update(dt);
             let is_resting_lyric_fading = app.island_state.resting_lyric_fade.update(dt);
+            let is_update_progress_moving = app.island_state.update_progress_spring.update(dt);
 
             // Compute target geometry anchored at top bezel (y = 0)
             let (tx, ty, tw, th, tr) = app
@@ -3910,7 +3923,8 @@ fn tick_animation_frame_impl(hwnd: HWND, try_only: bool) {
                 || is_shelf_drop_hover_moving
                 || is_shelf_drop_flash_moving
                 || is_shelf_drag_out_moving
-                || is_resting_lyric_fading;
+                || is_resting_lyric_fading
+                || is_update_progress_moving;
 
             let is_kinetic = is_animating_kinetics
                 || app.island_state.is_dragging_slider
@@ -5401,7 +5415,7 @@ pub unsafe extern "system" fn window_proc(
             let cy = (((lparam.0 >> 16) & 0xFFFF) as i16 as f32) / s;
             let mut app_to_activate: Option<String> = None;
             let mut open_screenshot_markup: Option<Option<std::path::PathBuf>> = None;
-            let mut updater_for_click: Option<UpdateManager> = None;
+            let mut updater_for_confirm: Option<UpdateManager> = None;
 
             if let Ok(mut lock) = APP.lock() {
                 if let Some(app) = lock.as_mut() {
@@ -5819,11 +5833,22 @@ pub unsafe extern "system" fn window_proc(
                             open_screenshot_markup = Some(shelf_hint);
                         }
                         Some(ClickAction::InstallAvailableUpdate) => {
-                            app.island_state.dismiss_sub_notification();
-                            if matches!(app.island_state.mode, IslandMode::Notification(_)) {
-                                app.island_state.restore_previous_mode();
+                            if let Some(card) = app.update_manager.current_available_card() {
+                                app.island_state.show_update_card(card);
+                                wake_animation(hwnd, app);
+                            } else {
+                                app.island_state.dismiss_sub_notification();
+                                if matches!(app.island_state.mode, IslandMode::Notification(_)) {
+                                    app.island_state.restore_previous_mode();
+                                }
+                                wake_animation(hwnd, app);
                             }
-                            updater_for_click = Some(app.update_manager.clone());
+                        }
+                        Some(ClickAction::ConfirmInstallUpdate) => {
+                            updater_for_confirm = Some(app.update_manager.clone());
+                        }
+                        Some(ClickAction::DismissUpdateCard) => {
+                            app.island_state.dismiss_update_card();
                             wake_animation(hwnd, app);
                         }
                         None => {
@@ -5861,8 +5886,8 @@ pub unsafe extern "system" fn window_proc(
                 system::snip::open_latest_screenshot_markup_async(shelf_hint);
             }
 
-            if let Some(updater) = updater_for_click {
-                updater.trigger_from_banner_click();
+            if let Some(updater) = updater_for_confirm {
+                updater.confirm_install_from_card();
             }
 
             LRESULT(0)
@@ -6355,6 +6380,16 @@ pub unsafe extern "system" fn window_proc(
                         app.island_state.assistant.is_input_active = false;
                         app.island_state.restore_previous_mode();
                         wake_animation(hwnd, app);
+                    } else if vk == 0x1B
+                        && matches!(
+                            app.island_state.mode,
+                            IslandMode::Update(
+                                UpdateCardState::Available { .. } | UpdateCardState::Failed { .. }
+                            )
+                        )
+                    {
+                        app.island_state.dismiss_update_card();
+                        wake_animation(hwnd, app);
                     }
                 }
             }
@@ -6375,6 +6410,9 @@ pub unsafe extern "system" fn window_proc(
             }
             if let Ok(mut lock) = APP.lock() {
                 if let Some(app) = lock.as_mut() {
+                    if matches!(app.island_state.mode, IslandMode::Update(_)) {
+                        return LRESULT(0);
+                    }
                     let s = app.dpi_scale;
                     let cur_x = app.springs.x.current;
                     let cur_y = app.springs.y.current;
@@ -6541,6 +6579,9 @@ pub unsafe extern "system" fn window_proc(
             let delta = ((wparam.0 >> 16) & 0xFFFF) as i16;
             if let Ok(mut lock) = APP.lock() {
                 if let Some(app) = lock.as_mut() {
+                    if matches!(app.island_state.mode, IslandMode::Update(_)) {
+                        return LRESULT(0);
+                    }
                     app.island_state.wheel_accum += delta as i32;
                     if app.island_state.wheel_accum >= 80 {
                         app.island_state.wheel_accum = 0;
@@ -7153,16 +7194,23 @@ pub unsafe extern "system" fn window_proc(
         WM_APP_UPDATE_STATUS => {
             if let Ok(mut lock) = APP.lock() {
                 if let Some(app) = lock.as_mut() {
-                    if let Some(ev) = app.update_manager.take_pending_banner() {
-                        app.island_state.show_notification(
-                            ui::NotificationKind::Banner {
-                                app_name: "Update".to_string(),
-                                title: ev.title,
-                                message: ev.message,
-                            },
-                            ev.duration_ms,
-                        );
-                        wake_animation(hwnd, app);
+                    match app.update_manager.take_pending_event() {
+                        Some(UpdateUiEvent::Banner(ev)) => {
+                            app.island_state.show_notification(
+                                ui::NotificationKind::Banner {
+                                    app_name: "Update".to_string(),
+                                    title: ev.title,
+                                    message: ev.message,
+                                },
+                                ev.duration_ms,
+                            );
+                            wake_animation(hwnd, app);
+                        }
+                        Some(UpdateUiEvent::Card(card)) => {
+                            app.island_state.show_update_card(card);
+                            wake_animation(hwnd, app);
+                        }
+                        None => {}
                     }
                 }
             }
@@ -8188,6 +8236,11 @@ mod tests {
             IslandMode::Expanded(ExpandedPage::Shelf),
             IslandMode::Expanded(ExpandedPage::Assistant),
             IslandMode::Notification(ui::NotificationKind::Volume { level: 50, muted: false }),
+            IslandMode::Update(UpdateCardState::Available {
+                tag: "v3.0.2".to_string(),
+                title: "UI Polish".to_string(),
+                size_bytes: Some(1_297_920),
+            }),
         ];
         for mode in &no_wave_modes {
             assert!(!mode_shows_live_audio_wave(mode, true));

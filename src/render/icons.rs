@@ -396,7 +396,27 @@ pub fn draw_battery_circle_ring(
     draw_battery_circle_ring_adaptive(buf, cx, cy, radius, percent, is_charging, is_energy_saver, opacity, false);
 }
 
+/// Renders an adaptive Circular Download Progress Ring with a downward arrow inside.
+pub fn draw_download_circle_ring_adaptive(
+    buf: &mut PixelBuffer,
+    cx: f32,
+    cy: f32,
+    radius: f32,
+    progress: f32,
+    ring_bg: Color,
+    ring_fg: Color,
+    arrow_color: Color,
+) {
+    let thickness = 2.5;
+    let clamp_prog = progress.clamp(0.04, 1.0);
+    super::primitives::draw_ring_meter(buf, cx, cy, radius, thickness, clamp_prog, ring_bg, ring_fg);
+
+    // Downward download arrow inside the ring
+    draw_download_arrow(buf, cx, cy, radius * 0.72, arrow_color);
+}
+
 /// Renders the Circular Download Progress Ring with an elegant downward arrow inside
+#[allow(dead_code)]
 pub fn draw_download_circle_ring(
     buf: &mut PixelBuffer,
     cx: f32,
@@ -405,16 +425,34 @@ pub fn draw_download_circle_ring(
     progress: f32,
     opacity: f32,
 ) {
-    let thickness = 2.5;
-    let clamp_prog = progress.clamp(0.04, 1.0);
     let bg_color = Color::rgba(255, 255, 255, 0.15 * opacity);
     // Vibrant electric sky blue
     let fg_color = Color::rgba(56, 189, 248, 0.98 * opacity);
+    let arrow_color = Color::rgba(255, 255, 255, 0.95 * opacity);
+    draw_download_circle_ring_adaptive(buf, cx, cy, radius, progress, bg_color, fg_color, arrow_color);
+}
 
-    super::primitives::draw_ring_meter(buf, cx, cy, radius, thickness, clamp_prog, bg_color, fg_color);
+/// Renders a crisp anti-aliased checkmark icon centered at `(cx, cy)`.
+pub fn draw_checkmark_icon(buf: &mut PixelBuffer, cx: f32, cy: f32, size: f32, color: Color) {
+    let p0 = (cx - size * 0.36, cy + size * 0.02);
+    let p1 = (cx - size * 0.08, cy + size * 0.30);
+    let p2 = (cx + size * 0.40, cy - size * 0.28);
 
-    // Downward download arrow inside the ring
-    draw_download_arrow(buf, cx, cy, radius * 0.75, Color::rgba(255, 255, 255, 0.95 * opacity));
+    let seg1_steps = 6;
+    for i in 0..=seg1_steps {
+        let t = i as f32 / seg1_steps as f32;
+        let px = p0.0 + (p1.0 - p0.0) * t;
+        let py = p0.1 + (p1.1 - p0.1) * t;
+        draw_circle(buf, px, py, 1.05, color);
+    }
+
+    let seg2_steps = 10;
+    for i in 0..=seg2_steps {
+        let t = i as f32 / seg2_steps as f32;
+        let px = p1.0 + (p2.0 - p1.0) * t;
+        let py = p1.1 + (p2.1 - p1.1) * t;
+        draw_circle(buf, px, py, 1.05, color);
+    }
 }
 
 /// Renders a sharp, elegant downward arrow inside the download circle

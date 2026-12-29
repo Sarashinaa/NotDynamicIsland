@@ -3,12 +3,14 @@
 
 use crate::physics::SpringRect;
 use crate::render::{
-    draw_battery_circle_ring_adaptive, draw_bell_icon, draw_camera_icon, draw_circle, draw_clipboard_icon, draw_close_button,
+    draw_battery_circle_ring_adaptive, draw_bell_icon, draw_camera_icon, draw_checkmark_icon,
+    draw_circle, draw_clipboard_icon, draw_close_button,
+    draw_download_circle_ring_adaptive,
     draw_eyedropper_icon, draw_file_icon, draw_gemini_sparkle, draw_headphones_badge, draw_location_pin, draw_lyrics_button_ex,
     draw_microphone_icon, draw_monochrome_sound_wave_ex,
     draw_nav_arrow_button_ex, draw_next_icon,
     draw_pause_icon, draw_play_icon, draw_prev_icon,
-    draw_progress_bar, draw_refresh_icon, draw_romaji_button_ex,
+    draw_progress_bar, draw_refresh_icon, draw_ring_meter, draw_romaji_button_ex,
     draw_rounded_rect, draw_rounded_rect_stroke,
     draw_seek_backward_button_ex, draw_seek_forward_button_ex, draw_send_arrow,
     draw_snip_icon, draw_speaker_icon, draw_sun_icon, draw_theme_toggle_animated, draw_timer_icon,
@@ -20,6 +22,7 @@ use crate::render::{
     BackdropBlur, Color, PixelBuffer, TextRenderer,
 };
 use crate::system::lyrics::SyncedLyrics;
+use crate::system::updater::{format_bytes_human, UpdateCardState, CURRENT_VERSION};
 use crate::ui::state::{ClipboardKind, ExpandedPage, IslandMode, IslandShape, IslandState, NotificationKind};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -70,6 +73,8 @@ pub enum ClickAction {
     ActivateApp { app_name: String },
     OpenLatestScreenshotMarkup,
     InstallAvailableUpdate,
+    ConfirmInstallUpdate,
+    DismissUpdateCard,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -625,6 +630,7 @@ impl LayoutManager {
             IslandMode::Notification(NotificationKind::PrivacyAlert { .. }) => (340.0, 48.0, 22.0),
             IslandMode::Notification(NotificationKind::TimerCompleted { .. }) => (340.0, 48.0, 22.0),
             IslandMode::Notification(NotificationKind::ClipboardCopied { .. }) => (340.0, 48.0, 22.0),
+            IslandMode::Update(_) => (432.0, 124.0, 24.0),
         };
 
         let x = (canvas_w - w) * 0.5;
@@ -839,6 +845,21 @@ impl LayoutManager {
             }
             IslandMode::Notification(NotificationKind::ClipboardCopied { preview, item_count, kind }) => {
                 self.render_clipboard_copied(buf, text_renderer, cur_x, cur_y, cur_w, cur_h, preview, *item_count, *kind, opacity, is_light);
+            }
+            IslandMode::Update(card) => {
+                self.render_update_card(
+                    buf,
+                    text_renderer,
+                    cur_x,
+                    cur_y,
+                    cur_w,
+                    cur_h,
+                    card,
+                    state.update_progress_spring.current,
+                    opacity,
+                    cursor_pos,
+                    is_light,
+                );
             }
         }
 
@@ -4613,6 +4634,661 @@ fn wrap_lyric_line<'a>(
         );
     }
 
+    /// Liquid Glass in-Island Updater Card (Available / Downloading / Verifying / Installing / Failed)
+    #[allow(clippy::too_many_arguments)]
+    fn render_update_card(
+        &mut self,
+        buf: &mut PixelBuffer,
+        text_renderer: &TextRenderer,
+        x: f32,
+        y: f32,
+        w: f32,
+        _h: f32,
+        card: &UpdateCardState,
+        smooth_progress: f32,
+        opacity: f32,
+        cursor_pos: Option<(f32, f32)>,
+        is_light: bool,
+    ) {
+        let palette = SemanticPalette::new(is_light, opacity);
+        let (accent_blue, accent_blue_hover, accent_emerald, accent_red, red_tint, badge_soft_bg) =
+            if is_light {
+                (
+                    Color::rgba(2, 132, 199, 0.98 * opacity),
+                    Color::rgba(3, 105, 161, 0.98 * opacity),
+                    Color::rgba(22, 163, 74, 0.98 * opacity),
+                    Color::rgba(220, 38, 38, 0.96 * opacity),
+                    Color::rgba(220, 38, 38, 0.14 * opacity),
+                    Color::rgba(2, 132, 199, 0.10 * opacity),
+                )
+            } else {
+                (
+                    Color::rgba(14, 165, 233, 0.98 * opacity),
+                    Color::rgba(56, 189, 248, 0.98 * opacity),
+                    Color::rgba(34, 197, 94, 0.98 * opacity),
+                    Color::rgba(248, 113, 113, 0.98 * opacity),
+                    Color::rgba(248, 113, 113, 0.18 * opacity),
+                    Color::rgba(56, 189, 248, 0.12 * opacity),
+                )
+            };
+
+        let badge_cx = x + 38.0;
+        let badge_cy = y + 42.0;
+        let badge_r = 17.5;
+        let content_x = x + 68.0;
+        let right_edge = x + w - 18.0;
+        let content_w = (right_edge - content_x).max(80.0);
+
+        match card {
+            UpdateCardState::Available { tag, title, .. } => {
+                draw_circle(buf, badge_cx, badge_cy, badge_r, badge_soft_bg);
+                draw_download_circle_ring_adaptive(
+                    buf,
+                    badge_cx,
+                    badge_cy,
+                    badge_r,
+                    1.0,
+                    palette.track_bg,
+                    accent_blue,
+                    accent_blue,
+                );
+
+                let ver_label = format!("v{} \u{2192} {}", CURRENT_VERSION, tag);
+                let (tw, _) = text_renderer.measure_text(&ver_label, 9.5, true);
+                let pill_w = (tw + 14.0).min(156.0);
+                let pill_h = 18.0;
+                let pill_x = right_edge - pill_w;
+                let pill_y = y + 21.0;
+                draw_rounded_rect(buf, pill_x, pill_y, pill_w, pill_h, 9.0, palette.btn_bg);
+                draw_rounded_rect_stroke(
+                    buf,
+                    pill_x,
+                    pill_y,
+                    pill_w,
+                    pill_h,
+                    9.0,
+                    1.0,
+                    palette.card_stroke,
+                );
+                let max_ver_w = (pill_w - 10.0).max(20.0);
+                let ver_draw_w = tw.min(max_ver_w);
+                text_renderer.draw_text_truncated(
+                    buf,
+                    &ver_label,
+                    pill_x + (pill_w - ver_draw_w) * 0.5,
+                    pill_y + 12.5,
+                    9.5,
+                    max_ver_w,
+                    palette.primary_fg,
+                    true,
+                );
+
+                let title_max_w = (pill_x - content_x - 8.0).max(80.0);
+                text_renderer.draw_text_truncated(
+                    buf,
+                    "Update Available",
+                    content_x,
+                    y + 35.0,
+                    13.0,
+                    title_max_w,
+                    palette.primary_fg,
+                    true,
+                );
+                text_renderer.draw_text_truncated(
+                    buf,
+                    title,
+                    content_x,
+                    y + 55.0,
+                    10.5,
+                    content_w,
+                    palette.secondary_fg,
+                    false,
+                );
+            }
+            UpdateCardState::Downloading {
+                tag,
+                downloaded_bytes,
+                total_bytes,
+                percent,
+            } => {
+                let ring_prog = smooth_progress
+                    .max((*percent as f32 / 100.0).min(0.04))
+                    .clamp(0.04, 1.0);
+                draw_circle(buf, badge_cx, badge_cy, badge_r, badge_soft_bg);
+                draw_download_circle_ring_adaptive(
+                    buf,
+                    badge_cx,
+                    badge_cy,
+                    badge_r,
+                    ring_prog,
+                    palette.track_bg,
+                    accent_blue,
+                    palette.primary_fg,
+                );
+
+                let pct_str = format!("{}%", percent);
+                let (pw, _) = text_renderer.measure_text(&pct_str, 12.5, true);
+                text_renderer.draw_text(
+                    buf,
+                    &pct_str,
+                    right_edge - pw,
+                    y + 35.0,
+                    12.5,
+                    accent_blue,
+                    true,
+                );
+
+                let heading = format!("Downloading {}...", tag);
+                let title_max_w = (right_edge - pw - content_x - 8.0).max(80.0);
+                text_renderer.draw_text_truncated(
+                    buf,
+                    &heading,
+                    content_x,
+                    y + 35.0,
+                    13.0,
+                    title_max_w,
+                    palette.primary_fg,
+                    true,
+                );
+
+                let subtitle = if let Some(tot) = total_bytes {
+                    format!(
+                        "{} of {} \u{00B7} GitHub Releases",
+                        format_bytes_human(*downloaded_bytes),
+                        format_bytes_human(*tot)
+                    )
+                } else {
+                    format!(
+                        "{} downloaded \u{00B7} GitHub Releases",
+                        format_bytes_human(*downloaded_bytes)
+                    )
+                };
+                text_renderer.draw_text_truncated(
+                    buf,
+                    &subtitle,
+                    content_x,
+                    y + 55.0,
+                    10.5,
+                    content_w,
+                    palette.secondary_fg,
+                    false,
+                );
+            }
+            UpdateCardState::Verifying { tag } => {
+                draw_circle(buf, badge_cx, badge_cy, badge_r, badge_soft_bg);
+                draw_ring_meter(
+                    buf,
+                    badge_cx,
+                    badge_cy,
+                    badge_r,
+                    2.5,
+                    1.0,
+                    palette.track_bg,
+                    accent_blue,
+                );
+                draw_checkmark_icon(buf, badge_cx, badge_cy, 13.0, accent_blue);
+
+                let (pw, _) = text_renderer.measure_text("100%", 12.5, true);
+                text_renderer.draw_text(
+                    buf,
+                    "100%",
+                    right_edge - pw,
+                    y + 35.0,
+                    12.5,
+                    accent_blue,
+                    true,
+                );
+
+                let heading = format!("Verifying {}...", tag);
+                let title_max_w = (right_edge - pw - content_x - 8.0).max(80.0);
+                text_renderer.draw_text_truncated(
+                    buf,
+                    &heading,
+                    content_x,
+                    y + 35.0,
+                    13.0,
+                    title_max_w,
+                    palette.primary_fg,
+                    true,
+                );
+                text_renderer.draw_text_truncated(
+                    buf,
+                    "Checking SHA-256 checksum & PE signature...",
+                    content_x,
+                    y + 55.0,
+                    10.5,
+                    content_w,
+                    palette.secondary_fg,
+                    false,
+                );
+            }
+            UpdateCardState::Installing { tag } => {
+                let emerald_soft = if is_light {
+                    Color::rgba(22, 163, 74, 0.11 * opacity)
+                } else {
+                    Color::rgba(34, 197, 94, 0.14 * opacity)
+                };
+                draw_circle(buf, badge_cx, badge_cy, badge_r, emerald_soft);
+                draw_ring_meter(
+                    buf,
+                    badge_cx,
+                    badge_cy,
+                    badge_r,
+                    2.5,
+                    1.0,
+                    palette.track_bg,
+                    accent_emerald,
+                );
+                draw_checkmark_icon(buf, badge_cx, badge_cy, 13.0, accent_emerald);
+
+                let (rw, _) = text_renderer.measure_text("Ready", 12.0, true);
+                text_renderer.draw_text(
+                    buf,
+                    "Ready",
+                    right_edge - rw,
+                    y + 35.0,
+                    12.0,
+                    accent_emerald,
+                    true,
+                );
+
+                let heading = format!("Installing {}...", tag);
+                let title_max_w = (right_edge - rw - content_x - 8.0).max(80.0);
+                text_renderer.draw_text_truncated(
+                    buf,
+                    &heading,
+                    content_x,
+                    y + 35.0,
+                    13.0,
+                    title_max_w,
+                    palette.primary_fg,
+                    true,
+                );
+                text_renderer.draw_text_truncated(
+                    buf,
+                    "Swapping binary atomically & restarting...",
+                    content_x,
+                    y + 55.0,
+                    10.5,
+                    content_w,
+                    palette.secondary_fg,
+                    false,
+                );
+            }
+            UpdateCardState::Failed { tag, error } => {
+                draw_circle(buf, badge_cx, badge_cy, badge_r, red_tint);
+                draw_ring_meter(
+                    buf,
+                    badge_cx,
+                    badge_cy,
+                    badge_r,
+                    2.0,
+                    1.0,
+                    Color::rgba(0, 0, 0, 0.0),
+                    accent_red,
+                );
+                let (ew, _) = text_renderer.measure_text("!", 15.0, true);
+                text_renderer.draw_text(
+                    buf,
+                    "!",
+                    badge_cx - ew * 0.5,
+                    badge_cy + 5.5,
+                    15.0,
+                    accent_red,
+                    true,
+                );
+
+                let (tw, _) = text_renderer.measure_text(tag, 9.5, true);
+                let pill_w = (tw + 14.0).clamp(44.0, 96.0);
+                let pill_h = 18.0;
+                let pill_x = right_edge - pill_w;
+                let pill_y = y + 21.0;
+                draw_rounded_rect(buf, pill_x, pill_y, pill_w, pill_h, 9.0, red_tint);
+                let max_tag_w = (pill_w - 10.0).max(20.0);
+                let tag_draw_w = tw.min(max_tag_w);
+                text_renderer.draw_text_truncated(
+                    buf,
+                    tag,
+                    pill_x + (pill_w - tag_draw_w) * 0.5,
+                    pill_y + 12.5,
+                    9.5,
+                    max_tag_w,
+                    accent_red,
+                    true,
+                );
+
+                let title_max_w = (pill_x - content_x - 8.0).max(80.0);
+                text_renderer.draw_text_truncated(
+                    buf,
+                    "Update Failed",
+                    content_x,
+                    y + 35.0,
+                    13.0,
+                    title_max_w,
+                    accent_red,
+                    true,
+                );
+                text_renderer.draw_text_truncated(
+                    buf,
+                    error,
+                    content_x,
+                    y + 55.0,
+                    10.5,
+                    content_w,
+                    palette.secondary_fg,
+                    false,
+                );
+            }
+        }
+
+        // Hairline divider
+        draw_rounded_rect(
+            buf,
+            x + 18.0,
+            y + 68.0,
+            w - 36.0,
+            1.0,
+            0.5,
+            palette.divider_col,
+        );
+
+        let btn_spec_stroke = Color::rgba(255, 255, 255, 0.22 * opacity);
+        let white_btn_fg = Color::rgba(255, 255, 255, 0.98 * opacity);
+
+        match card {
+            UpdateCardState::Available { size_bytes, .. } => {
+                let meta_text = if let Some(sz) = size_bytes {
+                    format!("{} \u{00B7} SHA-256 verified", format_bytes_human(*sz))
+                } else {
+                    "SHA-256 verified".to_string()
+                };
+                text_renderer.draw_text_truncated(
+                    buf,
+                    &meta_text,
+                    x + 18.0,
+                    y + 95.5,
+                    9.5,
+                    172.0,
+                    palette.muted_fg,
+                    false,
+                );
+
+                let primary_rect = Rect {
+                    x: right_edge - 136.0,
+                    y: y + 78.0,
+                    w: 136.0,
+                    h: 28.0,
+                };
+                let later_rect = Rect {
+                    x: primary_rect.x - 8.0 - 68.0,
+                    y: y + 78.0,
+                    w: 68.0,
+                    h: 28.0,
+                };
+
+                let later_hover = cursor_pos
+                    .map(|(px, py)| later_rect.contains(px, py))
+                    .unwrap_or(false);
+                let later_bg = if later_hover {
+                    palette.btn_hover_bg
+                } else {
+                    palette.btn_bg
+                };
+                draw_rounded_rect(
+                    buf,
+                    later_rect.x,
+                    later_rect.y,
+                    later_rect.w,
+                    later_rect.h,
+                    14.0,
+                    later_bg,
+                );
+                draw_rounded_rect_stroke(
+                    buf,
+                    later_rect.x,
+                    later_rect.y,
+                    later_rect.w,
+                    later_rect.h,
+                    14.0,
+                    1.0,
+                    palette.card_stroke,
+                );
+                let (lw, _) = text_renderer.measure_text("Later", 10.5, true);
+                text_renderer.draw_text(
+                    buf,
+                    "Later",
+                    later_rect.x + (later_rect.w - lw) * 0.5,
+                    later_rect.y + 18.0,
+                    10.5,
+                    palette.primary_fg,
+                    true,
+                );
+
+                let primary_hover = cursor_pos
+                    .map(|(px, py)| primary_rect.contains(px, py))
+                    .unwrap_or(false);
+                let primary_bg = if primary_hover {
+                    accent_blue_hover
+                } else {
+                    accent_blue
+                };
+                draw_rounded_rect(
+                    buf,
+                    primary_rect.x,
+                    primary_rect.y,
+                    primary_rect.w,
+                    primary_rect.h,
+                    14.0,
+                    primary_bg,
+                );
+                draw_rounded_rect_stroke(
+                    buf,
+                    primary_rect.x,
+                    primary_rect.y,
+                    primary_rect.w,
+                    primary_rect.h,
+                    14.0,
+                    1.0,
+                    btn_spec_stroke,
+                );
+                let (pw, _) = text_renderer.measure_text("Update & Restart", 10.5, true);
+                text_renderer.draw_text(
+                    buf,
+                    "Update & Restart",
+                    primary_rect.x + (primary_rect.w - pw) * 0.5,
+                    primary_rect.y + 18.0,
+                    10.5,
+                    white_btn_fg,
+                    true,
+                );
+
+                if w > 340.0 {
+                    self.click_targets
+                        .push((later_rect, ClickAction::DismissUpdateCard));
+                    self.click_targets
+                        .push((primary_rect, ClickAction::ConfirmInstallUpdate));
+                }
+            }
+            UpdateCardState::Downloading { percent, .. } => {
+                let bar_prog = (*percent as f32 / 100.0)
+                    .max(smooth_progress)
+                    .clamp(0.02, 1.0);
+                draw_progress_bar(
+                    buf,
+                    x + 18.0,
+                    y + 79.0,
+                    w - 36.0,
+                    8.0,
+                    bar_prog,
+                    palette.track_bg,
+                    accent_blue,
+                );
+                text_renderer.draw_text_truncated(
+                    buf,
+                    "NotDynamicIsland will restart automatically when ready",
+                    x + 18.0,
+                    y + 105.0,
+                    9.5,
+                    w - 36.0,
+                    palette.muted_fg,
+                    false,
+                );
+            }
+            UpdateCardState::Verifying { .. } => {
+                draw_progress_bar(
+                    buf,
+                    x + 18.0,
+                    y + 79.0,
+                    w - 36.0,
+                    8.0,
+                    1.0,
+                    palette.track_bg,
+                    accent_blue,
+                );
+                text_renderer.draw_text_truncated(
+                    buf,
+                    "Authenticating downloaded executable...",
+                    x + 18.0,
+                    y + 105.0,
+                    9.5,
+                    w - 36.0,
+                    palette.muted_fg,
+                    false,
+                );
+            }
+            UpdateCardState::Installing { .. } => {
+                draw_progress_bar(
+                    buf,
+                    x + 18.0,
+                    y + 79.0,
+                    w - 36.0,
+                    8.0,
+                    1.0,
+                    palette.track_bg,
+                    accent_emerald,
+                );
+                text_renderer.draw_text_truncated(
+                    buf,
+                    "Launching updated version...",
+                    x + 18.0,
+                    y + 105.0,
+                    9.5,
+                    w - 36.0,
+                    palette.muted_fg,
+                    false,
+                );
+            }
+            UpdateCardState::Failed { .. } => {
+                text_renderer.draw_text_truncated(
+                    buf,
+                    "Current version remains untouched",
+                    x + 18.0,
+                    y + 95.5,
+                    9.5,
+                    218.0,
+                    palette.muted_fg,
+                    false,
+                );
+
+                let retry_rect = Rect {
+                    x: right_edge - 84.0,
+                    y: y + 78.0,
+                    w: 84.0,
+                    h: 28.0,
+                };
+                let close_rect = Rect {
+                    x: retry_rect.x - 8.0 - 68.0,
+                    y: y + 78.0,
+                    w: 68.0,
+                    h: 28.0,
+                };
+
+                let close_hover = cursor_pos
+                    .map(|(px, py)| close_rect.contains(px, py))
+                    .unwrap_or(false);
+                let close_bg = if close_hover {
+                    palette.btn_hover_bg
+                } else {
+                    palette.btn_bg
+                };
+                draw_rounded_rect(
+                    buf,
+                    close_rect.x,
+                    close_rect.y,
+                    close_rect.w,
+                    close_rect.h,
+                    14.0,
+                    close_bg,
+                );
+                draw_rounded_rect_stroke(
+                    buf,
+                    close_rect.x,
+                    close_rect.y,
+                    close_rect.w,
+                    close_rect.h,
+                    14.0,
+                    1.0,
+                    palette.card_stroke,
+                );
+                let (cw, _) = text_renderer.measure_text("Close", 10.5, true);
+                text_renderer.draw_text(
+                    buf,
+                    "Close",
+                    close_rect.x + (close_rect.w - cw) * 0.5,
+                    close_rect.y + 18.0,
+                    10.5,
+                    palette.primary_fg,
+                    true,
+                );
+
+                let retry_hover = cursor_pos
+                    .map(|(px, py)| retry_rect.contains(px, py))
+                    .unwrap_or(false);
+                let retry_bg = if retry_hover {
+                    accent_blue_hover
+                } else {
+                    accent_blue
+                };
+                draw_rounded_rect(
+                    buf,
+                    retry_rect.x,
+                    retry_rect.y,
+                    retry_rect.w,
+                    retry_rect.h,
+                    14.0,
+                    retry_bg,
+                );
+                draw_rounded_rect_stroke(
+                    buf,
+                    retry_rect.x,
+                    retry_rect.y,
+                    retry_rect.w,
+                    retry_rect.h,
+                    14.0,
+                    1.0,
+                    btn_spec_stroke,
+                );
+                let (rw, _) = text_renderer.measure_text("Retry", 10.5, true);
+                text_renderer.draw_text(
+                    buf,
+                    "Retry",
+                    retry_rect.x + (retry_rect.w - rw) * 0.5,
+                    retry_rect.y + 18.0,
+                    10.5,
+                    white_btn_fg,
+                    true,
+                );
+
+                if w > 340.0 {
+                    self.click_targets
+                        .push((close_rect, ClickAction::DismissUpdateCard));
+                    self.click_targets
+                        .push((retry_rect, ClickAction::ConfirmInstallUpdate));
+                }
+            }
+        }
+    }
+
     /// Notification 2: Headphones Connected / Disconnected
     fn render_headphones(
         &self,
@@ -6800,5 +7476,267 @@ mod tests {
         assert!(slider_rect.x + slider_rect.w < prev_left);
         assert!(track_x >= slider_rect.x);
         assert!(track_x + track_w <= slider_rect.x + slider_rect.w);
+    }
+
+    #[test]
+    fn test_render_update_card_states_and_hit_targets() {
+        let tr = TextRenderer::new();
+        let lyrics = SyncedLyrics::default();
+        let states = [
+            UpdateCardState::Available {
+                tag: "v3.0.2".to_string(),
+                title: "Liquid Glass Updater Card".to_string(),
+                size_bytes: Some(1_297_920),
+            },
+            UpdateCardState::Downloading {
+                tag: "v3.0.2".to_string(),
+                downloaded_bytes: 512_000,
+                total_bytes: Some(1_297_920),
+                percent: 39,
+            },
+            UpdateCardState::Verifying {
+                tag: "v3.0.2".to_string(),
+            },
+            UpdateCardState::Installing {
+                tag: "v3.0.2".to_string(),
+            },
+            UpdateCardState::Failed {
+                tag: "v3.0.2".to_string(),
+                error: "Network timeout while downloading".to_string(),
+            },
+        ];
+
+        for bg_pixel in [0xFF101828u32, 0xFFF8FAFCu32] {
+            let mut bd = BackdropBlur::new(820, 240);
+            bd.raw_buffer.fill(bg_pixel);
+            bd.apply_optical_blur(2);
+
+            for card in &states {
+                let mut state = IslandState::new();
+                state.show_update_card(card.clone());
+                let mut lm = LayoutManager::new();
+                let (tx, ty, tw, th, tr_val) = lm.compute_target_geometry(820.0, &state);
+                assert_eq!((tw, th, tr_val), (432.0, 124.0, 24.0));
+
+                let mut springs = SpringRect::new(tx, ty, tw, th, tr_val);
+                springs.x.current = tx;
+                springs.y.current = ty;
+                springs.width.current = tw;
+                springs.height.current = th;
+                springs.corner_radius.current = tr_val;
+                springs.opacity.current = 1.0;
+
+                let mut buf = PixelBuffer::new(820, 200);
+                lm.render(&mut buf, &tr, &springs, &state, &lyrics, None, Some(&bd));
+
+                assert!(
+                    buf.data.iter().any(|&px| px != 0),
+                    "Update card must render visible pixels"
+                );
+
+                match card {
+                    UpdateCardState::Available { .. } | UpdateCardState::Failed { .. } => {
+                        assert_eq!(lm.click_targets.len(), 2);
+                        let (r0, a0) = &lm.click_targets[0];
+                        let (r1, a1) = &lm.click_targets[1];
+                        assert_eq!(*a0, ClickAction::DismissUpdateCard);
+                        assert_eq!(*a1, ClickAction::ConfirmInstallUpdate);
+                        assert!(r0.x >= tx && r0.y >= ty && r0.x + r0.w <= tx + tw && r0.y + r0.h <= ty + th);
+                        assert!(r1.x >= tx && r1.y >= ty && r1.x + r1.w <= tx + tw && r1.y + r1.h <= ty + th);
+                        assert!(r0.x + r0.w < r1.x, "Buttons must not overlap");
+                    }
+                    UpdateCardState::Downloading { .. }
+                    | UpdateCardState::Verifying { .. }
+                    | UpdateCardState::Installing { .. } => {
+                        assert!(
+                            lm.click_targets.is_empty(),
+                            "Active transfer/install states must not expose action buttons"
+                        );
+                    }
+                }
+            }
+        }
+
+        if let Some(out_path) = std::env::var_os("NDI_UPDATE_CARD_PREVIEW_BMP") {
+            let preview_states = [
+                (
+                    UpdateCardState::Available {
+                        tag: "v3.0.2".to_string(),
+                        title: "Liquid Glass Updater Card & Live Progress Bar".to_string(),
+                        size_bytes: Some(1_308_672),
+                    },
+                    0.0f32,
+                ),
+                (
+                    UpdateCardState::Downloading {
+                        tag: "v3.0.2".to_string(),
+                        downloaded_bytes: 811_008,
+                        total_bytes: Some(1_308_672),
+                        percent: 62,
+                    },
+                    0.62f32,
+                ),
+                (
+                    UpdateCardState::Verifying {
+                        tag: "v3.0.2".to_string(),
+                    },
+                    1.0f32,
+                ),
+                (
+                    UpdateCardState::Installing {
+                        tag: "v3.0.2".to_string(),
+                    },
+                    1.0f32,
+                ),
+                (
+                    UpdateCardState::Failed {
+                        tag: "v3.0.2".to_string(),
+                        error: "Network timeout while contacting GitHub Releases".to_string(),
+                    },
+                    0.0f32,
+                ),
+            ];
+
+            let sample_bg = |col: usize, u: f32, v: f32| -> u32 {
+                if col == 0 {
+                    // Rich midnight gradient with subtle diagonal teal/indigo glow
+                    let base_r = 14.0 + (32.0 - 14.0) * (0.45 * u + 0.55 * v);
+                    let base_g = 22.0 + (46.0 - 22.0) * (0.45 * u + 0.55 * v);
+                    let base_b = 38.0 + (74.0 - 38.0) * (0.45 * u + 0.55 * v);
+                    let dx1 = (u - 0.28) * 1.6;
+                    let dy1 = v - 0.35;
+                    let g1 = (-(dx1 * dx1 + dy1 * dy1) * 3.8).exp();
+                    let dx2 = (u - 0.78) * 1.5;
+                    let dy2 = v - 0.72;
+                    let g2 = (-(dx2 * dx2 + dy2 * dy2) * 3.2).exp();
+                    let r = (base_r + g1 * 18.0 + g2 * 44.0).clamp(0.0, 255.0) as u32;
+                    let g = (base_g + g1 * 64.0 + g2 * 30.0).clamp(0.0, 255.0) as u32;
+                    let b = (base_b + g1 * 88.0 + g2 * 96.0).clamp(0.0, 255.0) as u32;
+                    0xFF00_0000 | (r << 16) | (g << 8) | b
+                } else {
+                    // Bright daylight sky/cloud gradient with subtle warm cream/blue tint
+                    let base_r = 226.0 + (248.0 - 226.0) * (0.4 * u + 0.6 * v);
+                    let base_g = 238.0 + (250.0 - 238.0) * (0.4 * u + 0.6 * v);
+                    let base_b = 250.0 + (252.0 - 250.0) * (0.4 * u + 0.6 * v);
+                    let dx1 = (u - 0.24) * 1.5;
+                    let dy1 = v - 0.30;
+                    let g1 = (-(dx1 * dx1 + dy1 * dy1) * 3.5).exp();
+                    let dx2 = (u - 0.80) * 1.4;
+                    let dy2 = v - 0.76;
+                    let g2 = (-(dx2 * dx2 + dy2 * dy2) * 3.2).exp();
+                    let r = (base_r - g1 * 28.0 + g2 * 10.0).clamp(0.0, 255.0) as u32;
+                    let g = (base_g - g1 * 6.0 + g2 * 2.0).clamp(0.0, 255.0) as u32;
+                    let b = (base_b + g1 * 10.0 - g2 * 16.0).clamp(0.0, 255.0) as u32;
+                    0xFF00_0000 | (r << 16) | (g << 8) | b
+                }
+            };
+
+            let tile_lw = 472usize;
+            let tile_lh = 148usize;
+            let scale = 2.0f32;
+            let tile_pw = (tile_lw as f32 * scale) as usize; // 944
+            let tile_ph = (tile_lh as f32 * scale) as usize; // 296
+            let gap = 12usize;
+            let cols = 2usize;
+            let rows = preview_states.len();
+            let sheet_w = cols * tile_pw + (cols + 1) * gap;
+            let sheet_h = rows * tile_ph + (rows + 1) * gap;
+            let mut sheet = vec![0xFF1F_2937u32; sheet_w * sheet_h];
+
+            for (row, (card, prog)) in preview_states.iter().enumerate() {
+                for col in 0..cols {
+                    let mut bd = BackdropBlur::new_scaled(tile_pw, tile_ph, scale);
+                    let bdw = bd.width;
+                    let bdh = bd.height;
+                    for by in 0..bdh {
+                        let v = by as f32 / (bdh.saturating_sub(1).max(1) as f32);
+                        for bx in 0..bdw {
+                            let u = bx as f32 / (bdw.saturating_sub(1).max(1) as f32);
+                            bd.raw_buffer[by * bdw + bx] = sample_bg(col, u, v);
+                        }
+                    }
+                    bd.apply_optical_blur(6);
+
+                    let mut state = IslandState::new();
+                    state.shape = IslandShape::FloatingPill;
+                    if col == 0 {
+                        state.glass_theme = crate::ui::state::GlassTheme::DarkObsidian;
+                        state.theme_spring.snap_to(1.0);
+                    } else {
+                        state.glass_theme = crate::ui::state::GlassTheme::FrostedLight;
+                        state.theme_spring.snap_to(0.0);
+                    }
+                    state.show_update_card(card.clone());
+                    state.update_progress_spring.snap_to(*prog);
+
+                    let mut lm = LayoutManager::new();
+                    let (tx, _ty, tw, th, tr_val) =
+                        lm.compute_target_geometry(tile_lw as f32, &state);
+                    let ty = (tile_lh as f32 - th) * 0.5;
+                    let mut springs = SpringRect::new(tx, ty, tw, th, tr_val);
+                    springs.x.current = tx;
+                    springs.y.current = ty;
+                    springs.width.current = tw;
+                    springs.height.current = th;
+                    springs.corner_radius.current = tr_val;
+                    springs.opacity.current = 1.0;
+
+                    let mut buf = PixelBuffer::new_scaled(tile_lw, tile_lh, scale);
+                    lm.render(&mut buf, &tr, &springs, &state, &lyrics, None, Some(&bd));
+
+                    let ox = gap + col * (tile_pw + gap);
+                    let oy = gap + row * (tile_ph + gap);
+                    for py in 0..tile_ph {
+                        let v = py as f32 / (tile_ph.saturating_sub(1).max(1) as f32);
+                        for px in 0..tile_pw {
+                            let u = px as f32 / (tile_pw.saturating_sub(1).max(1) as f32);
+                            let bg = sample_bg(col, u, v);
+                            let src = buf.data[py * tile_pw + px];
+                            let sa = (src >> 24) & 0xFF;
+                            let out = if sa == 255 {
+                                src
+                            } else if sa == 0 {
+                                bg
+                            } else {
+                                let inv_a = 255 - sa;
+                                let sr = (src >> 16) & 0xFF;
+                                let sg = (src >> 8) & 0xFF;
+                                let sb = src & 0xFF;
+                                let br = (bg >> 16) & 0xFF;
+                                let bg_c = (bg >> 8) & 0xFF;
+                                let bb = bg & 0xFF;
+                                let r = (sr + (br * inv_a) / 255).min(255);
+                                let g = (sg + (bg_c * inv_a) / 255).min(255);
+                                let b = (sb + (bb * inv_a) / 255).min(255);
+                                0xFF00_0000 | (r << 16) | (g << 8) | b
+                            };
+                            sheet[(oy + py) * sheet_w + (ox + px)] = out;
+                        }
+                    }
+                }
+            }
+
+            // Write 32-bit uncompressed top-down BMP
+            let w_u32 = sheet_w as u32;
+            let h_u32 = sheet_h as u32;
+            let file_size = 54 + w_u32 * h_u32 * 4;
+            let mut bytes = Vec::with_capacity(file_size as usize);
+            bytes.extend_from_slice(b"BM");
+            bytes.extend_from_slice(&file_size.to_le_bytes());
+            bytes.extend_from_slice(&0u32.to_le_bytes());
+            bytes.extend_from_slice(&54u32.to_le_bytes());
+            bytes.extend_from_slice(&40u32.to_le_bytes());
+            bytes.extend_from_slice(&w_u32.to_le_bytes());
+            bytes.extend_from_slice(&(-(sheet_h as i32)).to_le_bytes());
+            bytes.extend_from_slice(&1u16.to_le_bytes());
+            bytes.extend_from_slice(&32u16.to_le_bytes());
+            bytes.extend_from_slice(&0u32.to_le_bytes());
+            bytes.extend_from_slice(&(w_u32 * h_u32 * 4).to_le_bytes());
+            bytes.extend_from_slice(&[0u8; 16]);
+            for px in sheet {
+                bytes.extend_from_slice(&px.to_le_bytes());
+            }
+            std::fs::write(&out_path, bytes).expect("failed to write preview BMP");
+        }
     }
 }

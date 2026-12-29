@@ -12,7 +12,7 @@ use std::os::windows::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, WAIT_OBJECT_0, WPARAM};
@@ -31,13 +31,15 @@ use windows::Win32::Storage::FileSystem::{
 use windows::Win32::System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    MessageBoxW, PeekMessageW, PostMessageW, IDYES, MB_ICONINFORMATION, MB_SETFOREGROUND,
-    MB_TOPMOST, MB_YESNO, MSG, PM_NOREMOVE, SW_HIDE, SW_SHOWNORMAL,
+    PeekMessageW, PostMessageW, MSG, PM_NOREMOVE, SW_HIDE, SW_SHOWNORMAL,
 };
 
 pub const WM_APP_UPDATE_STATUS: u32 = 0x8030;
 pub const WM_APP_UPDATE_APPLY_QUIT: u32 = 0x8031;
-pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const CURRENT_VERSION: &str = match option_env!("NDI_TEST_VERSION") {
+    Some(v) => v,
+    None => env!("CARGO_PKG_VERSION"),
+};
 
 const GITHUB_API_LATEST_URL: &str =
     "https://api.github.com/repos/Sarashinaa/NotDynamicIsland/releases/latest";
@@ -73,10 +75,41 @@ pub enum UpdateState {
     Idle,
     Checking,
     Available(ReleaseInfo),
-    Downloading { tag: String, percent: u8 },
+    Downloading {
+        tag: String,
+        downloaded_bytes: u64,
+        total_bytes: Option<u64>,
+        percent: u8,
+    },
+    Verifying { tag: String },
     Installing { tag: String },
     UpToDate,
     Failed(String),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum UpdateCardState {
+    Available {
+        tag: String,
+        title: String,
+        size_bytes: Option<u64>,
+    },
+    Downloading {
+        tag: String,
+        downloaded_bytes: u64,
+        total_bytes: Option<u64>,
+        percent: u8,
+    },
+    Verifying {
+        tag: String,
+    },
+    Installing {
+        tag: String,
+    },
+    Failed {
+        tag: String,
+        error: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -84,6 +117,12 @@ pub struct UpdateBannerEvent {
     pub title: String,
     pub message: String,
     pub duration_ms: u64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum UpdateUiEvent {
+    Banner(UpdateBannerEvent),
+    Card(UpdateCardState),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -97,9 +136,9 @@ pub struct ApplyUpdateArgs {
 struct UpdateManagerInner {
     hwnd_raw: isize,
     state: Mutex<UpdateState>,
-    pending_banner: Mutex<Option<UpdateBannerEvent>>,
+    available_release: Mutex<Option<ReleaseInfo>>,
+    pending_event: Mutex<Option<UpdateUiEvent>>,
     busy: AtomicBool,
-    prompt_open: AtomicBool,
 }
 
 #[derive(Clone)]
@@ -113,9 +152,9 @@ impl UpdateManager {
             inner: Arc::new(UpdateManagerInner {
                 hwnd_raw: hwnd.0 as isize,
                 state: Mutex::new(UpdateState::Idle),
-                pending_banner: Mutex::new(None),
+                available_release: Mutex::new(None),
+                pending_event: Mutex::new(None),
                 busy: AtomicBool::new(false),
-                prompt_open: AtomicBool::new(false),
             }),
         }
     }
@@ -127,12 +166,15 @@ impl UpdateManager {
             Ok(UpdateState::Available(rel)) => {
                 format!("Update to {} & Restart", display_tag(&rel.tag_name))
             }
-            Ok(UpdateState::Downloading { tag, percent }) => {
+            Ok(UpdateState::Downloading { tag, percent, .. }) => {
                 if *percent > 0 {
                     format!("Downloading {} ({}%)...", display_tag(tag), percent)
                 } else {
                     format!("Downloading {}...", display_tag(tag))
                 }
+            }
+            Ok(UpdateState::Verifying { tag }) => {
+                format!("Verifying {}...", display_tag(tag))
             }
             Ok(UpdateState::Installing { tag }) => {
                 format!("Installing {}...", display_tag(tag))
@@ -141,12 +183,20 @@ impl UpdateManager {
         }
     }
 
-    pub fn take_pending_banner(&self) -> Option<UpdateBannerEvent> {
+    pub fn take_pending_event(&self) -> Option<UpdateUiEvent> {
         self.inner
-            .pending_banner
+            .pending_event
             .lock()
             .ok()
             .and_then(|mut g| g.take())
+    }
+
+    pub fn current_available_card(&self) -> Option<UpdateCardState> {
+        let guard = self.inner.state.lock().ok()?;
+        match &*guard {
+            UpdateState::Available(rel) => Some(release_to_available_card(rel)),
+            _ => None,
+        }
     }
 
     /// Runs once on a self-terminating background thread after startup (0.0% idle CPU).
@@ -185,6 +235,9 @@ impl UpdateManager {
                 record_last_check_now();
                 if is_newer_version(CURRENT_VERSION, &rel.tag_name) {
                     let tag_disp = display_tag(&rel.tag_name);
+                    if let Ok(mut cached) = mgr.inner.available_release.lock() {
+                        *cached = Some(rel.clone());
+                    }
                     if let Ok(mut st) = mgr.inner.state.lock() {
                         *st = UpdateState::Available(rel);
                     }
@@ -218,19 +271,34 @@ impl UpdateManager {
         {
             if let Ok(st) = self.inner.state.lock() {
                 match &*st {
-                    UpdateState::Downloading { tag, percent } => {
-                        let msg = if *percent > 0 {
-                            format!("Downloading {} ({}%)...", display_tag(tag), percent)
-                        } else {
-                            format!("Downloading {}...", display_tag(tag))
-                        };
-                        self.post_banner("Updating", &msg, 3000);
+                    UpdateState::Downloading {
+                        tag,
+                        downloaded_bytes,
+                        total_bytes,
+                        percent,
+                    } => {
+                        self.post_card(UpdateCardState::Downloading {
+                            tag: display_tag(tag),
+                            downloaded_bytes: *downloaded_bytes,
+                            total_bytes: *total_bytes,
+                            percent: *percent,
+                        });
+                    }
+                    UpdateState::Verifying { tag } => {
+                        self.post_card(UpdateCardState::Verifying {
+                            tag: display_tag(tag),
+                        });
                     }
                     UpdateState::Installing { tag } => {
+                        self.post_card(UpdateCardState::Installing {
+                            tag: display_tag(tag),
+                        });
+                    }
+                    UpdateState::Checking => {
                         self.post_banner(
-                            "Installing Update",
-                            &format!("Replacing app with {}...", display_tag(tag)),
-                            3000,
+                            "Checking for Updates",
+                            "Contacting GitHub Releases...",
+                            2500,
                         );
                     }
                     _ => {}
@@ -261,19 +329,15 @@ impl UpdateManager {
                 Ok(rel) => {
                     record_last_check_now();
                     if is_newer_version(CURRENT_VERSION, &rel.tag_name) {
-                        let tag_disp = display_tag(&rel.tag_name);
+                        if let Ok(mut cached) = mgr.inner.available_release.lock() {
+                            *cached = Some(rel.clone());
+                        }
                         if let Ok(mut st) = mgr.inner.state.lock() {
                             *st = UpdateState::Available(rel.clone());
                         }
-                        mgr.post_banner(
-                            "Update Available",
-                            &format!("{} found (current: v{}).", tag_disp, CURRENT_VERSION),
-                            5500,
-                        );
-                        if mgr.prompt_user_to_install(&rel) {
-                            mgr.download_and_apply_release(rel);
-                            return;
-                        }
+                        mgr.inner.busy.store(false, Ordering::Release);
+                        mgr.post_card(release_to_available_card(&rel));
+                        return;
                     } else {
                         if let Ok(mut st) = mgr.inner.state.lock() {
                             *st = UpdateState::UpToDate;
@@ -299,15 +363,8 @@ impl UpdateManager {
         });
     }
 
-    /// Triggered when the user clicks the "Update Available" Island banner / sub-pill.
-    pub fn trigger_from_banner_click(&self) {
-        let available_rel = self.inner.state.lock().ok().and_then(|st| match &*st {
-            UpdateState::Available(rel) => Some(rel.clone()),
-            _ => None,
-        });
-        let Some(rel) = available_rel else {
-            return;
-        };
+    /// Triggered when the user clicks "Update & Restart" or "Retry" on the Liquid Glass Update Card.
+    pub fn confirm_install_from_card(&self) {
         if self
             .inner
             .busy
@@ -317,23 +374,27 @@ impl UpdateManager {
             return;
         }
 
-        let mgr = self.clone();
-        std::thread::spawn(move || {
-            if mgr.prompt_user_to_install(&rel) {
+        let cached_rel = self
+            .inner
+            .available_release
+            .lock()
+            .ok()
+            .and_then(|g| g.clone());
+
+        if let Some(rel) = cached_rel {
+            let mgr = self.clone();
+            std::thread::spawn(move || {
                 mgr.download_and_apply_release(rel);
-                return;
-            }
-            mgr.inner.busy.store(false, Ordering::Release);
-        });
+            });
+        } else {
+            self.inner.busy.store(false, Ordering::Release);
+            self.trigger_from_menu();
+        }
     }
 
-    fn post_banner(&self, title: &str, message: &str, duration_ms: u64) {
-        if let Ok(mut g) = self.inner.pending_banner.lock() {
-            *g = Some(UpdateBannerEvent {
-                title: title.to_string(),
-                message: message.to_string(),
-                duration_ms,
-            });
+    fn post_event(&self, event: UpdateUiEvent) {
+        if let Ok(mut g) = self.inner.pending_event.lock() {
+            *g = Some(event);
         }
         unsafe {
             let _ = PostMessageW(
@@ -345,43 +406,16 @@ impl UpdateManager {
         }
     }
 
-    fn prompt_user_to_install(&self, rel: &ReleaseInfo) -> bool {
-        if self
-            .inner
-            .prompt_open
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            return false;
-        }
+    fn post_banner(&self, title: &str, message: &str, duration_ms: u64) {
+        self.post_event(UpdateUiEvent::Banner(UpdateBannerEvent {
+            title: title.to_string(),
+            message: message.to_string(),
+            duration_ms,
+        }));
+    }
 
-        let tag_disp = display_tag(&rel.tag_name);
-        let title_line = if rel.name.trim().is_empty() {
-            tag_disp.clone()
-        } else {
-            rel.name.trim().to_string()
-        };
-        let body = format!(
-            "A new version of NotDynamicIsland is available!\n\n\
-            Installed: v{}\n\
-            Latest: {}\n\n\
-            Download, verify, and restart automatically now?",
-            CURRENT_VERSION, title_line
-        );
-        let caption = "NotDynamicIsland Update";
-        let body_w = to_wide_null(&body);
-        let caption_w = to_wide_null(caption);
-
-        let res = unsafe {
-            MessageBoxW(
-                HWND::default(),
-                PCWSTR(body_w.as_ptr()),
-                PCWSTR(caption_w.as_ptr()),
-                MB_YESNO | MB_ICONINFORMATION | MB_TOPMOST | MB_SETFOREGROUND,
-            )
-        };
-        self.inner.prompt_open.store(false, Ordering::Release);
-        res == IDYES
+    fn post_card(&self, card: UpdateCardState) {
+        self.post_event(UpdateUiEvent::Card(card));
     }
 
     fn download_and_apply_release(&self, rel: ReleaseInfo) {
@@ -389,37 +423,55 @@ impl UpdateManager {
         if let Ok(mut st) = self.inner.state.lock() {
             *st = UpdateState::Downloading {
                 tag: rel.tag_name.clone(),
+                downloaded_bytes: 0,
+                total_bytes: rel.expected_size,
                 percent: 0,
             };
         }
-        self.post_banner(
-            "Downloading Update",
-            &format!("Downloading {} from GitHub...", tag_disp),
-            4000,
-        );
+        self.post_card(UpdateCardState::Downloading {
+            tag: tag_disp.clone(),
+            downloaded_bytes: 0,
+            total_bytes: rel.expected_size,
+            percent: 0,
+        });
 
-        let mut reported_half = false;
-        let inner_ref = Arc::clone(&self.inner);
-        let tag_clone = rel.tag_name.clone();
-        let tag_disp_clone = tag_disp.clone();
+        let mut last_pct: u8 = 0;
+        let mut last_bytes: u64 = 0;
+        let mut last_emit = Instant::now();
+        let inner_prog = Arc::clone(&self.inner);
+        let tag_prog = rel.tag_name.clone();
+        let tag_disp_prog = tag_disp.clone();
+        let expected_fallback = rel.expected_size;
         let hwnd_raw = self.inner.hwnd_raw;
 
         let mut progress_cb = |downloaded: u64, total: Option<u64>| {
-            let expected = total.or(rel.expected_size).unwrap_or(0);
-            if expected > 0 && !reported_half && downloaded.saturating_mul(2) >= expected {
-                reported_half = true;
-                if let Ok(mut st) = inner_ref.state.lock() {
+            let total_eff = total.or(expected_fallback);
+            let pct = total_eff
+                .filter(|&t| t > 0)
+                .map(|t| (downloaded.saturating_mul(100) / t).min(100) as u8)
+                .unwrap_or(0);
+            let should_emit = (pct >= last_pct.saturating_add(2))
+                || (pct == 100 && last_pct < 100)
+                || (downloaded != last_bytes && last_emit.elapsed() >= Duration::from_millis(75));
+            if should_emit {
+                last_pct = pct;
+                last_bytes = downloaded;
+                last_emit = Instant::now();
+                if let Ok(mut st) = inner_prog.state.lock() {
                     *st = UpdateState::Downloading {
-                        tag: tag_clone.clone(),
-                        percent: 50,
+                        tag: tag_prog.clone(),
+                        downloaded_bytes: downloaded,
+                        total_bytes: total_eff,
+                        percent: pct,
                     };
                 }
-                if let Ok(mut g) = inner_ref.pending_banner.lock() {
-                    *g = Some(UpdateBannerEvent {
-                        title: "Downloading Update".to_string(),
-                        message: format!("Downloading {} (50%)...", tag_disp_clone),
-                        duration_ms: 3500,
-                    });
+                if let Ok(mut g) = inner_prog.pending_event.lock() {
+                    *g = Some(UpdateUiEvent::Card(UpdateCardState::Downloading {
+                        tag: tag_disp_prog.clone(),
+                        downloaded_bytes: downloaded,
+                        total_bytes: total_eff,
+                        percent: pct,
+                    }));
                 }
                 unsafe {
                     let _ = PostMessageW(
@@ -432,13 +484,44 @@ impl UpdateManager {
             }
         };
 
-        let bytes = match download_verified_asset(&rel, Some(&mut progress_cb)) {
+        let inner_ver = Arc::clone(&self.inner);
+        let tag_ver = rel.tag_name.clone();
+        let tag_disp_ver = tag_disp.clone();
+        let mut verifying_cb = || {
+            if let Ok(mut st) = inner_ver.state.lock() {
+                *st = UpdateState::Verifying {
+                    tag: tag_ver.clone(),
+                };
+            }
+            if let Ok(mut g) = inner_ver.pending_event.lock() {
+                *g = Some(UpdateUiEvent::Card(UpdateCardState::Verifying {
+                    tag: tag_disp_ver.clone(),
+                }));
+            }
+            unsafe {
+                let _ = PostMessageW(
+                    HWND(hwnd_raw as *mut _),
+                    WM_APP_UPDATE_STATUS,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        };
+
+        let bytes = match download_verified_asset(
+            &rel,
+            Some(&mut progress_cb),
+            Some(&mut verifying_cb),
+        ) {
             Ok(b) => b,
             Err(err) => {
                 if let Ok(mut st) = self.inner.state.lock() {
                     *st = UpdateState::Failed(err.clone());
                 }
-                self.post_banner("Update Failed", &err, 5500);
+                self.post_card(UpdateCardState::Failed {
+                    tag: tag_disp,
+                    error: err,
+                });
                 self.inner.busy.store(false, Ordering::Release);
                 return;
             }
@@ -449,11 +532,9 @@ impl UpdateManager {
                 tag: rel.tag_name.clone(),
             };
         }
-        self.post_banner(
-            "Installing Update",
-            &format!("Restarting into {}...", tag_disp),
-            3500,
-        );
+        self.post_card(UpdateCardState::Installing {
+            tag: tag_disp.clone(),
+        });
 
         match stage_and_spawn_updater(&bytes, &rel.tag_name) {
             Ok(()) => {
@@ -470,10 +551,67 @@ impl UpdateManager {
                 if let Ok(mut st) = self.inner.state.lock() {
                     *st = UpdateState::Failed(err.clone());
                 }
-                self.post_banner("Update Cancelled", &err, 5000);
+                self.post_card(UpdateCardState::Failed {
+                    tag: tag_disp,
+                    error: err,
+                });
                 self.inner.busy.store(false, Ordering::Release);
             }
         }
+    }
+}
+
+fn release_to_available_card(rel: &ReleaseInfo) -> UpdateCardState {
+    UpdateCardState::Available {
+        tag: display_tag(&rel.tag_name),
+        title: format_release_summary(&rel.tag_name, &rel.name),
+        size_bytes: rel.expected_size,
+    }
+}
+
+pub fn format_release_summary(tag: &str, name: &str) -> String {
+    const FALLBACK: &str = "Ready to download, verify SHA-256 & restart.";
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return FALLBACK.to_string();
+    }
+
+    let tag_disp = display_tag(tag);
+    let tag_bare = tag.trim().trim_start_matches(['v', 'V']);
+    let mut rest = trimmed;
+
+    for prefix in [tag_disp.as_str(), tag.trim(), tag_bare] {
+        if prefix.is_empty() {
+            continue;
+        }
+        if rest.len() >= prefix.len()
+            && rest.is_char_boundary(prefix.len())
+            && rest[..prefix.len()].eq_ignore_ascii_case(prefix)
+        {
+            rest = &rest[prefix.len()..];
+            break;
+        }
+    }
+
+    let cleaned = rest
+        .trim_start_matches(|c: char| {
+            c.is_whitespace() || matches!(c, '-' | '—' | '–' | ':' | '|')
+        })
+        .trim();
+    if cleaned.is_empty() {
+        FALLBACK.to_string()
+    } else {
+        cleaned.to_string()
+    }
+}
+
+pub fn format_bytes_human(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{} B", bytes)
+    } else if bytes < 1024 * 1024 {
+        format!("{:.0} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{:.2} MB", bytes as f64 / (1024.0 * 1024.0))
     }
 }
 
@@ -1485,6 +1623,7 @@ pub fn fetch_latest_release() -> Result<ReleaseInfo, String> {
 fn download_verified_asset<'r, 'f>(
     rel: &ReleaseInfo,
     mut on_progress: Option<&'r mut (dyn FnMut(u64, Option<u64>) + 'f)>,
+    mut on_verifying: Option<&'r mut (dyn FnMut() + 'f)>,
 ) -> Result<Vec<u8>, String> {
     let mut current_url = rel.download_url.clone();
     let ua = format!("NotDynamicIsland/{}", CURRENT_VERSION);
@@ -1511,6 +1650,10 @@ fn download_verified_asset<'r, 'f>(
 
         if resp.status != 200 {
             return Err(format!("Download failed with HTTP {}", resp.status));
+        }
+
+        if let Some(cb) = on_verifying.as_deref_mut() {
+            cb();
         }
 
         if let Some(expected_sz) = rel.expected_size {
@@ -2162,5 +2305,41 @@ mod tests {
         assert_eq!(fs::read(&target).unwrap(), b"NEW_BINARY_BYTES");
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_format_release_summary_strips_redundant_tag() {
+        assert_eq!(
+            format_release_summary("v3.0.1", "v3.0.1 - Energy Saver Backdrop Fix"),
+            "Energy Saver Backdrop Fix"
+        );
+        assert_eq!(
+            format_release_summary("v3.0.2", "3.0.2: Liquid Glass Updater Card"),
+            "Liquid Glass Updater Card"
+        );
+        assert_eq!(
+            format_release_summary("v3.0.2", "v3.0.2 — UI Polish"),
+            "UI Polish"
+        );
+        assert_eq!(
+            format_release_summary("v3.0.2", "v3.0.2"),
+            "Ready to download, verify SHA-256 & restart."
+        );
+        assert_eq!(
+            format_release_summary("v3.0.2", "   "),
+            "Ready to download, verify SHA-256 & restart."
+        );
+        assert_eq!(
+            format_release_summary("v3.0.2", "Liquid Glass Polish"),
+            "Liquid Glass Polish"
+        );
+    }
+
+    #[test]
+    fn test_format_bytes_human() {
+        assert_eq!(format_bytes_human(512), "512 B");
+        assert_eq!(format_bytes_human(2048), "2 KB");
+        assert_eq!(format_bytes_human(512 * 1024), "512 KB");
+        assert_eq!(format_bytes_human(1_297_920), "1.24 MB");
     }
 }
