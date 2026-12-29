@@ -273,20 +273,55 @@ impl WeatherManager {
                             }
                         }
 
-                        // Tier 2: Public IP Geolocation Fallback (ip-api first for accurate local city, HTTPS ipwho.is fallback)
+                        // Tier 2: Multi-Provider IP Geolocation with capital-POP & nearby-city reconciliation
                         if !geo_resolved
                             && !manual_override_clone.load(Ordering::SeqCst)
                             && !resolved_coords_this_cycle
                         {
-                            let ip_res = fetch_url_native("http://ip-api.com/json")
+                            let api_res = fetch_url_native("http://ip-api.com/json")
                                 .ok()
-                                .and_then(|j| parse_ip_api_json(&j))
-                                .or_else(|| {
-                                    fetch_url_native("https://ipwho.is/")
-                                        .ok()
-                                        .and_then(|j| parse_ipwho_json(&j))
-                                });
-                            if let Some((lat, lon, city)) = ip_res {
+                                .and_then(|j| parse_ip_api_json_with_region(&j));
+                            let who_res = fetch_url_native("https://ipwho.is/")
+                                .ok()
+                                .and_then(|j| parse_ipwho_json_with_meta(&j));
+
+                            let (api_rev, who_rev) = match (&api_res, &who_res) {
+                                (
+                                    Some((a_lat, a_lon, a_city, _)),
+                                    Some((w_lat, w_lon, w_city, w_cap)),
+                                ) if !a_city.eq_ignore_ascii_case(w_city) => {
+                                    let cap_match = w_cap
+                                        .as_deref()
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        .is_some_and(|cap| {
+                                            a_city.eq_ignore_ascii_case(cap)
+                                                || w_city.eq_ignore_ascii_case(cap)
+                                        });
+                                    if !cap_match && haversine_km(*a_lat, *a_lon, *w_lat, *w_lon) <= 35.0 {
+                                        let rev_lookup = |lat: f32, lon: f32| {
+                                            let url = format!(
+                                                "https://api.bigdatacloud.net/data/reverse-geocode-client?latitude={:.4}&longitude={:.4}&localityLanguage=en",
+                                                lat, lon
+                                            );
+                                            fetch_url_native(&url)
+                                                .ok()
+                                                .and_then(|j| parse_bigdatacloud_city(&j))
+                                        };
+                                        (rev_lookup(*a_lat, *a_lon), rev_lookup(*w_lat, *w_lon))
+                                    } else {
+                                        (None, None)
+                                    }
+                                }
+                                _ => (None, None),
+                            };
+
+                            if let Some((lat, lon, city)) = select_best_ip_geo(
+                                api_res,
+                                who_res,
+                                api_rev.as_deref(),
+                                who_rev.as_deref(),
+                            ) {
                                 cached_lat = lat;
                                 cached_lon = lon;
                                 cached_city = city;
@@ -878,7 +913,9 @@ pub fn url_encode_query(s: &str) -> String {
     out
 }
 
-pub fn parse_ip_api_json(json: &str) -> Option<(f32, f32, String)> {
+pub(crate) fn parse_ip_api_json_with_region(
+    json: &str,
+) -> Option<(f32, f32, String, Option<String>)> {
     if extract_json_str(json, "status") != Some("success") {
         return None;
     }
@@ -887,19 +924,26 @@ pub fn parse_ip_api_json(json: &str) -> Option<(f32, f32, String)> {
     if !is_valid_coords(lat, lon) {
         return None;
     }
+    let region = extract_json_str(json, "regionName")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     let city = extract_json_str(json, "city")
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .or_else(|| {
-            extract_json_str(json, "regionName")
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        })
+        .or(region.as_deref())
         .unwrap_or("Current Location");
-    Some((lat, lon, city.to_string()))
+    Some((lat, lon, city.to_string(), region))
 }
 
-pub fn parse_ipwho_json(json: &str) -> Option<(f32, f32, String)> {
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn parse_ip_api_json(json: &str) -> Option<(f32, f32, String)> {
+    parse_ip_api_json_with_region(json).map(|(lat, lon, city, _)| (lat, lon, city))
+}
+
+pub(crate) fn parse_ipwho_json_with_meta(
+    json: &str,
+) -> Option<(f32, f32, String, Option<String>)> {
     if extract_json_bool(json, "success") != Some(true) {
         return None;
     }
@@ -908,6 +952,10 @@ pub fn parse_ipwho_json(json: &str) -> Option<(f32, f32, String)> {
     if !is_valid_coords(lat, lon) {
         return None;
     }
+    let capital = extract_json_str(json, "capital")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     let city = extract_json_str(json, "city")
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -917,7 +965,85 @@ pub fn parse_ipwho_json(json: &str) -> Option<(f32, f32, String)> {
                 .filter(|s| !s.is_empty())
         })
         .unwrap_or("Current Location");
-    Some((lat, lon, city.to_string()))
+    Some((lat, lon, city.to_string(), capital))
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn parse_ipwho_json(json: &str) -> Option<(f32, f32, String)> {
+    parse_ipwho_json_with_meta(json).map(|(lat, lon, city, _)| (lat, lon, city))
+}
+
+pub(crate) fn haversine_km(lat1: f32, lon1: f32, lat2: f32, lon2: f32) -> f32 {
+    const EARTH_RADIUS_KM: f32 = 6371.0;
+    let dlat = (lat2 - lat1).to_radians();
+    let dlon = (lon2 - lon1).to_radians();
+    let rlat1 = lat1.to_radians();
+    let rlat2 = lat2.to_radians();
+    let a = (dlat * 0.5).sin().powi(2)
+        + rlat1.cos() * rlat2.cos() * (dlon * 0.5).sin().powi(2);
+    let c = 2.0 * a.clamp(0.0, 1.0).sqrt().atan2((1.0 - a).max(0.0).sqrt());
+    EARTH_RADIUS_KM * c
+}
+
+/// Reconciles `ip-api.com` and `ipwho.is` results: avoids country-capital ISP POPs,
+/// and for nearby disagreeing cities (<= 35 km) picks whichever matches reverse-geocoded coordinates.
+pub(crate) fn select_best_ip_geo(
+    ip_api: Option<(f32, f32, String, Option<String>)>,
+    ipwho: Option<(f32, f32, String, Option<String>)>,
+    api_rev_city: Option<&str>,
+    who_rev_city: Option<&str>,
+) -> Option<(f32, f32, String)> {
+    match (ip_api, ipwho) {
+        (Some((lat, lon, city, _)), None) | (None, Some((lat, lon, city, _))) => {
+            Some((lat, lon, city))
+        }
+        (None, None) => None,
+        (
+            Some((a_lat, a_lon, a_city, a_region)),
+            Some((w_lat, w_lon, w_city, w_capital)),
+        ) => {
+            if a_city.eq_ignore_ascii_case(&w_city) {
+                return Some((w_lat, w_lon, w_city));
+            }
+            let cap_opt = w_capital
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if cap_opt.is_some_and(|cap| {
+                w_city.eq_ignore_ascii_case(cap) && !a_city.eq_ignore_ascii_case(cap)
+            }) {
+                return Some((a_lat, a_lon, a_city));
+            }
+            if cap_opt.is_some_and(|cap| {
+                a_city.eq_ignore_ascii_case(cap) && !w_city.eq_ignore_ascii_case(cap)
+            }) {
+                return Some((w_lat, w_lon, w_city));
+            }
+
+            if haversine_km(a_lat, a_lon, w_lat, w_lon) <= 35.0 {
+                let api_matches_rev =
+                    api_rev_city.is_some_and(|r| r.eq_ignore_ascii_case(&a_city));
+                let who_matches_rev =
+                    who_rev_city.is_some_and(|r| r.eq_ignore_ascii_case(&w_city));
+                if who_matches_rev && !api_matches_rev {
+                    return Some((w_lat, w_lon, w_city));
+                }
+                if api_matches_rev && !who_matches_rev {
+                    return Some((a_lat, a_lon, a_city));
+                }
+            }
+
+            if a_region
+                .as_deref()
+                .is_some_and(|r| r.eq_ignore_ascii_case(&a_city))
+                && !w_city.eq_ignore_ascii_case(&a_city)
+            {
+                return Some((w_lat, w_lon, w_city));
+            }
+
+            Some((a_lat, a_lon, a_city))
+        }
+    }
 }
 
 pub fn parse_bigdatacloud_city(json: &str) -> Option<String> {
@@ -1285,5 +1411,54 @@ mod tests {
 
         assert_eq!(parse_nominatim_search_json("[]"), None);
         assert_eq!(parse_nominatim_search_json("<html>Rate Limited</html>"), None);
+    }
+
+    #[test]
+    fn test_select_best_ip_geo() {
+        // Agreement prefers HTTPS ipwho.is coordinates
+        assert_eq!(
+            select_best_ip_geo(
+                Some((10.0, 20.0, "Harborview".into(), Some("Coast".into()))),
+                Some((10.01, 20.01, "Harborview".into(), Some("Capital".into()))),
+                None,
+                None
+            ),
+            Some((10.01, 20.01, "Harborview".into()))
+        );
+
+        // Prefers local town over country capital POP
+        assert_eq!(
+            select_best_ip_geo(
+                Some((10.5, 20.5, "Westport".into(), Some("Bay".into()))),
+                Some((10.0, 20.0, "Capital".into(), Some("Capital".into()))),
+                None,
+                None
+            ),
+            Some((10.5, 20.5, "Westport".into()))
+        );
+
+        // Nearby disagreeing cities (<= 35 km): reverse-geocode match breaks the tie cleanly
+        assert_eq!(
+            select_best_ip_geo(
+                Some((10.00, 20.00, "MetroHub".into(), Some("Highland".into()))),
+                Some((10.05, 20.05, "Hilltown".into(), Some("Capital".into()))),
+                Some("EastWard"),
+                Some("Hilltown")
+            ),
+            Some((10.05, 20.05, "Hilltown".into()))
+        );
+
+        // When ip-api reports a broad region matching city, prefer ipwho.is local city
+        assert_eq!(
+            select_best_ip_geo(
+                Some((10.0, 20.0, "Midland".into(), Some("Midland".into()))),
+                Some((12.0, 22.0, "Oakridge".into(), Some("Capital".into()))),
+                None,
+                None
+            ),
+            Some((12.0, 22.0, "Oakridge".into()))
+        );
+
+        assert_eq!(select_best_ip_geo(None, None, None, None), None);
     }
 }

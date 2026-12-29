@@ -166,6 +166,22 @@ impl DockUiState {
         self.last_luminance_sample = None;
     }
 
+    pub fn set_gpu_backdrop_mode(
+        &mut self,
+        has_gpu_backdrop: bool,
+        phys_w: usize,
+        phys_h: usize,
+        dpi_scale: f32,
+    ) {
+        let s = dpi_scale.clamp(0.75, 3.0);
+        self.logical_w = phys_w as f32 / s;
+        self.last_scale = s;
+        self.backdrop_blur
+            .set_probe_only(has_gpu_backdrop, phys_w, phys_h, s);
+        self.last_luminance_sample = None;
+        self.prev_clear_rect = None;
+    }
+
     pub fn sync_items(&mut self, new_items: Vec<DockItem>, _base_icon_px: f32, _magnification: bool) {
         if self.dragging_index.is_some() {
             // Preserve live drag order while user is actively reordering pinned icons
@@ -659,6 +675,83 @@ impl DockUiState {
             let sh = ((lay.bar_h - 8.0).max(8.0) * s).round() as i32;
             Some((sx, sy, sw, sh))
         }
+    }
+
+    /// Computes the pure-glass top interior strip of the Dock (between top specular rim and icons)
+    /// for empirical host-backdrop black-box verification when `show_in_screenshots == true`.
+    pub fn glass_top_strip_screen_rect(
+        &self,
+        win_x: i32,
+        win_y: i32,
+        dpi_scale: f32,
+    ) -> Option<(i32, i32, i32, i32)> {
+        if self.was_hidden_last_frame || self.reveal_spring.current < 0.95 {
+            return None;
+        }
+        let lay = self.last_layout.as_ref()?;
+        if lay.bar_w < 72.0 {
+            return None;
+        }
+        let s = dpi_scale.clamp(0.75, 3.0);
+        let sx = win_x + ((lay.bar_x + 24.0) * s).round() as i32;
+        let sw = ((lay.bar_w - 48.0).max(8.0) * s).round() as i32;
+        let sy = win_y + ((lay.bar_y + 3.5) * s).round() as i32;
+        let sh = (2.5 * s).round().max(2.0) as i32;
+        Some((sx, sy, sw, sh))
+    }
+
+    /// Computes a desktop reference strip immediately outside the Dock pill at the same Y band
+    /// (right gap toward Tray, falling back to left of Dock) after the native taskbar has hidden.
+    pub fn glass_side_strip_screen_rect(
+        &self,
+        win_x: i32,
+        win_y: i32,
+        dpi_scale: f32,
+    ) -> Option<(i32, i32, i32, i32)> {
+        if self.was_hidden_last_frame || self.reveal_spring.current < 0.95 {
+            return None;
+        }
+        let lay = self.last_layout.as_ref()?;
+        let s = dpi_scale.clamp(0.75, 3.0);
+        let (lx, lw) = if lay.bar_x + lay.bar_w + 38.0 <= self.logical_w {
+            (lay.bar_x + lay.bar_w + 14.0, 24.0)
+        } else if lay.bar_x >= 38.0 {
+            ((lay.bar_x - 38.0).max(0.0), 24.0)
+        } else {
+            return None;
+        };
+        let sx = win_x + (lx * s).round() as i32;
+        let sw = (lw * s).round().max(4.0) as i32;
+        let sy = win_y + ((lay.bar_y + 4.0) * s).round() as i32;
+        let sh = (16.0 * s).round().max(4.0) as i32;
+        Some((sx, sy, sw, sh))
+    }
+
+    /// Checks whether a screen-space cursor point lies inside the active Dock hover or peek zone.
+    pub fn is_screen_point_in_hover_zone(
+        &self,
+        screen_x: i32,
+        screen_y: i32,
+        win_x: i32,
+        win_y: i32,
+        dpi_scale: f32,
+    ) -> bool {
+        let s = dpi_scale.clamp(0.75, 3.0);
+        let lx = (screen_x - win_x) as f32 / s;
+        let ly = (screen_y - win_y) as f32 / s;
+        if self.auto_hidden && self.reveal_spring.current <= 0.25 {
+            let cx = self.logical_w * 0.5;
+            return (lx - cx).abs() <= PEEK_STRIP_W as f32 * 0.5 + 8.0
+                && ly >= DOCK_CANVAS_H as f32 - 14.0
+                && ly <= DOCK_CANVAS_H as f32 + 4.0;
+        }
+        if let Some(ref lay) = self.last_layout {
+            return lx >= lay.bar_x - 14.0
+                && lx <= lay.bar_x + lay.bar_w + 14.0
+                && ly >= (lay.bar_y - 28.0).max(0.0)
+                && ly <= DOCK_CANVAS_H as f32 + 4.0;
+        }
+        false
     }
 
     /// Updates cached background luminance from an async sample; returns true when text polarity flipped.

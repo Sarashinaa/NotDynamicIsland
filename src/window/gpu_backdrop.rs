@@ -15,7 +15,7 @@ use windows::Graphics::{IGeometrySource2D, IGeometrySource2D_Impl};
 use windows::System::DispatcherQueueController;
 use windows::UI::Composition::Desktop::DesktopWindowTarget;
 use windows::UI::Composition::{
-    CompositionClip, CompositionEffectBrush, CompositionEffectSourceParameter,
+    CompositionBrush, CompositionClip, CompositionEffectBrush, CompositionEffectSourceParameter,
     CompositionGeometricClip, CompositionGeometry, CompositionPath, CompositionPathGeometry,
     CompositionRoundedRectangleGeometry, Compositor, ContainerVisual, SpriteVisual,
 };
@@ -364,7 +364,7 @@ pub struct GpuSharedContext {
     pub dxgi_device: IDXGIDevice3,
     pub d2d_factory: ID2D1Factory,
     pub compositor: Compositor,
-    pub blur_brush: CompositionEffectBrush,
+    pub blur_brush: Option<CompositionEffectBrush>,
 }
 
 unsafe impl Send for GpuSharedContext {}
@@ -388,7 +388,7 @@ pub struct GpuBackdropCompositor {
     main_backdrop_visual: SpriteVisual,
     _ui_visual: SpriteVisual,
     root: ContainerVisual,
-    blur_brush: CompositionEffectBrush,
+    blur_brush: Option<CompositionEffectBrush>,
     _target: DesktopWindowTarget,
     compositor: Compositor,
     d2d_factory: ID2D1Factory,
@@ -466,6 +466,10 @@ impl GpuBackdropCompositor {
         }
     }
 
+    pub fn is_host_backdrop_enabled(&self) -> bool {
+        self.host_backdrop_enabled
+    }
+
     #[allow(dead_code)]
     pub fn new(hwnd: HWND, width: usize, height: usize) -> windows_core::Result<Self> {
         Self::new_with_blur(hwnd, width, height, GPU_BLUR_STANDARD_DEVIATION)
@@ -476,6 +480,16 @@ impl GpuBackdropCompositor {
         width: usize,
         height: usize,
         blur_sigma: f32,
+    ) -> windows_core::Result<Self> {
+        Self::new_with_blur_and_host_backdrop(hwnd, width, height, blur_sigma, true)
+    }
+
+    pub fn new_with_blur_and_host_backdrop(
+        hwnd: HWND,
+        width: usize,
+        height: usize,
+        blur_sigma: f32,
+        host_backdrop_enabled: bool,
     ) -> windows_core::Result<Self> {
         let dq_controller = unsafe {
             CreateDispatcherQueueController(DispatcherQueueOptions {
@@ -532,7 +546,11 @@ impl GpuBackdropCompositor {
 
         let compositor = Compositor::new()?;
         let blur_sigma = blur_sigma.max(1.0);
-        let blur_brush = create_blur_brush(&compositor, blur_sigma)?;
+        let blur_brush = if host_backdrop_enabled {
+            Some(create_blur_brush(&compositor, blur_sigma)?)
+        } else {
+            None
+        };
 
         let shared = GpuSharedContext {
             d3d_device,
@@ -543,7 +561,15 @@ impl GpuBackdropCompositor {
             blur_brush,
         };
 
-        Self::from_components(hwnd, width, height, shared, blur_sigma, Some(dq_controller))
+        Self::from_components(
+            hwnd,
+            width,
+            height,
+            shared,
+            blur_sigma,
+            host_backdrop_enabled,
+            Some(dq_controller),
+        )
     }
 
     #[allow(dead_code)]
@@ -563,14 +589,31 @@ impl GpuBackdropCompositor {
         shared: &GpuSharedContext,
         blur_sigma: f32,
     ) -> windows_core::Result<Self> {
+        Self::new_shared_with_blur_and_host_backdrop(hwnd, width, height, shared, blur_sigma, true)
+    }
+
+    pub fn new_shared_with_blur_and_host_backdrop(
+        hwnd: HWND,
+        width: usize,
+        height: usize,
+        shared: &GpuSharedContext,
+        blur_sigma: f32,
+        host_backdrop_enabled: bool,
+    ) -> windows_core::Result<Self> {
         let mut s = shared.clone();
         let sigma = blur_sigma.max(1.0);
-        if (sigma - GPU_BLUR_STANDARD_DEVIATION).abs() > 0.25 {
-            if let Ok(b) = create_blur_brush(&s.compositor, sigma) {
-                s.blur_brush = b;
+        if host_backdrop_enabled {
+            let needs_new =
+                s.blur_brush.is_none() || (sigma - GPU_BLUR_STANDARD_DEVIATION).abs() > 0.25;
+            if needs_new {
+                if let Ok(b) = create_blur_brush(&s.compositor, sigma) {
+                    s.blur_brush = Some(b);
+                }
             }
+        } else {
+            s.blur_brush = None;
         }
-        Self::from_components(hwnd, width, height, s, sigma, None)
+        Self::from_components(hwnd, width, height, s, sigma, host_backdrop_enabled, None)
     }
 
     fn from_components(
@@ -579,6 +622,7 @@ impl GpuBackdropCompositor {
         height: usize,
         shared: GpuSharedContext,
         blur_sigma: f32,
+        initial_host_backdrop_enabled: bool,
         dq_controller: Option<DispatcherQueueController>,
     ) -> windows_core::Result<Self> {
         let adapter: IDXGIAdapter = unsafe { shared.dxgi_device.GetAdapter()? };
@@ -618,11 +662,20 @@ impl GpuBackdropCompositor {
 
         // Layer 1: Main notch / pill live GPU backdrop blur (tightly sized to active geometry)
         let tiny_size = Vector2 { X: 1.0, Y: 1.0 };
+        let initial_blur_brush = if initial_host_backdrop_enabled {
+            shared.blur_brush
+        } else {
+            None
+        };
         let main_pill_geom = compositor.CreateRoundedRectangleGeometry()?;
         let main_clip = compositor.CreateGeometricClipWithGeometry(&main_pill_geom)?;
         let main_backdrop_visual = compositor.CreateSpriteVisual()?;
         main_backdrop_visual.SetSize(tiny_size)?;
-        main_backdrop_visual.SetBrush(&shared.blur_brush)?;
+        if let Some(ref b) = initial_blur_brush {
+            main_backdrop_visual.SetBrush(b)?;
+        } else {
+            main_backdrop_visual.SetBrush(None::<&CompositionBrush>)?;
+        }
         main_backdrop_visual.SetClip(&main_clip.cast::<CompositionClip>()?)?;
         main_backdrop_visual.SetIsVisible(false)?;
 
@@ -631,7 +684,11 @@ impl GpuBackdropCompositor {
         let sub_clip = compositor.CreateGeometricClipWithGeometry(&sub_pill_geom)?;
         let sub_backdrop_visual = compositor.CreateSpriteVisual()?;
         sub_backdrop_visual.SetSize(tiny_size)?;
-        sub_backdrop_visual.SetBrush(&shared.blur_brush)?;
+        if let Some(ref b) = initial_blur_brush {
+            sub_backdrop_visual.SetBrush(b)?;
+        } else {
+            sub_backdrop_visual.SetBrush(None::<&CompositionBrush>)?;
+        }
         sub_backdrop_visual.SetClip(&sub_clip.cast::<CompositionClip>()?)?;
         sub_backdrop_visual.SetIsVisible(false)?;
 
@@ -654,7 +711,7 @@ impl GpuBackdropCompositor {
             width,
             height,
             blur_sigma,
-            host_backdrop_enabled: true,
+            host_backdrop_enabled: initial_host_backdrop_enabled,
             last_main: None,
             last_sub: None,
             last_main_was_pill: true,
@@ -668,7 +725,7 @@ impl GpuBackdropCompositor {
             main_backdrop_visual,
             _ui_visual: ui_visual,
             root,
-            blur_brush: shared.blur_brush,
+            blur_brush: initial_blur_brush,
             _target: target,
             compositor: shared.compositor,
             d2d_factory: shared.d2d_factory,
@@ -712,11 +769,15 @@ impl GpuBackdropCompositor {
         }
         let target_sigma = blur_sigma.max(1.0);
         if (self.blur_sigma - target_sigma).abs() > 0.25 {
-            if let Ok(new_brush) = create_blur_brush(&self.compositor, target_sigma) {
-                let _ = self.main_backdrop_visual.SetBrush(&new_brush);
-                let _ = self.sub_backdrop_visual.SetBrush(&new_brush);
-                self.blur_brush = new_brush;
-                self.blur_sigma = target_sigma;
+            self.blur_sigma = target_sigma;
+            if self.host_backdrop_enabled {
+                if let Ok(new_brush) = create_blur_brush(&self.compositor, target_sigma) {
+                    let _ = self.main_backdrop_visual.SetBrush(&new_brush);
+                    let _ = self.sub_backdrop_visual.SetBrush(&new_brush);
+                    self.blur_brush = Some(new_brush);
+                }
+            } else {
+                self.blur_brush = None;
             }
         }
         Ok(())
@@ -957,8 +1018,15 @@ impl GpuBackdropCompositor {
         if enabled {
             self.refresh_host_backdrop();
         } else {
+            let _ = self
+                .main_backdrop_visual
+                .SetBrush(None::<&CompositionBrush>);
+            let _ = self
+                .sub_backdrop_visual
+                .SetBrush(None::<&CompositionBrush>);
             let _ = self.main_backdrop_visual.SetIsVisible(false);
             let _ = self.sub_backdrop_visual.SetIsVisible(false);
+            self.blur_brush = None;
             self.last_main = None;
             self.last_sub = None;
             self.has_presented_full = false;
@@ -966,10 +1034,13 @@ impl GpuBackdropCompositor {
     }
 
     pub fn refresh_host_backdrop(&mut self) {
+        if !self.host_backdrop_enabled {
+            return;
+        }
         if let Ok(new_brush) = create_blur_brush(&self.compositor, self.blur_sigma) {
             let _ = self.main_backdrop_visual.SetBrush(&new_brush);
             let _ = self.sub_backdrop_visual.SetBrush(&new_brush);
-            self.blur_brush = new_brush;
+            self.blur_brush = Some(new_brush);
         }
         self.last_main = None;
         self.last_sub = None;

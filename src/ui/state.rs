@@ -215,7 +215,7 @@ pub struct IslandState {
 
 impl IslandState {
     pub fn new() -> Self {
-        let (bat, chg) = query_battery_status();
+        let (bat, chg, saver) = query_battery_status();
         let saved_theme = Self::load_saved_glass_theme();
         let saved_shape = Self::load_saved_shape();
         let saved_resting_lyrics = Self::load_saved_resting_lyrics();
@@ -246,7 +246,7 @@ impl IslandState {
             is_hovered: false,
             battery_percent: bat,
             is_charging: chg,
-            is_energy_saver: false,
+            is_energy_saver: saver,
             brightness_level: 50,
             has_initialized_brightness: false,
             volume_level: 50.0,
@@ -873,21 +873,9 @@ impl IslandState {
     }
 }
 
-fn query_battery_status() -> (u32, bool) {
-    unsafe {
-        let mut sps = windows::Win32::System::Power::SYSTEM_POWER_STATUS::default();
-        if windows::Win32::System::Power::GetSystemPowerStatus(&mut sps).is_ok() {
-            let percent = if sps.BatteryLifePercent != 255 {
-                sps.BatteryLifePercent as u32
-            } else {
-                100
-            };
-            let is_charging = sps.ACLineStatus == 1;
-            (percent, is_charging)
-        } else {
-            (100, false)
-        }
-    }
+fn query_battery_status() -> (u32, bool, bool) {
+    let ps = crate::system::power::PowerListener::query_power_status();
+    (ps.battery_percent, ps.is_charging, ps.is_energy_saver)
 }
 
 pub(crate) fn parse_saved_glass_theme(content: Option<&str>) -> GlassTheme {
@@ -928,15 +916,17 @@ pub(crate) fn parse_resting_lyrics_pref(content: Option<&str>) -> bool {
 }
 
 /// Computes target pill width for live resting lyrics with hysteresis so small line-length
-/// differences do not constantly resize the notch.
+/// differences do not constantly resize the notch, while never truncating lines that can fit.
 pub fn compute_resting_lyric_width(current_w: f32, text_w: f32, max_pill_w: f32, can_shrink: bool) -> f32 {
     let base_w = 256.0_f32;
     let clamped_max = max_pill_w.max(base_w);
-    // Reserve space for: 30px left battery ring + 38px right sound wave + 16px breathing pad = 84px
-    let desired = (text_w + 84.0).clamp(base_w, clamped_max);
+    // Inner text budget in layout.rs is (pill_w - 76px); reserve 88px (12px breathing pad) when growing.
+    let desired = (text_w + 88.0).clamp(base_w, clamped_max);
     let cur = current_w.clamp(base_w, clamped_max);
 
-    if desired > cur + 14.0 {
+    // Never truncate a line that can fit by growing: expand immediately whenever text_w exceeds
+    // the comfortable inner text budget (cur - 78.0), while keeping shrink hysteresis calm.
+    if (text_w > cur - 78.0 && desired > cur) || desired > cur + 14.0 {
         desired
     } else if can_shrink && (cur - desired) > 44.0 {
         desired
@@ -972,17 +962,20 @@ mod tests {
 
     #[test]
     fn test_resting_lyric_width_hysteresis() {
-        // Minor difference near 256px stays at 256px
-        assert_eq!(compute_resting_lyric_width(256.0, 175.0, 540.0, true), 256.0);
-        // Significantly longer line grows (> +14px threshold -> desired 384)
-        let wide = compute_resting_lyric_width(256.0, 300.0, 540.0, true);
-        assert!((wide - 384.0).abs() < 0.01);
-        // Small shrink (-28px) should stay at 388px to avoid visual jitter
-        assert_eq!(compute_resting_lyric_width(wide, 272.0, 540.0, true), wide);
+        // Line fitting comfortably inside 256px (inner budget 180px) stays at 256px (no jitter)
+        assert_eq!(compute_resting_lyric_width(256.0, 172.0, 580.0, true), 256.0);
+        // Line slightly overflowing inner budget (184px vs 180px) grows immediately instead of truncating
+        let slightly_wide = compute_resting_lyric_width(256.0, 184.0, 580.0, true);
+        assert!((slightly_wide - 272.0).abs() < 0.01);
+        // Significantly longer line grows to text_w + 88
+        let wide = compute_resting_lyric_width(256.0, 300.0, 580.0, true);
+        assert!((wide - 388.0).abs() < 0.01);
+        // Small shrink stays at 388px to avoid visual jitter
+        assert_eq!(compute_resting_lyric_width(wide, 272.0, 580.0, true), wide);
         // Large shrink (> 44px) is blocked while cooldown !can_shrink
-        assert_eq!(compute_resting_lyric_width(wide, 150.0, 540.0, false), wide);
+        assert_eq!(compute_resting_lyric_width(wide, 150.0, 580.0, false), wide);
         // Large shrink (> 44px) succeeds once cooldown expires
-        assert_eq!(compute_resting_lyric_width(wide, 150.0, 540.0, true), 256.0);
+        assert_eq!(compute_resting_lyric_width(wide, 150.0, 580.0, true), 256.0);
     }
 
     #[test]

@@ -22,7 +22,8 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IPersistFile,
-    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, STGM_READ,
+    CLSCTX_INPROC_SERVER, CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED,
+    STGM_READ,
 };
 use windows::Win32::System::Registry::{
     RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ,
@@ -34,29 +35,34 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_A,
-    VK_B, VK_D, VK_LWIN, VK_N, VK_R, VK_RETURN, VK_S, VK_SPACE, VK_VOLUME_DOWN, VK_VOLUME_MUTE,
-    VK_VOLUME_UP,
+    VK_B, VK_CONTROL, VK_D, VK_LWIN, VK_N, VK_O, VK_R, VK_RETURN, VK_S, VK_SPACE,
+    VK_VOLUME_DOWN, VK_VOLUME_MUTE, VK_VOLUME_UP,
+};
+use windows::Win32::UI::Accessibility::{
+    CUIAutomation, IUIAutomation, IUIAutomationInvokePattern, TreeScope_Descendants,
+    UIA_InvokePatternId,
 };
 use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, PROPERTYKEY};
 use windows::Win32::UI::Shell::{
-    IShellItem, IShellItemImageFactory, IShellLinkW, SHAppBarMessage,
-    SHCreateItemFromParsingName, SHGetFileInfoW, ShellExecuteW, ShellLink, ABM_GETSTATE,
-    ABM_SETSTATE, ABS_AUTOHIDE, APPBARDATA, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON,
-    SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_FILESYSPATH, SIGDN_NORMALDISPLAY, SIIGBF_BIGGERSIZEOK,
-    SIIGBF_ICONONLY,
+    FrameworkInputPane, IFrameworkInputPane, IShellItem, IShellItemImageFactory, IShellLinkW,
+    SHAppBarMessage, SHCreateItemFromParsingName, SHGetFileInfoW, SHLoadIndirectString,
+    ShellExecuteW, ShellLink, ABM_GETSTATE, ABM_SETSTATE, ABS_AUTOHIDE, APPBARDATA, SHFILEINFOW,
+    SHGFI_ICON, SHGFI_LARGEICON, SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_FILESYSPATH,
+    SIGDN_NORMALDISPLAY, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, CopyIcon, DestroyIcon, EnumChildWindows, EnumWindows, FindWindowExW,
-    FindWindowW, GetClassLongPtrW, GetClassNameW, GetClientRect, GetForegroundWindow, GetIconInfo,
-    GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId,
-    IsIconic, IsWindowVisible, IsZoomed, PeekMessageW, PostMessageW, SendMessageTimeoutW,
-    SetForegroundWindow, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos,
-    ShowWindowAsync, SwitchToThisWindow, GCLP_HICON, GCLP_HICONSM, GWL_EXSTYLE, GW_HWNDPREV,
-    GW_OWNER, HICON, HWND_TOPMOST, ICONINFO, LWA_ALPHA, MSG, PM_NOREMOVE, SC_TASKLIST,
-    SMTO_ABORTIFHUNG, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, SW_SHOWNOACTIVATE, WM_CLOSE,
-    WM_GETICON, WM_SYSCOMMAND, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
-    WS_EX_TRANSPARENT,
+    FindWindowW, GetClassLongPtrW, GetClassNameW, GetClientRect, GetDesktopWindow,
+    GetForegroundWindow, GetIconInfo, GetWindow, GetWindowLongPtrW, GetWindowLongW, GetWindowRect,
+    GetWindowTextW,
+    GetWindowThreadProcessId, IsIconic, IsWindowVisible, IsZoomed, PeekMessageW, PostMessageW,
+    SendMessageTimeoutW, SetForegroundWindow, SetLayeredWindowAttributes, SetWindowLongPtrW,
+    SetWindowPos, ShowWindowAsync, SwitchToThisWindow, GCLP_HICON, GCLP_HICONSM, GWL_EXSTYLE,
+    GWL_STYLE, GW_HWNDPREV, GW_OWNER, HICON, HWND_TOPMOST, ICONINFO, LWA_ALPHA, MSG, PM_NOREMOVE,
+    SC_TASKLIST, SMTO_ABORTIFHUNG, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, SW_SHOWNOACTIVATE,
+    WM_CLOSE, WM_GETICON, WM_SYSCOMMAND, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
+    WS_EX_TRANSPARENT, WS_VISIBLE,
 };
 
 #[link(name = "powrprof")]
@@ -90,6 +96,7 @@ unsafe fn create_shell_item_from_pidl(pidl: &[u8]) -> Option<IShellItem> {
 }
 
 pub const WM_APP_DOCK_SHELL_SYNC: u32 = 0x8025;
+pub const WM_APP_TRAY_HIDDEN_STATE: u32 = 0x8033;
 
 const DEFAULT_ICON_SIZE_PX: u32 = 42;
 const CURRENT_DOCK_SCHEMA_VERSION: u32 = 2;
@@ -112,6 +119,18 @@ static TASKBAR_HIDE_MUTEX: Mutex<()> = Mutex::new(());
 static WATCHDOG_STOP_EVENT: AtomicIsize = AtomicIsize::new(0);
 static TASKBAR_DESIRED_AUTOHIDE: AtomicBool = AtomicBool::new(false);
 static TASKBAR_ASYNC_PENDING: AtomicBool = AtomicBool::new(false);
+static TRAY_HAS_HIDDEN_ICONS: AtomicBool = AtomicBool::new(true);
+static TRAY_HIDDEN_PROBE_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+static TRAY_HIDDEN_LAST_PROBE_MS: AtomicU64 = AtomicU64::new(0);
+static VIRTUAL_KB_TOGGLE_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+struct VirtualKbToggleGuard;
+
+impl Drop for VirtualKbToggleGuard {
+    fn drop(&mut self) {
+        VIRTUAL_KB_TOGGLE_IN_FLIGHT.store(false, Ordering::Release);
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PinnedDockApp {
@@ -1885,6 +1904,27 @@ unsafe extern "system" fn find_core_window_pid_proc(hwnd: HWND, lparam: LPARAM) 
     BOOL(1)
 }
 
+pub(crate) fn is_window_obstructing_dock(
+    rect: RECT,
+    mon: RECT,
+    trigger_y: i32,
+    is_maximized: bool,
+) -> bool {
+    let mon_w = (mon.right - mon.left).max(1);
+    let overlap_x = (rect.right.min(mon.right) - rect.left.max(mon.left)).max(0);
+    let same_monitor = overlap_x > mon_w / 2 && rect.top < mon.bottom && rect.bottom > mon.top;
+    if !same_monitor {
+        return false;
+    }
+    let covers_width = overlap_x as f32 >= mon_w as f32 * 0.85;
+    let covers_bottom = rect.bottom >= trigger_y;
+    let is_fullscreen = rect.left <= mon.left + 4
+        && rect.top <= mon.top + 4
+        && rect.right >= mon.right - 4
+        && rect.bottom >= mon.bottom - 4;
+    (is_maximized || is_fullscreen || covers_width) && covers_bottom
+}
+
 unsafe extern "system" fn enum_dock_scan_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
     let state = unsafe { &mut *(lparam.0 as *mut DockScanState) };
     let raw_hwnd = hwnd.0 as isize;
@@ -1907,13 +1947,6 @@ unsafe extern "system" fn enum_dock_scan_proc(hwnd: HWND, lparam: LPARAM) -> BOO
         .is_ok()
     } && cloaked != 0
     {
-        return BOOL(1);
-    }
-
-    let ex_style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
-    let is_appwindow = (ex_style & WS_EX_APPWINDOW.0) != 0;
-    let is_toolwindow = (ex_style & WS_EX_TOOLWINDOW.0) != 0;
-    if is_toolwindow && !is_appwindow {
         return BOOL(1);
     }
 
@@ -1942,6 +1975,10 @@ unsafe extern "system" fn enum_dock_scan_proc(hwnd: HWND, lparam: LPARAM) -> BOO
         return BOOL(1);
     }
 
+    let ex_style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
+    let is_appwindow = (ex_style & WS_EX_APPWINDOW.0) != 0;
+    let is_toolwindow = (ex_style & WS_EX_TOOLWINDOW.0) != 0;
+
     let mut rect = RECT::default();
     let got_rect = unsafe {
         DwmGetWindowAttribute(
@@ -1957,24 +1994,20 @@ unsafe extern "system" fn enum_dock_scan_proc(hwnd: HWND, lparam: LPARAM) -> BOO
         return BOOL(1);
     }
 
-    // Bottom obstruction check (reuses same EnumWindows pass!)
-    if state.check_obstruction && !state.obstructed && !unsafe { IsIconic(hwnd).as_bool() } {
-        let mon = state.mon_rect;
-        let mon_w = (mon.right - mon.left).max(1);
-        let overlap_x = (rect.right.min(mon.right) - rect.left.max(mon.left)).max(0);
-        let same_monitor = overlap_x > mon_w / 2 && rect.top < mon.bottom && rect.bottom > mon.top;
-        if same_monitor {
-            let is_maximized = unsafe { IsZoomed(hwnd).as_bool() };
-            let covers_width = overlap_x as f32 >= mon_w as f32 * 0.85;
-            let covers_bottom = rect.bottom >= state.trigger_y;
-            let is_fullscreen = rect.left <= mon.left + 4
-                && rect.top <= mon.top + 4
-                && rect.right >= mon.right - 4
-                && rect.bottom >= mon.bottom - 4;
-            if (is_maximized || is_fullscreen || covers_width) && covers_bottom {
-                state.obstructed = true;
-            }
+    // Bottom obstruction check (reuses same EnumWindows pass, including foreground fullscreen toolwindows)
+    if state.check_obstruction
+        && !state.obstructed
+        && (!is_toolwindow || is_appwindow || raw_hwnd == state.fg_hwnd)
+        && !unsafe { IsIconic(hwnd).as_bool() }
+    {
+        let is_maximized = unsafe { IsZoomed(hwnd).as_bool() };
+        if is_window_obstructing_dock(rect, state.mon_rect, state.trigger_y, is_maximized) {
+            state.obstructed = true;
         }
+    }
+
+    if is_toolwindow && !is_appwindow {
+        return BOOL(1);
     }
 
     // Taskbar eligibility checks for open running app items
@@ -2577,7 +2610,325 @@ fn align_overflow_window_to_anchor(
     }
 }
 
-pub fn spawn_toggle_hidden_icons_overflow(tray_anchor: Option<(i32, i32)>) {
+struct ComThreadGuard(bool);
+
+impl ComThreadGuard {
+    fn init() -> Self {
+        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        Self(hr.is_ok())
+    }
+}
+
+impl Drop for ComThreadGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
+enum TrayChevronProbe {
+    Present,
+    ConfirmedAbsent,
+    Unknown,
+}
+
+fn monotonic_ms() -> u64 {
+    static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    EPOCH.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
+}
+
+pub fn tray_has_hidden_icons() -> bool {
+    TRAY_HAS_HIDDEN_ICONS.load(Ordering::Acquire)
+}
+
+struct ProbeInFlightGuard;
+
+impl Drop for ProbeInFlightGuard {
+    fn drop(&mut self) {
+        TRAY_HIDDEN_PROBE_IN_FLIGHT.store(false, Ordering::Release);
+    }
+}
+
+/// Asynchronously probes the Windows taskbar for the hidden-icons chevron button (`^`)
+/// so Zone 1 can switch smoothly between Hidden Icons and Touch Keyboard with zero UI stall.
+pub fn request_tray_hidden_icons_probe(notify_hwnd: HWND, force: bool) {
+    let now_ms = monotonic_ms();
+    let last_ms = TRAY_HIDDEN_LAST_PROBE_MS.load(Ordering::Acquire);
+    if !force && last_ms != 0 && now_ms.saturating_sub(last_ms) < 1500 {
+        return;
+    }
+    if TRAY_HIDDEN_PROBE_IN_FLIGHT
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    TRAY_HIDDEN_LAST_PROBE_MS.store(now_ms, Ordering::Release);
+    let notify_raw = notify_hwnd.0 as usize;
+
+    std::thread::spawn(move || {
+        let _in_flight = ProbeInFlightGuard;
+        let _com = ComThreadGuard::init();
+        let uia: Option<IUIAutomation> =
+            unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok() };
+        let probe = find_taskbar_hwnd()
+            .map(|tb| probe_tray_chevron(tb, uia.as_ref()))
+            .unwrap_or(TrayChevronProbe::Unknown);
+        let next_opt = match probe {
+            TrayChevronProbe::Present => Some(true),
+            TrayChevronProbe::ConfirmedAbsent => Some(false),
+            TrayChevronProbe::Unknown => None,
+        };
+        if let Some(next) = next_opt {
+            let prev = TRAY_HAS_HIDDEN_ICONS.swap(next, Ordering::AcqRel);
+            if prev != next && notify_raw != 0 {
+                unsafe {
+                    let _ = PostMessageW(
+                        HWND(notify_raw as *mut _),
+                        WM_APP_TRAY_HIDDEN_STATE,
+                        WPARAM(next as usize),
+                        LPARAM(0),
+                    );
+                }
+            }
+        }
+    });
+}
+
+fn push_unique_lower(names: &mut Vec<String>, raw: &str) {
+    let norm = raw.trim().to_lowercase();
+    if !norm.is_empty() && !names.iter().any(|n| n == &norm) {
+        names.push(norm);
+    }
+}
+
+fn resolve_system_tray_resource_names(resource_key: &str, fallbacks: &[&str]) -> Vec<String> {
+    let mut names = Vec::new();
+    let sys_root = std::env::var("SystemRoot")
+        .or_else(|_| std::env::var("windir"))
+        .ok();
+    if let Some(root) = sys_root {
+        let apps_dir = PathBuf::from(root).join("SystemApps");
+        if let Ok(entries) = fs::read_dir(apps_dir) {
+            let mut out_buf = [0u16; 256];
+            for entry in entries.flatten() {
+                let fname = entry.file_name();
+                let fname_str = fname.to_string_lossy();
+                let pkg = if fname_str.starts_with("MicrosoftWindows.Client.Core_") {
+                    Some("MicrosoftWindows.Client.Core")
+                } else if fname_str.starts_with("MicrosoftWindows.Client.CBS_") {
+                    Some("MicrosoftWindows.Client.CBS")
+                } else {
+                    None
+                };
+                if let Some(pkg_name) = pkg {
+                    let pri_path = entry.path().join("resources.pri");
+                    if pri_path.is_file() {
+                        let uri = format!(
+                            "@{{{}?ms-resource://{}/SystemTray/Resources/{}}}",
+                            pri_path.to_string_lossy(),
+                            pkg_name,
+                            resource_key
+                        );
+                        let uri_w: Vec<u16> = uri
+                            .encode_utf16()
+                            .chain(std::iter::once(0))
+                            .collect();
+                        out_buf.fill(0);
+                        if unsafe {
+                            SHLoadIndirectString(PCWSTR(uri_w.as_ptr()), &mut out_buf, None)
+                        }
+                        .is_ok()
+                        {
+                            let len = out_buf
+                                .iter()
+                                .position(|&c| c == 0)
+                                .unwrap_or(out_buf.len());
+                            if len > 0 {
+                                push_unique_lower(
+                                    &mut names,
+                                    &String::from_utf16_lossy(&out_buf[..len]),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for fallback in fallbacks {
+        push_unique_lower(&mut names, fallback);
+    }
+    names
+}
+
+fn resolve_localized_chevron_names() -> &'static [String] {
+    static NAMES: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    NAMES
+        .get_or_init(|| {
+            resolve_system_tray_resource_names(
+                "AutomationName_ChevronButton",
+                &[
+                    "show hidden icons",
+                    "notification chevron",
+                    "tampilkan ikon tersembunyi",
+                ],
+            )
+        })
+        .as_slice()
+}
+
+fn resolve_localized_touch_keyboard_names() -> &'static [String] {
+    static NAMES: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    NAMES
+        .get_or_init(|| {
+            resolve_system_tray_resource_names(
+                "AutomationName_TouchKeyboardButton",
+                &["touch keyboard", "keyboard sentuh"],
+            )
+        })
+        .as_slice()
+}
+
+pub(crate) fn is_touch_keyboard_uia_element(
+    automation_id: &str,
+    class_name: &str,
+    name: &str,
+    localized_kb_names: &[String],
+) -> bool {
+    if automation_id.eq_ignore_ascii_case("NotificationChevron")
+        || class_name.to_ascii_lowercase().contains("chevron")
+    {
+        return false;
+    }
+    if automation_id == "SystemTrayIcon" || automation_id.is_empty() {
+        let norm = name.trim().to_lowercase();
+        if !norm.is_empty()
+            && localized_kb_names
+                .iter()
+                .any(|c| norm == c.as_str() || norm.starts_with(c.as_str()))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) fn is_tray_chevron_uia_element(
+    automation_id: &str,
+    class_name: &str,
+    name: &str,
+    localized_chevron_names: &[String],
+) -> bool {
+    if automation_id.eq_ignore_ascii_case("NotificationChevron") {
+        return true;
+    }
+    if class_name.to_ascii_lowercase().contains("chevron") {
+        return true;
+    }
+    if automation_id == "SystemTrayIcon" || automation_id.is_empty() {
+        let norm = name.trim().to_lowercase();
+        if !norm.is_empty()
+            && localized_chevron_names
+                .iter()
+                .any(|c| norm == c.as_str() || norm.starts_with(c.as_str()))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn probe_tray_chevron(tb: HWND, uia: Option<&IUIAutomation>) -> TrayChevronProbe {
+    // 1. Windows 11 XAML taskbar: scan DesktopWindowContentBridge descendants via UIA.
+    let bridge = unsafe {
+        FindWindowExW(
+            tb,
+            HWND::default(),
+            w!("Windows.UI.Composition.DesktopWindowContentBridge"),
+            PCWSTR::null(),
+        )
+        .unwrap_or_default()
+    };
+    if bridge != HWND::default() {
+        if let Some(uia) = uia {
+            let localized = resolve_localized_chevron_names();
+            let mut saw_system_tray_icon = false;
+            let root_res = unsafe { uia.ElementFromHandle(bridge) };
+            let cond_res = unsafe { uia.CreateTrueCondition() };
+            if let (Ok(root), Ok(cond)) = (root_res, cond_res) {
+                if let Ok(arr) = unsafe { root.FindAll(TreeScope_Descendants, &cond) } {
+                    let count = unsafe { arr.Length().unwrap_or(0) };
+                    for i in 0..count {
+                        let Ok(el) = (unsafe { arr.GetElement(i) }) else {
+                            continue;
+                        };
+                        let aid = unsafe { el.CurrentAutomationId() }
+                            .map(|b| b.to_string())
+                            .unwrap_or_default();
+                        if aid == "SystemTrayIcon" {
+                            saw_system_tray_icon = true;
+                        }
+                        let cls = unsafe { el.CurrentClassName() }
+                            .map(|b| b.to_string())
+                            .unwrap_or_default();
+                        let name = unsafe { el.CurrentName() }
+                            .map(|b| b.to_string())
+                            .unwrap_or_default();
+                        if is_tray_chevron_uia_element(&aid, &cls, &name, localized) {
+                            let visible = match unsafe { el.CurrentBoundingRectangle() } {
+                                Ok(rc) => rc.right > rc.left && rc.bottom > rc.top,
+                                Err(_) => true,
+                            };
+                            if visible {
+                                return TrayChevronProbe::Present;
+                            }
+                        }
+                    }
+                    if saw_system_tray_icon {
+                        return TrayChevronProbe::ConfirmedAbsent;
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Windows 10 / legacy taskbar: check TrayNotifyWnd child Button WS_VISIBLE flag directly.
+    let tray_notify = unsafe {
+        FindWindowExW(
+            tb,
+            HWND::default(),
+            w!("TrayNotifyWnd"),
+            PCWSTR::null(),
+        )
+        .unwrap_or_default()
+    };
+    if tray_notify != HWND::default() {
+        let btn = unsafe {
+            FindWindowExW(
+                tray_notify,
+                HWND::default(),
+                w!("Button"),
+                PCWSTR::null(),
+            )
+            .unwrap_or_default()
+        };
+        if btn != HWND::default() {
+            let is_vis = (unsafe { GetWindowLongW(btn, GWL_STYLE) } as u32 & WS_VISIBLE.0) != 0;
+            return if is_vis {
+                TrayChevronProbe::Present
+            } else {
+                TrayChevronProbe::ConfirmedAbsent
+            };
+        }
+    }
+
+    TrayChevronProbe::Unknown
+}
+
+pub fn spawn_toggle_hidden_icons_overflow(tray_anchor: Option<(i32, i32)>, notify_hwnd: HWND) {
+    let notify_raw = notify_hwnd.0 as usize;
     if let Some(ov) = find_overflow_hwnd() {
         if unsafe { IsWindowVisible(ov).as_bool() } {
             OVERFLOW_WATCH_GEN.fetch_add(1, Ordering::SeqCst);
@@ -2586,6 +2937,7 @@ pub fn spawn_toggle_hidden_icons_overflow(tray_anchor: Option<(i32, i32)>) {
             }
             TASKBAR_SUPPRESS_HIDE.store(false, Ordering::SeqCst);
             enforce_hidden_taskbar_if_enabled();
+            request_tray_hidden_icons_probe(notify_hwnd, true);
             std::thread::spawn(|| {
                 std::thread::sleep(std::time::Duration::from_millis(60));
                 enforce_hidden_taskbar_if_enabled();
@@ -2605,13 +2957,13 @@ pub fn spawn_toggle_hidden_icons_overflow(tray_anchor: Option<(i32, i32)>) {
         TASKBAR_SUPPRESS_HIDE.store(true, Ordering::SeqCst);
 
         let hidden_mode = TASKBAR_HIDDEN_ACTIVE.load(Ordering::Relaxed);
-        let tb_opt = if hidden_mode { find_taskbar_hwnd() } else { None };
+        let tb_for_mask = if hidden_mode { find_taskbar_hwnd() } else { None };
         if hidden_mode {
             // Pre-mask ALL secondary taskbars invisibly before touching Explorer primary taskbar,
             // preventing Monitor 2's Shell_SecondaryTrayWnd from popping visible during Win+B.
             apply_secondary_taskbar_ghost_masks();
         }
-        if let Some(tb) = tb_opt {
+        if let Some(tb) = tb_for_mask {
             apply_taskbar_ghost_mask(tb);
             if !unsafe { IsWindowVisible(tb).as_bool() } {
                 unsafe {
@@ -2626,7 +2978,7 @@ pub fn spawn_toggle_hidden_icons_overflow(tray_anchor: Option<(i32, i32)>) {
         let _ = send_key_combo(&[VK_RETURN]);
         if hidden_mode {
             apply_secondary_taskbar_ghost_masks();
-            if let Some(tb) = tb_opt {
+            if let Some(tb) = tb_for_mask {
                 apply_taskbar_ghost_mask(tb);
             }
         }
@@ -2669,7 +3021,7 @@ pub fn spawn_toggle_hidden_icons_overflow(tray_anchor: Option<(i32, i32)>) {
         let mut dpi_state = OverflowDpiAnchorState::default();
         if became_visible {
             if hidden_mode {
-                if let Some(tb) = tb_opt {
+                if let Some(tb) = tb_for_mask {
                     apply_taskbar_ghost_mask(tb);
                 }
                 apply_secondary_taskbar_ghost_masks();
@@ -2691,6 +3043,7 @@ pub fn spawn_toggle_hidden_icons_overflow(tray_anchor: Option<(i32, i32)>) {
                 }
             }
         } else {
+            request_tray_hidden_icons_probe(HWND(notify_raw as *mut _), true);
             std::thread::sleep(std::time::Duration::from_millis(300));
         }
 
@@ -2711,6 +3064,7 @@ pub fn spawn_toggle_hidden_icons_overflow(tray_anchor: Option<(i32, i32)>) {
         }
 
         if OVERFLOW_WATCH_GEN.load(Ordering::SeqCst) == watch_gen {
+            request_tray_hidden_icons_probe(HWND(notify_raw as *mut _), true);
             TASKBAR_SUPPRESS_HIDE.store(false, Ordering::SeqCst);
             enforce_hidden_taskbar_if_enabled();
             std::thread::sleep(std::time::Duration::from_millis(120));
@@ -2726,6 +3080,190 @@ pub fn spawn_toggle_hidden_icons_overflow(tray_anchor: Option<(i32, i32)>) {
                 }
             }
         }
+    });
+}
+
+const CLSID_UI_HOST_NO_LAUNCH: windows::core::GUID =
+    windows::core::GUID::from_u128(0x4ce576fa_83dc_4f88_951c_9d0782b4e376);
+const IID_ITIP_INVOCATION: windows::core::GUID =
+    windows::core::GUID::from_u128(0x37c994e7_432b_4834_a2f7_dce1f13b834b);
+
+#[repr(C)]
+struct ITipInvocationVtbl {
+    _query_interface: usize,
+    _add_ref: usize,
+    release: unsafe extern "system" fn(*mut core::ffi::c_void) -> u32,
+    toggle: unsafe extern "system" fn(*mut core::ffi::c_void, HWND) -> windows::core::HRESULT,
+}
+
+fn is_touch_keyboard_open() -> bool {
+    unsafe {
+        CoCreateInstance::<_, IFrameworkInputPane>(
+            &FrameworkInputPane,
+            None,
+            CLSCTX_INPROC_SERVER,
+        )
+        .and_then(|pane| pane.Location())
+        .map(|rc| rc.right > rc.left && rc.bottom > rc.top)
+        .unwrap_or(false)
+    }
+}
+
+fn wait_for_touch_keyboard_state(expected_open: bool, attempts: usize, step_ms: u64) -> bool {
+    for _ in 0..attempts {
+        if is_touch_keyboard_open() == expected_open {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(step_ms));
+    }
+    is_touch_keyboard_open() == expected_open
+}
+
+unsafe fn try_toggle_touch_keyboard_com(target_hwnd: HWND) -> bool {
+    let ctx = CLSCTX_LOCAL_SERVER | CLSCTX_INPROC_SERVER;
+    let Ok(unk) = (unsafe {
+        CoCreateInstance::<_, windows::core::IUnknown>(&CLSID_UI_HOST_NO_LAUNCH, None, ctx)
+    }) else {
+        return false;
+    };
+    let mut tip_ptr: *mut core::ffi::c_void = null_mut();
+    let hr = unsafe { unk.query(&IID_ITIP_INVOCATION, &mut tip_ptr) };
+    if hr.0 < 0 || tip_ptr.is_null() {
+        return false;
+    }
+    let vtbl = unsafe { &**(tip_ptr as *const *const ITipInvocationVtbl) };
+    let hwnd = if target_hwnd == HWND::default() {
+        unsafe { GetDesktopWindow() }
+    } else {
+        target_hwnd
+    };
+    let toggle_hr = unsafe { (vtbl.toggle)(tip_ptr, hwnd) };
+    let _ = unsafe { (vtbl.release)(tip_ptr) };
+    toggle_hr.0 >= 0
+}
+
+fn try_invoke_taskbar_touch_keyboard() -> bool {
+    let Some(tb) = find_taskbar_hwnd() else {
+        return false;
+    };
+    let bridge = unsafe {
+        FindWindowExW(
+            tb,
+            HWND::default(),
+            w!("Windows.UI.Composition.DesktopWindowContentBridge"),
+            PCWSTR::null(),
+        )
+        .unwrap_or_default()
+    };
+    if bridge == HWND::default() {
+        return false;
+    }
+    let Ok(uia) = (unsafe {
+        CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
+    }) else {
+        return false;
+    };
+    let Ok(root) = (unsafe { uia.ElementFromHandle(bridge) }) else {
+        return false;
+    };
+    let Ok(cond) = (unsafe { uia.CreateTrueCondition() }) else {
+        return false;
+    };
+    let Ok(arr) = (unsafe { root.FindAll(TreeScope_Descendants, &cond) }) else {
+        return false;
+    };
+    let localized = resolve_localized_touch_keyboard_names();
+    let count = unsafe { arr.Length().unwrap_or(0) };
+    for i in 0..count {
+        let Ok(el) = (unsafe { arr.GetElement(i) }) else {
+            continue;
+        };
+        let aid = unsafe { el.CurrentAutomationId() }
+            .map(|b| b.to_string())
+            .unwrap_or_default();
+        let cls = unsafe { el.CurrentClassName() }
+            .map(|b| b.to_string())
+            .unwrap_or_default();
+        let name = unsafe { el.CurrentName() }
+            .map(|b| b.to_string())
+            .unwrap_or_default();
+        if is_touch_keyboard_uia_element(&aid, &cls, &name, localized) {
+            if let Ok(pat) = unsafe {
+                el.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
+            } {
+                if unsafe { pat.Invoke() }.is_ok() {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+pub fn spawn_toggle_virtual_keyboard(notify_hwnd: HWND) {
+    if VIRTUAL_KB_TOGGLE_IN_FLIGHT
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    let notify_raw = notify_hwnd.0 as usize;
+    std::thread::spawn(move || {
+        let _guard = VirtualKbToggleGuard;
+        let _com = ComApartmentGuard::enter();
+
+        // Allow WM_LBUTTONUP mouse-click processing to settle before toggling the touch keyboard.
+        std::thread::sleep(std::time::Duration::from_millis(30));
+
+        let was_open = is_touch_keyboard_open();
+        let want_open = !was_open;
+        let desktop = unsafe { GetDesktopWindow() };
+        let fg = unsafe { GetForegroundWindow() };
+
+        // Tier 1: Direct COM ITipInvocation::Toggle (Desktop HWND, then foreground HWND).
+        let mut ok = unsafe { try_toggle_touch_keyboard_com(desktop) }
+            && wait_for_touch_keyboard_state(want_open, 5, 45);
+        if !ok && fg != HWND::default() && fg != desktop {
+            let _ = unsafe { try_toggle_touch_keyboard_com(fg) };
+            ok = wait_for_touch_keyboard_state(want_open, 4, 45);
+        }
+
+        // Tier 2: Native Windows 11 taskbar "Touch Keyboard" UIA InvokePattern (works while SW_HIDE).
+        if !ok && is_touch_keyboard_open() != want_open && try_invoke_taskbar_touch_keyboard() {
+            ok = wait_for_touch_keyboard_state(want_open, 6, 50);
+        }
+
+        // Tier 3: Launch TabTip.exe via ShellExecuteW (required because TabTip has uiAccess="true";
+        // CreateProcessW / Command::new fails with ERROR_ELEVATION_REQUIRED 740) and retry COM Toggle.
+        if !ok && want_open && !is_touch_keyboard_open() {
+            if let Ok(common_pf) = std::env::var("CommonProgramFiles") {
+                let tabtip = PathBuf::from(common_pf)
+                    .join("microsoft shared")
+                    .join("ink")
+                    .join("TabTip.exe");
+                if tabtip.is_file() {
+                    shell_open_target(&tabtip.to_string_lossy(), "", "open");
+                    for _ in 0..4 {
+                        std::thread::sleep(std::time::Duration::from_millis(200));
+                        if is_touch_keyboard_open() {
+                            break;
+                        }
+                        let _ = unsafe { try_toggle_touch_keyboard_com(desktop) };
+                        if wait_for_touch_keyboard_state(true, 3, 50) {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Tier 4: Ultimate OSK shortcut fallback when opening.
+        if want_open && !is_touch_keyboard_open() {
+            let _ = send_key_combo(&[VK_LWIN, VK_CONTROL, VK_O]);
+        }
+
+        enforce_hidden_taskbar_if_enabled();
+        request_tray_hidden_icons_probe(HWND(notify_raw as *mut _), true);
     });
 }
 
@@ -4216,5 +4754,218 @@ mod tests {
             None
         );
         assert_eq!(parse_watchdog_args_from(["--other", "12345", "1"]), None);
+    }
+
+    #[test]
+    fn test_is_tray_chevron_uia_element() {
+        let names = vec![
+            "show hidden icons".to_string(),
+            "notification chevron".to_string(),
+            "tampilkan ikon tersembunyi".to_string(),
+            "versteckte symbole einblenden".to_string(),
+        ];
+        assert!(is_tray_chevron_uia_element(
+            "SystemTrayIcon",
+            "SystemTray.NormalButton",
+            "Show Hidden Icons",
+            &names
+        ));
+        assert!(is_tray_chevron_uia_element(
+            "SystemTrayIcon",
+            "SystemTray.NormalButton",
+            "Show Hidden Icons Hide",
+            &names
+        ));
+        assert!(is_tray_chevron_uia_element(
+            "SystemTrayIcon",
+            "SystemTray.NormalButton",
+            "Show Hidden Icons Show hidden icons",
+            &names
+        ));
+        assert!(is_tray_chevron_uia_element(
+            "SystemTrayIcon",
+            "SystemTray.NormalButton",
+            "  Tampilkan ikon tersembunyi  ",
+            &names
+        ));
+        assert!(is_tray_chevron_uia_element(
+            "SystemTrayIcon",
+            "SystemTray.NormalButton",
+            "Versteckte Symbole einblenden",
+            &names
+        ));
+        assert!(is_tray_chevron_uia_element(
+            "",
+            "SystemTray.ChevronIconView",
+            "",
+            &names
+        ));
+        assert!(is_tray_chevron_uia_element(
+            "NotificationChevron",
+            "Button",
+            "",
+            &names
+        ));
+
+        // Non-chevron tray icons must never match
+        assert!(!is_tray_chevron_uia_element(
+            "SystemTrayIcon",
+            "SystemTray.NormalButton",
+            "Touch Keyboard",
+            &names
+        ));
+        assert!(!is_tray_chevron_uia_element(
+            "SystemTrayIcon",
+            "SystemTray.AccentButton",
+            "Network ExampleWiFi\nInternet access",
+            &names
+        ));
+        assert!(!is_tray_chevron_uia_element(
+            "SystemTrayIcon",
+            "SystemTray.OmniButtonCenter",
+            "Volume Speakers: 50%",
+            &names
+        ));
+        assert!(!is_tray_chevron_uia_element(
+            "SystemTrayIcon",
+            "SystemTray.AccentButton",
+            "Power Battery status: 80% remaining",
+            &names
+        ));
+        assert!(!is_tray_chevron_uia_element(
+            "SystemTrayIcon",
+            "SystemTray.OmniButtonLeft",
+            "Clock 12:00 PM\n1/1/2026",
+            &names
+        ));
+        assert!(!is_tray_chevron_uia_element(
+            "SystemTrayIcon",
+            "SystemTray.ShowDesktopButton",
+            "Show Desktop",
+            &names
+        ));
+    }
+
+    #[test]
+    fn test_is_touch_keyboard_uia_element() {
+        let names = vec!["touch keyboard".to_string(), "keyboard sentuh".to_string()];
+        assert!(is_touch_keyboard_uia_element(
+            "SystemTrayIcon",
+            "SystemTray.NormalButton",
+            "Touch Keyboard",
+            &names
+        ));
+        assert!(is_touch_keyboard_uia_element(
+            "SystemTrayIcon",
+            "SystemTray.NormalButton",
+            "  Keyboard Sentuh  ",
+            &names
+        ));
+        assert!(is_touch_keyboard_uia_element(
+            "SystemTrayIcon",
+            "SystemTray.NormalButton",
+            "Touch Keyboard Show",
+            &names
+        ));
+
+        // Chevron and unrelated tray icons must never match
+        assert!(!is_touch_keyboard_uia_element(
+            "SystemTrayIcon",
+            "SystemTray.NormalButton",
+            "Show Hidden Icons Hide",
+            &names
+        ));
+        assert!(!is_touch_keyboard_uia_element(
+            "NotificationChevron",
+            "Button",
+            "Touch Keyboard",
+            &names
+        ));
+        assert!(!is_touch_keyboard_uia_element(
+            "",
+            "SystemTray.ChevronIconView",
+            "Touch Keyboard",
+            &names
+        ));
+        assert!(!is_touch_keyboard_uia_element(
+            "SystemTrayIcon",
+            "SystemTray.AccentButton",
+            "Network ExampleWiFi\nInternet access",
+            &names
+        ));
+        assert!(!is_touch_keyboard_uia_element(
+            "SystemTrayIcon",
+            "SystemTray.OmniButtonCenter",
+            "Volume Speakers: 50%",
+            &names
+        ));
+        assert!(!is_touch_keyboard_uia_element(
+            "SystemTrayIcon",
+            "SystemTray.OmniButtonLeft",
+            "Clock 12:00 PM\n1/1/2026",
+            &names
+        ));
+    }
+
+    #[test]
+    fn test_is_window_obstructing_dock() {
+        let mon = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        let trigger_y = 1080 - 64;
+
+        // Maximized window reaching bottom trigger band
+        assert!(is_window_obstructing_dock(
+            RECT {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1040,
+            },
+            mon,
+            trigger_y,
+            true
+        ));
+        // Borderless fullscreen
+        assert!(is_window_obstructing_dock(mon, mon, trigger_y, false));
+        // Wide window covering bottom band without IsZoomed
+        assert!(is_window_obstructing_dock(
+            RECT {
+                left: 40,
+                top: 80,
+                right: 1880,
+                bottom: 1030,
+            },
+            mon,
+            trigger_y,
+            false
+        ));
+        // Small centered windowed app
+        assert!(!is_window_obstructing_dock(
+            RECT {
+                left: 300,
+                top: 150,
+                right: 1400,
+                bottom: 900,
+            },
+            mon,
+            trigger_y,
+            false
+        ));
+        // Fullscreen window on a different monitor
+        assert!(!is_window_obstructing_dock(
+            RECT {
+                left: 1920,
+                top: 0,
+                right: 3840,
+                bottom: 1080,
+            },
+            mon,
+            trigger_y,
+            true
+        ));
     }
 }

@@ -4,25 +4,27 @@
 //! Uses RegisterPowerSettingNotification to receive WM_POWERBROADCAST on charger events,
 //! and runs a lightweight background heartbeat thread to guarantee live battery updates.
 
+use std::mem::size_of;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
-use windows::core::GUID;
-use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, WPARAM};
+use windows::core::w;
+use windows::System::Power::{EnergySaverStatus, PowerManager};
+use windows::Win32::Foundation::{ERROR_SUCCESS, HANDLE, HWND, LPARAM, WPARAM};
 use windows::Win32::System::Power::{
     GetSystemPowerStatus, RegisterPowerSettingNotification, HPOWERNOTIFY, SYSTEM_POWER_STATUS,
+};
+use windows::Win32::System::Registry::{
+    RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ, REG_DWORD,
+    REG_VALUE_TYPE,
+};
+pub use windows::Win32::System::SystemServices::{
+    GUID_ACDC_POWER_SOURCE, GUID_BATTERY_PERCENTAGE_REMAINING, GUID_POWER_SAVING_STATUS,
 };
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, DEVICE_NOTIFY_WINDOW_HANDLE};
 
 pub const WM_APP_POWER_CHANGED: u32 = 0x8003;
-
-// GUID_ACDC_POWER_SOURCE: 5d3e9a59-e9d5-4b00-ac24-aad55b705571
-pub const GUID_ACDC_POWER_SOURCE: GUID = GUID::from_u128(0x5d3e9a59_e9d5_4b00_ac24_aad55b705571);
-// GUID_POWER_SAVING_STATUS: e00958d0-c213-4ace-ac77-fc0d7b03865d
-pub const GUID_POWER_SAVING_STATUS: GUID = GUID::from_u128(0xe00958d0_c213_4ace_ac77_fc0d7b03865d);
-// GUID_BATTERY_PERCENTAGE_REMAINING: a7ad8041-b45a-4cae-87a3-eecbb468a9e1
-pub const GUID_BATTERY_PERCENTAGE_REMAINING: GUID = GUID::from_u128(0xa7ad8041_b45a_4cae_87a3_eecbb468a9e1);
 
 pub struct PowerListener {
     notify_acdc: Option<HPOWERNOTIFY>,
@@ -113,11 +115,17 @@ impl PowerListener {
     }
 
     pub fn query_power_status() -> PowerState {
+        let winrt_on = PowerManager::EnergySaverStatus()
+            .map(|s| s == EnergySaverStatus::On)
+            .unwrap_or(false);
+        let reg_state = read_hklm_energy_saver_state();
+
         unsafe {
             let mut sps = SYSTEM_POWER_STATUS::default();
             if GetSystemPowerStatus(&mut sps).is_ok() {
                 let is_charging = sps.ACLineStatus == 1;
-                let is_energy_saver = sps.SystemStatusFlag == 1;
+                let is_energy_saver =
+                    combine_energy_saver_signals(sps.SystemStatusFlag, winrt_on, reg_state);
                 let battery_percent = if sps.BatteryLifePercent <= 100 {
                     sps.BatteryLifePercent as u32
                 } else {
@@ -133,11 +141,81 @@ impl PowerListener {
             } else {
                 PowerState {
                     is_charging: true,
-                    is_energy_saver: false,
+                    is_energy_saver: combine_energy_saver_signals(0, winrt_on, reg_state),
                     battery_percent: 100,
                     has_battery: false,
                 }
             }
         }
+    }
+}
+
+pub(crate) fn combine_energy_saver_signals(
+    sys_status_flag: u8,
+    winrt_on: bool,
+    reg_state: Option<u32>,
+) -> bool {
+    sys_status_flag == 1 || winrt_on || reg_state == Some(1)
+}
+
+fn read_hklm_energy_saver_state() -> Option<u32> {
+    unsafe {
+        let mut hkey = HKEY::default();
+        if RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            w!("SYSTEM\\CurrentControlSet\\Control\\Power"),
+            0,
+            KEY_READ,
+            &mut hkey,
+        )
+        .is_err()
+        {
+            return None;
+        }
+        let mut reg_type = REG_VALUE_TYPE::default();
+        let mut raw: u32 = 0;
+        let mut byte_len = size_of::<u32>() as u32;
+        let res = RegQueryValueExW(
+            hkey,
+            w!("EnergySaverState"),
+            None,
+            Some(&mut reg_type),
+            Some(&mut raw as *mut u32 as *mut u8),
+            Some(&mut byte_len),
+        );
+        let _ = RegCloseKey(hkey);
+        if res == ERROR_SUCCESS && reg_type == REG_DWORD && byte_len == size_of::<u32>() as u32 {
+            Some(raw)
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_official_power_setting_guids() {
+        assert_eq!(
+            GUID_POWER_SAVING_STATUS,
+            windows::core::GUID::from_u128(0xe00958c0_c213_4ace_ac77_fecced2eeea5)
+        );
+        assert_eq!(
+            GUID_ACDC_POWER_SOURCE,
+            windows::core::GUID::from_u128(0x5d3e9a59_e9d5_4b00_a6bd_ff34ff516548)
+        );
+    }
+
+    #[test]
+    fn test_combine_energy_saver_signals() {
+        assert!(!combine_energy_saver_signals(0, false, None));
+        assert!(!combine_energy_saver_signals(0, false, Some(0)));
+        assert!(!combine_energy_saver_signals(0, false, Some(2)));
+        assert!(combine_energy_saver_signals(1, false, None));
+        assert!(combine_energy_saver_signals(0, true, None));
+        assert!(combine_energy_saver_signals(0, false, Some(1)));
+        assert!(combine_energy_saver_signals(1, true, Some(1)));
     }
 }

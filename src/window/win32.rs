@@ -83,9 +83,30 @@ pub fn is_system_transparency_enabled() -> bool {
     }
 }
 
+/// Queries WinRT `Windows.UI.ViewManagement.UISettings::AdvancedEffectsEnabled()`.
+/// Returns `false` when Windows DWM disables transparency/backdrop effects (including Windows 11 24H2+
+/// Energy Saver on AC or DC power, Settings > Transparency Effects off, or RDP/accessibility policy).
+pub fn is_advanced_effects_enabled() -> bool {
+    windows::UI::ViewManagement::UISettings::new()
+        .and_then(|ui| ui.AdvancedEffectsEnabled())
+        .unwrap_or(true)
+}
+
 #[inline]
-pub(crate) fn should_use_gpu_host_backdrop(transparency_enabled: bool, energy_saver: bool) -> bool {
-    transparency_enabled && !energy_saver
+pub(crate) fn should_use_gpu_host_backdrop(
+    transparency_enabled: bool,
+    advanced_effects_enabled: bool,
+    energy_saver: bool,
+) -> bool {
+    transparency_enabled && advanced_effects_enabled && !energy_saver
+}
+
+pub fn is_system_gpu_host_backdrop_allowed(energy_saver: bool) -> bool {
+    should_use_gpu_host_backdrop(
+        is_system_transparency_enabled(),
+        is_advanced_effects_enabled(),
+        energy_saver,
+    )
 }
 
 /// Re-asserts `DWMWA_USE_HOSTBACKDROPBRUSH` and notifies DWM frame composition non-destructively.
@@ -100,6 +121,32 @@ pub fn reapply_hwnd_host_backdrop(hwnd: HWND) {
             hwnd,
             DWMWA_USE_HOSTBACKDROPBRUSH,
             &enable as *const _ as *const _,
+            size_of::<BOOL>() as u32,
+        );
+        let _ = SetWindowPos(
+            hwnd,
+            HWND::default(),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
+    }
+}
+
+/// Disables `DWMWA_USE_HOSTBACKDROPBRUSH` and notifies DWM frame composition non-destructively.
+/// Caller must NOT hold global UI locks across `SetWindowPos`.
+pub fn disable_hwnd_host_backdrop(hwnd: HWND) {
+    if hwnd.is_invalid() || hwnd.0.is_null() {
+        return;
+    }
+    unsafe {
+        let disable = BOOL(0);
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_HOSTBACKDROPBRUSH,
+            &disable as *const _ as *const _,
             size_of::<BOOL>() as u32,
         );
         let _ = SetWindowPos(
@@ -262,11 +309,26 @@ unsafe impl Send for Win32LayeredWindow {}
 pub type WndProcFn = unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT;
 
 impl Win32LayeredWindow {
-    pub fn has_gpu_backdrop(&self) -> bool {
+    pub fn has_gpu_compositor(&self) -> bool {
         self.gpu.is_some()
     }
 
+    pub fn has_gpu_backdrop(&self) -> bool {
+        self.gpu
+            .as_ref()
+            .map(|g| g.is_host_backdrop_enabled())
+            .unwrap_or(false)
+    }
+
     pub fn shared_gpu_context(&self) -> Option<GpuSharedContext> {
+        if self.has_gpu_backdrop() {
+            self.gpu.as_ref().map(|g| g.shared_context())
+        } else {
+            None
+        }
+    }
+
+    pub fn shared_gpu_compositor_context(&self) -> Option<GpuSharedContext> {
         self.gpu.as_ref().map(|g| g.shared_context())
     }
 
@@ -596,23 +658,24 @@ impl Win32LayeredWindow {
             let mut gpu_opt = None;
             let mut gpu_hwnd_opt = None;
 
-            let allow_gpu = !matches!(gpu_mode, GpuWindowMode::GdiOnly)
-                && should_use_gpu_host_backdrop(
-                    is_system_transparency_enabled(),
-                    crate::system::power::PowerListener::query_power_status().is_energy_saver,
-                );
+            let allow_host_backdrop = is_system_gpu_host_backdrop_allowed(
+                crate::system::power::PowerListener::query_power_status().is_energy_saver,
+            );
+            let try_gpu_compositor = !matches!(gpu_mode, GpuWindowMode::GdiOnly);
 
-            if allow_gpu {
+            if try_gpu_compositor {
                 // 1. Try Native GPU Composition path first (WS_EX_NOREDIRECTIONBITMAP + HostBackdropBlur).
                 // On Windows 10 (< Build 22000), DWMWA_USE_HOSTBACKDROPBRUSH returns E_INVALIDARG and
                 // we immediately fall back to GDI frosted-glass without rendering a black box.
+                // When Energy Saver / AdvancedEffectsEnabled == false on Windows 11, keep the GPU
+                // SwapChain compositor for seamless live recovery but leave HostBackdropBrush disabled.
                 let gpu_hwnd =
                     create_hwnd(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP)?;
-                let use_host_backdrop = BOOL(1);
+                let probe_host_backdrop = BOOL(1);
                 let dwm_ok = match DwmSetWindowAttribute(
                     gpu_hwnd,
                     DWMWA_USE_HOSTBACKDROPBRUSH,
-                    &use_host_backdrop as *const _ as *const _,
+                    &probe_host_backdrop as *const _ as *const _,
                     size_of::<BOOL>() as u32,
                 ) {
                     Ok(()) => true,
@@ -622,29 +685,50 @@ impl Win32LayeredWindow {
                     }
                 };
                 if dwm_ok {
+                    if !allow_host_backdrop {
+                        // Reset DWMWA_USE_HOSTBACKDROPBRUSH to 0 BEFORE creating GpuBackdropCompositor
+                        // so DWM never binds a black host-backdrop slot on Energy Saver startup.
+                        let disable_host_backdrop = BOOL(0);
+                        let _ = DwmSetWindowAttribute(
+                            gpu_hwnd,
+                            DWMWA_USE_HOSTBACKDROPBRUSH,
+                            &disable_host_backdrop as *const _ as *const _,
+                            size_of::<BOOL>() as u32,
+                        );
+                    }
                     let blur_sigma = super::gpu_backdrop::GPU_BLUR_STANDARD_DEVIATION * dpi_scale;
                     let comp_res = match gpu_mode {
-                        GpuWindowMode::Primary => GpuBackdropCompositor::new_with_blur(
-                            gpu_hwnd, width, height, blur_sigma,
-                        ),
+                        GpuWindowMode::Primary => {
+                            GpuBackdropCompositor::new_with_blur_and_host_backdrop(
+                                gpu_hwnd,
+                                width,
+                                height,
+                                blur_sigma,
+                                allow_host_backdrop,
+                            )
+                        }
                         GpuWindowMode::Shared(shared) => {
-                            GpuBackdropCompositor::new_shared_with_blur(
+                            GpuBackdropCompositor::new_shared_with_blur_and_host_backdrop(
                                 gpu_hwnd,
                                 width,
                                 height,
                                 shared,
                                 blur_sigma,
+                                allow_host_backdrop,
                             )
                         }
                         GpuWindowMode::GdiOnly => unreachable!(),
                     };
                     if let Ok(gpu) = comp_res {
-                        let _ = DwmSetWindowAttribute(
-                            gpu_hwnd,
-                            DWMWA_USE_HOSTBACKDROPBRUSH,
-                            &use_host_backdrop as *const _ as *const _,
-                            size_of::<BOOL>() as u32,
-                        );
+                        if allow_host_backdrop {
+                            let enable_host_backdrop = BOOL(1);
+                            let _ = DwmSetWindowAttribute(
+                                gpu_hwnd,
+                                DWMWA_USE_HOSTBACKDROPBRUSH,
+                                &enable_host_backdrop as *const _ as *const _,
+                                size_of::<BOOL>() as u32,
+                            );
+                        }
                         gpu_opt = Some(gpu);
                         gpu_hwnd_opt = Some(gpu_hwnd);
                     }
@@ -950,10 +1034,14 @@ mod tests {
 
     #[test]
     fn test_should_use_gpu_host_backdrop() {
-        assert!(should_use_gpu_host_backdrop(true, false));
-        assert!(!should_use_gpu_host_backdrop(false, false));
-        assert!(!should_use_gpu_host_backdrop(true, true));
-        assert!(!should_use_gpu_host_backdrop(false, true));
+        assert!(should_use_gpu_host_backdrop(true, true, false));
+        assert!(!should_use_gpu_host_backdrop(false, true, false));
+        assert!(!should_use_gpu_host_backdrop(true, false, false));
+        assert!(!should_use_gpu_host_backdrop(false, false, false));
+        assert!(!should_use_gpu_host_backdrop(true, true, true));
+        assert!(!should_use_gpu_host_backdrop(false, true, true));
+        assert!(!should_use_gpu_host_backdrop(true, false, true));
+        assert!(!should_use_gpu_host_backdrop(false, false, true));
     }
 }
 

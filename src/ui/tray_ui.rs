@@ -44,6 +44,7 @@ pub struct TrayTelemetry {
     pub has_battery: bool,
     pub unread_notifications: bool,
     pub use_24h: bool,
+    pub has_hidden_icons: bool,
 }
 
 impl Default for TrayTelemetry {
@@ -58,6 +59,7 @@ impl Default for TrayTelemetry {
             has_battery: true,
             unread_notifications: false,
             use_24h: false,
+            has_hidden_icons: true,
         }
     }
 }
@@ -293,6 +295,21 @@ impl TrayUiState {
         self.last_luminance_sample = None;
     }
 
+    pub fn set_gpu_backdrop_mode(
+        &mut self,
+        has_gpu_backdrop: bool,
+        phys_w: usize,
+        phys_h: usize,
+        dpi_scale: f32,
+    ) {
+        let s = dpi_scale.clamp(0.75, 3.0);
+        self.logical_w = phys_w as f32 / s;
+        self.backdrop_blur
+            .set_probe_only(has_gpu_backdrop, phys_w, phys_h, s);
+        self.last_luminance_sample = None;
+        self.prev_clear_rect = None;
+    }
+
     pub fn invalidate_luminance_cache(&mut self) {
         self.last_luminance_sample = None;
     }
@@ -426,6 +443,32 @@ impl TrayUiState {
     }
 
     /// Updates cursor hover state; returns `false` on intra-zone movement so CPU/GPU stay at 0%.
+    pub fn is_screen_point_in_hover_zone(
+        &self,
+        screen_x: i32,
+        screen_y: i32,
+        win_x: i32,
+        win_y: i32,
+        dpi_scale: f32,
+    ) -> bool {
+        let s = dpi_scale.clamp(0.75, 3.0);
+        let lx = (screen_x - win_x) as f32 / s;
+        let ly = (screen_y - win_y) as f32 / s;
+        if self.auto_hidden && self.reveal_spring.current <= 0.25 {
+            return lx >= (self.logical_w - PEEK_STRIP_W as f32 - 8.0)
+                && lx <= self.logical_w + 4.0
+                && ly >= TRAY_CANVAS_H as f32 - 14.0
+                && ly <= TRAY_CANVAS_H as f32 + 4.0;
+        }
+        if let Some(ref lay) = self.last_layout {
+            return lx >= lay.bar_x - 12.0
+                && lx <= self.logical_w + 4.0
+                && ly >= (lay.bar_y - 8.0).max(0.0)
+                && ly <= TRAY_CANVAS_H as f32 + 4.0;
+        }
+        false
+    }
+
     pub fn update_pointer_move(&mut self, local_x: f32, local_y: f32, smart_autohide: bool) -> bool {
         let reveal = self.reveal_spring.current;
         let cw = self.logical_w.max(120.0);
@@ -706,7 +749,7 @@ impl TrayUiState {
 
         let cy = bar_y + bar_h * 0.5;
 
-        // Zone 1: Hidden Icons chevron (^)
+        // Zone 1: Hidden Icons chevron (^) or Virtual Keyboard icon when overflow is absent
         let chev_dy = if self.pressed_zone == Some(TrayZone::HiddenIcons) {
             0.8
         } else if self.hovered_zone == Some(TrayZone::HiddenIcons) {
@@ -715,7 +758,11 @@ impl TrayUiState {
             0.0
         };
         let chev_cx = layout.hidden_rect.x + layout.hidden_rect.w * 0.5;
-        draw_chevron_up(buf, chev_cx, cy + chev_dy, fg_primary);
+        if telemetry.has_hidden_icons {
+            draw_chevron_up(buf, chev_cx, cy + chev_dy, fg_primary);
+        } else {
+            draw_virtual_keyboard_icon(buf, chev_cx, cy + chev_dy, fg_primary);
+        }
 
         // Zone 2: Control Center (Network + Speaker + Battery %)
         let mut cx_cursor = layout.control_rect.x + 9.0;
@@ -919,6 +966,16 @@ fn draw_chevron_up(buf: &mut PixelBuffer, cx: f32, cy: f32, color: Color) {
     draw_aa_segment(buf, cx, cy - 2.3, cx + 4.5, cy + 2.2, 0.85, color);
 }
 
+fn draw_virtual_keyboard_icon(buf: &mut PixelBuffer, cx: f32, cy: f32, color: Color) {
+    draw_rounded_rect_stroke(buf, cx - 7.5, cy - 5.0, 15.0, 10.0, 2.0, 1.25, color);
+    let key_xs = [-5.1f32, -2.27, 0.57, 3.4];
+    for &kx in &key_xs {
+        draw_rounded_rect(buf, cx + kx, cy - 2.95, 1.7, 1.5, 0.4, color);
+        draw_rounded_rect(buf, cx + kx, cy - 0.7, 1.7, 1.5, 0.4, color);
+    }
+    draw_rounded_rect(buf, cx - 3.2, cy + 1.65, 6.4, 1.4, 0.45, color);
+}
+
 fn draw_wifi_icon(
     buf: &mut PixelBuffer,
     cx: f32,
@@ -1104,6 +1161,30 @@ fn draw_tray_speaker_icon(
     }
 }
 
+/// Windows 11-style dynamic System Tray battery fill colors with adaptive background contrast.
+#[inline]
+pub(crate) fn tray_battery_fill_color(
+    percentage: u32,
+    is_charging: bool,
+    is_energy_saver: bool,
+    dark_fg: bool,
+    reveal: f32,
+) -> Color {
+    if is_charging {
+        Color::rgba(34, 197, 94, 0.96 * reveal)
+    } else if percentage <= 15 {
+        Color::rgba(239, 68, 68, 0.96 * reveal)
+    } else if is_energy_saver {
+        Color::rgba(234, 163, 0, 0.98 * reveal)
+    } else if percentage <= 20 {
+        Color::rgba(239, 68, 68, 0.96 * reveal)
+    } else if dark_fg {
+        Color::rgba(20, 25, 34, 0.90 * reveal)
+    } else {
+        Color::rgba(255, 255, 255, 0.94 * reveal)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_tray_battery_icon(
     buf: &mut PixelBuffer,
@@ -1140,17 +1221,8 @@ fn draw_tray_battery_icon(
     } else {
         0.0
     };
-    let fill_col = if is_charging {
-        Color::rgba(52, 211, 153, 0.96 * reveal)
-    } else if percentage <= 20 {
-        Color::rgba(239, 68, 68, 0.96 * reveal)
-    } else if is_energy_saver {
-        Color::rgba(245, 158, 11, 0.96 * reveal)
-    } else if dark_fg {
-        Color::rgba(20, 25, 34, 0.88 * reveal)
-    } else {
-        Color::rgba(255, 255, 255, 0.94 * reveal)
-    };
+    let fill_col =
+        tray_battery_fill_color(percentage, is_charging, is_energy_saver, dark_fg, reveal);
     if fill_w > 0.5 {
         draw_rounded_rect(buf, x + pad, y + pad, fill_w, h - pad * 2.0, 1.6, fill_col);
     }
@@ -1396,41 +1468,71 @@ mod tests {
     #[test]
     fn test_tray_render_frame_smoke_dark_and_light() {
         let tr = TextRenderer::new();
-        let tel = TrayTelemetry {
-            network: NetworkConnectionKind::Wifi,
-            volume_level: 72.0,
-            is_muted: false,
-            battery_percent: 64,
-            is_charging: true,
-            is_energy_saver: false,
-            has_battery: true,
-            unread_notifications: true,
-            use_24h: false,
-        };
         let mut buf = PixelBuffer::new(TRAY_CANVAS_W, TRAY_CANVAS_H);
         let mut ui = TrayUiState::new(true);
         ui.hovered_zone = Some(TrayZone::ControlCenter);
 
-        for (lum, theme) in [(40.0, 1.0), (220.0, 0.0)] {
-            ui.last_bg_luminance = lum;
-            ui.last_luminance_sample = Some(Instant::now());
-            let out = ui.render_frame(
-                &mut buf,
-                &tr,
-                &tel,
-                "10:27 AM".to_string(),
-                "12/3/2026".to_string(),
-                0,
-                0,
-                true,
-                false,
-                theme,
-                true,
-            );
-            assert!(out.main_clip.is_some());
-            assert!(out.hit_rgn.is_some());
-            assert!(buf.data.iter().any(|&px| px != 0));
+        for has_hidden_icons in [true, false] {
+            let tel = TrayTelemetry {
+                network: NetworkConnectionKind::Wifi,
+                volume_level: 72.0,
+                is_muted: false,
+                battery_percent: 64,
+                is_charging: true,
+                is_energy_saver: false,
+                has_battery: true,
+                unread_notifications: true,
+                use_24h: false,
+                has_hidden_icons,
+            };
+            for (lum, theme) in [(40.0, 1.0), (220.0, 0.0)] {
+                ui.last_bg_luminance = lum;
+                ui.last_luminance_sample = Some(Instant::now());
+                let out = ui.render_frame(
+                    &mut buf,
+                    &tr,
+                    &tel,
+                    "10:27 AM".to_string(),
+                    "12/3/2026".to_string(),
+                    0,
+                    0,
+                    true,
+                    false,
+                    theme,
+                    true,
+                );
+                assert!(out.main_clip.is_some());
+                assert!(out.hit_rgn.is_some());
+                assert!(buf.data.iter().any(|&px| px != 0));
+            }
         }
+    }
+
+    #[test]
+    fn test_tray_battery_fill_color_system_tray_dynamic() {
+        let amber = |c: Color| (c.r, c.g, c.b) == (234, 163, 0);
+        let green = |c: Color| (c.r, c.g, c.b) == (34, 197, 94);
+        let red = |c: Color| (c.r, c.g, c.b) == (239, 68, 68);
+        let dark = |c: Color| (c.r, c.g, c.b) == (20, 25, 34);
+        let white = |c: Color| (c.r, c.g, c.b) == (255, 255, 255);
+
+        // Charging takes priority -> vibrant green
+        assert!(green(tray_battery_fill_color(15, true, true, false, 1.0)));
+        assert!(green(tray_battery_fill_color(48, true, false, true, 1.0)));
+        // Critical battery (<= 15%) stays red even when Energy Saver is ON
+        assert!(red(tray_battery_fill_color(15, false, true, false, 1.0)));
+        assert!(red(tray_battery_fill_color(10, false, false, true, 1.0)));
+        // Energy Saver above critical -> amber/gold (#EAA300)
+        assert!(amber(tray_battery_fill_color(48, false, true, false, 1.0)));
+        assert!(amber(tray_battery_fill_color(80, false, true, true, 1.0)));
+        // Low battery (16..=20%) without Energy Saver -> red
+        assert!(red(tray_battery_fill_color(20, false, false, false, 1.0)));
+        assert!(red(tray_battery_fill_color(16, false, false, true, 1.0)));
+        // Normal battery (> 20%) adapts cleanly to background luminance
+        assert!(white(tray_battery_fill_color(48, false, false, false, 1.0)));
+        assert!(dark(tray_battery_fill_color(48, false, false, true, 1.0)));
+        assert!(white(tray_battery_fill_color(80, false, false, false, 1.0)));
+        assert!(dark(tray_battery_fill_color(80, false, false, true, 1.0)));
     }
 
     #[test]
@@ -1457,6 +1559,7 @@ mod tests {
             has_battery: true,
             unread_notifications: false,
             use_24h: false,
+            has_hidden_icons: true,
         };
         let mut ui = TrayUiState::new_scaled(true, (TRAY_CANVAS_W as f32 * 1.5) as usize, (TRAY_CANVAS_H as f32 * 1.5) as usize, 1.5);
         let mut buf = PixelBuffer::new_scaled(TRAY_CANVAS_W, TRAY_CANVAS_H, 1.5);

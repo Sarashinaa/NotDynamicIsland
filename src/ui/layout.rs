@@ -589,7 +589,7 @@ impl LayoutManager {
                     && state.show_resting_lyrics
                     && !state.resting_lyric_text.is_empty()
                 {
-                    let max_w = (canvas_w - 64.0).min(540.0).max(256.0);
+                    let max_w = (canvas_w - 64.0).min(580.0).max(256.0);
                     (state.resting_lyric_target_w.clamp(256.0, max_w), 32.0, 16.0)
                 } else {
                     (256.0, 32.0, 16.0)

@@ -87,6 +87,57 @@ impl BackdropBlur {
         Self::create_with_scale(phys_width, phys_height, 8, true, dpi_scale)
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn is_probe_only(&self) -> bool {
+        self.probe_only
+    }
+
+    pub fn set_probe_only(
+        &mut self,
+        probe_only: bool,
+        phys_width: usize,
+        phys_height: usize,
+        dpi_scale: f32,
+    ) {
+        self.dpi_scale = dpi_scale.clamp(0.75, 3.0);
+        if self.probe_only == probe_only {
+            self.resize_scaled(phys_width, phys_height, self.dpi_scale);
+            return;
+        }
+        self.probe_only = probe_only;
+        self.scale = if probe_only { 8 } else { 2 };
+        let new_w = (phys_width / self.scale).max(1);
+        let new_h = (phys_height / self.scale).max(1);
+        let size = new_w * new_h;
+        if !self.hdc_mem.is_invalid() {
+            unsafe {
+                let hdc_screen = GetDC(HWND::default());
+                let new_hbm = CreateCompatibleBitmap(hdc_screen, new_w as i32, new_h as i32);
+                ReleaseDC(HWND::default(), hdc_screen);
+                if !new_hbm.is_invalid() {
+                    let _ = SelectObject(self.hdc_mem, new_hbm);
+                    if !self.hbitmap.is_invalid() {
+                        let _ = DeleteObject(self.hbitmap);
+                    }
+                    self.hbitmap = new_hbm;
+                }
+            }
+        }
+        self.width = new_w;
+        self.height = new_h;
+        if probe_only {
+            self.raw_buffer.clear();
+            self.raw_buffer.shrink_to_fit();
+            self.temp_buffer.clear();
+            self.temp_buffer.shrink_to_fit();
+        } else {
+            self.raw_buffer.resize(size, 0);
+            self.temp_buffer.resize(size, 0);
+        }
+        self.blurred_buffer.resize(size, 0);
+        self.blurred_buffer.fill(0);
+    }
+
     pub fn resize_scaled(&mut self, phys_width: usize, phys_height: usize, dpi_scale: f32) {
         self.dpi_scale = dpi_scale.clamp(0.75, 3.0);
         let new_w = (phys_width / self.scale).max(1);
@@ -595,6 +646,32 @@ mod tests {
         );
         assert_eq!(p3, (true, true, Some(false), Some(true)));
     }
+
+    #[test]
+    fn test_backdrop_set_probe_only_roundtrip() {
+        let mut bd = BackdropBlur::new_luminance_probe_scaled(820, 340, 1.0);
+        assert!(bd.is_probe_only());
+        assert_eq!(bd.scale, 8);
+        assert!(bd.raw_buffer.is_empty());
+
+        bd.set_probe_only(false, 820, 340, 1.0);
+        assert!(!bd.is_probe_only());
+        assert_eq!(bd.scale, 2);
+        assert_eq!(bd.width, 410);
+        assert_eq!(bd.height, 170);
+        assert_eq!(bd.raw_buffer.len(), 410 * 170);
+        assert_eq!(bd.temp_buffer.len(), 410 * 170);
+        assert_eq!(bd.blurred_buffer.len(), 410 * 170);
+
+        bd.set_probe_only(true, 820, 340, 1.0);
+        assert!(bd.is_probe_only());
+        assert_eq!(bd.scale, 8);
+        assert_eq!(bd.width, 102);
+        assert_eq!(bd.height, 42);
+        assert!(bd.raw_buffer.is_empty());
+        assert!(bd.temp_buffer.is_empty());
+        assert_eq!(bd.blurred_buffer.len(), 102 * 42);
+    }
 }
 
 #[inline]
@@ -757,6 +834,11 @@ impl Drop for MiniLumSampler {
             }
         }
     }
+}
+
+pub fn sample_screen_rect_luminance(rect: (i32, i32, i32, i32)) -> f32 {
+    let mut sampler = MiniLumSampler::new();
+    sampler.sample_rect(rect)
 }
 
 /// Off-thread 8x-downsampled desktop luminance probe so GPU mode never stalls the Win32 UI loop

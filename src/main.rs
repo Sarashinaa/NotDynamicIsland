@@ -50,6 +50,7 @@ use windows::Win32::System::Threading::{
     CreateMutexW, CreateWaitableTimerExW, SetWaitableTimer,
     CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, INFINITE, TIMER_ALL_ACCESS,
 };
+use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
@@ -61,13 +62,15 @@ use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, GetCursorPos,
     IsIconic, MsgWaitForMultipleObjectsEx, PeekMessageW, PostMessageW, PostQuitMessage,
     RegisterShellHookWindow, RegisterWindowMessageW, SetForegroundWindow, SetTimer, SetWindowPos,
-    ShowWindow, TranslateMessage, WaitMessage, HTCLIENT, HTTRANSPARENT, HWND_BOTTOM,
-    HWND_NOTOPMOST, HWND_TOPMOST, MSG, MWMO_INPUTAVAILABLE, PM_REMOVE, QS_ALLINPUT, SC_MINIMIZE,
-    SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_SHOWNORMAL, SW_SHOWNOACTIVATE,
-    WINDOWPOS, WM_CHAR, WM_DESTROY, WM_DROPFILES, WM_DWMCOLORIZATIONCOLORCHANGED,
-    WM_DWMCOMPOSITIONCHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_NCHITTEST, WM_PAINT, WM_POWERBROADCAST, WM_QUIT, WM_RBUTTONDOWN,
-    WM_RBUTTONUP, WM_SETCURSOR, WM_SYSCOMMAND, WM_THEMECHANGED, WM_TIMER, WM_WINDOWPOSCHANGING,
+    ShowWindow, TranslateMessage, WaitMessage, EVENT_OBJECT_LOCATIONCHANGE,
+    EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MOVESIZEEND, HTCLIENT, HTTRANSPARENT, HWND_BOTTOM,
+    HWND_NOTOPMOST, HWND_TOPMOST, MSG, MWMO_INPUTAVAILABLE, OBJID_WINDOW, PM_REMOVE, QS_ALLINPUT,
+    SC_MINIMIZE, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_SHOWNORMAL,
+    SW_SHOWNOACTIVATE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WINDOWPOS, WM_CHAR,
+    WM_DESTROY, WM_DROPFILES, WM_DWMCOLORIZATIONCOLORCHANGED, WM_DWMCOMPOSITIONCHANGED,
+    WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCHITTEST, WM_PAINT,
+    WM_POWERBROADCAST, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SYSCOMMAND,
+    WM_THEMECHANGED, WM_TIMER, WM_WINDOWPOSCHANGING,
 };
 
 const WM_MBUTTONUP: u32 = 0x0208;
@@ -80,6 +83,7 @@ const WM_CAPTURECHANGED: u32 = 0x0215;
 const WM_MOUSEACTIVATE: u32 = 0x0021;
 const WM_SETTINGCHANGE: u32 = 0x001A;
 const WM_APP_RELOCATE_SCALE: u32 = 0x802C;
+const WM_APP_BACKDROP_STATE_CHANGED: u32 = 0x8032;
 const MA_NOACTIVATE: isize = 3;
 const HOTKEY_AI_ASSISTANT_ID: i32 = 1001;
 
@@ -156,6 +160,7 @@ struct App {
     tray_unread_notifications: bool,
     dock_needs_item_sync: bool,
     dock_last_sync: Instant,
+    dock_post_action_sync_at: Option<Instant>,
     dock_switcher_pending: Option<(usize, Instant)>,
     dock_switcher_close_deadline: Option<Instant>,
     is_animating: bool,
@@ -177,7 +182,10 @@ struct App {
     boot_time: Instant,
     boot_trimmed: bool,
     backdrop_heal_deadlines: Vec<Instant>,
-    last_system_transparency: bool,
+    last_backdrop_effects_allowed: bool,
+    host_backdrop_black_detected: bool,
+    host_backdrop_verify_at: Option<Instant>,
+    gdi_dock_recapture_at: Option<Instant>,
     last_hover_cursor: Option<(f32, f32)>,
     last_hover_zone: Option<usize>,
 }
@@ -206,6 +214,99 @@ static DOCK_HIT_MAX_X: AtomicI32 = AtomicI32::new(0);
 static DOCK_HIT_MIN_Y: AtomicI32 = AtomicI32::new(0);
 static DOCK_HIT_MAX_Y: AtomicI32 = AtomicI32::new(0);
 static DOCK_TRACKING_MOUSE: AtomicBool = AtomicBool::new(false);
+static DOCK_WINEVENT_LAST_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn dock_winevent_now_ms() -> u64 {
+    static EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+unsafe extern "system" fn dock_win_event_proc(
+    _hook: HWINEVENTHOOK,
+    event: u32,
+    hwnd: HWND,
+    id_object: i32,
+    id_child: i32,
+    _event_thread: u32,
+    _event_time: u32,
+) {
+    if hwnd.0.is_null() || id_object != OBJID_WINDOW.0 || id_child != 0 {
+        return;
+    }
+    if event == EVENT_OBJECT_LOCATIONCHANGE
+        && hwnd != unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() }
+    {
+        return;
+    }
+    let min_gap_ms = if event == EVENT_OBJECT_LOCATIONCHANGE {
+        100
+    } else {
+        40
+    };
+    let now_ms = dock_winevent_now_ms();
+    let prev_ms = DOCK_WINEVENT_LAST_MS.load(Ordering::Acquire);
+    if prev_ms != 0 && now_ms.saturating_sub(prev_ms) < min_gap_ms {
+        return;
+    }
+    DOCK_WINEVENT_LAST_MS.store(now_ms, Ordering::Release);
+    let island_raw = ISLAND_MAIN_HWND.load(Ordering::Relaxed);
+    if island_raw != 0 {
+        unsafe {
+            let _ = PostMessageW(
+                HWND(island_raw as *mut _),
+                WM_APP_DOCK_SHELL_SYNC,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }
+    }
+}
+
+struct DockWinEventHooks(Vec<HWINEVENTHOOK>);
+
+impl Drop for DockWinEventHooks {
+    fn drop(&mut self) {
+        for hook in self.0.drain(..) {
+            if !hook.is_invalid() {
+                unsafe {
+                    let _ = UnhookWinEvent(hook);
+                }
+            }
+        }
+    }
+}
+
+fn register_dock_win_event_hooks() -> DockWinEventHooks {
+    let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
+    let mut hooks = Vec::with_capacity(2);
+    unsafe {
+        let h1 = SetWinEventHook(
+            EVENT_SYSTEM_MOVESIZEEND,
+            EVENT_SYSTEM_MINIMIZEEND,
+            None,
+            Some(dock_win_event_proc),
+            0,
+            0,
+            flags,
+        );
+        if !h1.is_invalid() {
+            hooks.push(h1);
+        }
+        let h2 = SetWinEventHook(
+            EVENT_OBJECT_LOCATIONCHANGE,
+            EVENT_OBJECT_LOCATIONCHANGE,
+            None,
+            Some(dock_win_event_proc),
+            0,
+            0,
+            flags,
+        );
+        if !h2.is_invalid() {
+            hooks.push(h2);
+        }
+    }
+    DockWinEventHooks(hooks)
+}
 static TRAY_HIT_MIN_X: AtomicI32 = AtomicI32::new(0);
 static TRAY_HIT_MAX_X: AtomicI32 = AtomicI32::new(0);
 static TRAY_HIT_MIN_Y: AtomicI32 = AtomicI32::new(0);
@@ -328,6 +429,16 @@ fn capture_backdrop_for_mode(app: &mut App) {
             .capture_luminance_only(app.window.win_x, app.window.win_y);
     } else {
         app.backdrop.capture(app.window.win_x, app.window.win_y);
+        if let Some(dock) = app.dock.as_mut() {
+            if !dock.window.has_gpu_backdrop() {
+                dock.dirty = true;
+            }
+        }
+        if let Some(tray) = app.tray.as_mut() {
+            if !tray.window.has_gpu_backdrop() {
+                tray.dirty = true;
+            }
+        }
     }
     app.last_backdrop_capture = now;
     app.dirty_frame = true;
@@ -422,30 +533,106 @@ fn schedule_backdrop_heals(app: &mut App, now: Instant, offsets_ms: &[u64]) {
     app.backdrop_heal_deadlines.truncate(4);
 }
 
+fn register_ui_settings_effects_listener(
+    hwnd: HWND,
+) -> Option<windows::UI::ViewManagement::UISettings> {
+    let ui = windows::UI::ViewManagement::UISettings::new().ok()?;
+    let hwnd_val = hwnd.0 as usize;
+    let handler = windows::Foundation::TypedEventHandler::<
+        windows::UI::ViewManagement::UISettings,
+        windows_core::IInspectable,
+    >::new(move |_, _| {
+        unsafe {
+            let _ = PostMessageW(
+                HWND(hwnd_val as *mut _),
+                WM_APP_BACKDROP_STATE_CHANGED,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }
+        Ok(())
+    });
+    let _ = ui.AdvancedEffectsEnabledChanged(&handler);
+    Some(ui)
+}
+
+fn register_energy_saver_listener(
+    hwnd: HWND,
+) -> Option<windows::Foundation::EventRegistrationToken> {
+    let hwnd_val = hwnd.0 as usize;
+    let handler = windows::Foundation::EventHandler::<windows_core::IInspectable>::new(
+        move |_, _| {
+            unsafe {
+                let _ = PostMessageW(
+                    HWND(hwnd_val as *mut _),
+                    WM_APP_POWER_CHANGED,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+            Ok(())
+        },
+    );
+    windows::System::Power::PowerManager::EnergySaverStatusChanged(&handler).ok()
+}
+
+/// Detects the Windows 11 DWM failure mode where `HostBackdropBrush` renders a solid black box
+/// behind translucent glass despite a visibly non-black desktop behind/above the bar.
+pub(crate) fn is_host_backdrop_black_box(
+    side_lum: Option<f32>,
+    above_lum: Option<f32>,
+    post_lum: f32,
+    theme_progress: f32,
+) -> bool {
+    if let Some(side) = side_lum {
+        if side < 28.0 {
+            return false;
+        }
+    }
+    if let Some(above) = above_lum {
+        if above < 28.0 {
+            return false;
+        }
+    }
+    let ref_lum = match (side_lum, above_lum) {
+        (Some(p), Some(a)) => p.min(a),
+        (Some(p), None) => p,
+        (None, Some(a)) => a,
+        (None, None) => return false,
+    };
+    let t = theme_progress.clamp(0.0, 1.0);
+    // Frosted Light top tint (0.05 * 255 ≈ 12.75) vs Dark Obsidian top tint (0.18 * 12 ≈ 2.16)
+    let max_black = 18.5 + (11.5 - 18.5) * t;
+    post_lum < ref_lum * 0.45 && post_lum < max_black
+}
+
 fn refresh_all_gpu_backdrops(island_hwnd: HWND) {
     let sys_trans = window::win32::is_system_transparency_enabled();
+    let adv_effects = window::win32::is_advanced_effects_enabled();
     let mut allow_host = true;
     let mut gpu_hwnds = Vec::with_capacity(3);
     if let Ok(mut lock) = APP.lock() {
         if let Some(app) = lock.as_mut() {
-            app.last_system_transparency = sys_trans;
+            app.last_backdrop_effects_allowed = sys_trans && adv_effects;
             allow_host = window::win32::should_use_gpu_host_backdrop(
                 sys_trans,
+                adv_effects,
                 app.island_state.is_energy_saver,
-            );
-            if allow_host {
-                if app.window.has_gpu_backdrop() {
-                    gpu_hwnds.push(app.window.hwnd);
+            ) && !app.host_backdrop_black_detected;
+            if !allow_host {
+                app.host_backdrop_verify_at = None;
+            }
+            if app.window.has_gpu_compositor() {
+                gpu_hwnds.push(app.window.hwnd);
+            }
+            if let Some(ref dock) = app.dock {
+                if dock.window.has_gpu_compositor() {
+                    gpu_hwnds.push(dock.window.hwnd);
                 }
-                if let Some(ref dock) = app.dock {
-                    if dock.window.has_gpu_backdrop() {
-                        gpu_hwnds.push(dock.window.hwnd);
-                    }
-                }
-                if let Some(ref tray) = app.tray {
-                    if tray.window.has_gpu_backdrop() {
-                        gpu_hwnds.push(tray.window.hwnd);
-                    }
+            }
+            if let Some(ref tray) = app.tray {
+                if tray.window.has_gpu_compositor() {
+                    gpu_hwnds.push(tray.window.hwnd);
                 }
             }
         }
@@ -453,7 +640,11 @@ fn refresh_all_gpu_backdrops(island_hwnd: HWND) {
 
     // Re-apply DWM attributes & SWP_FRAMECHANGED OUTSIDE APP.lock() to avoid re-entrant deadlocks.
     for gh in gpu_hwnds {
-        window::win32::reapply_hwnd_host_backdrop(gh);
+        if allow_host {
+            window::win32::reapply_hwnd_host_backdrop(gh);
+        } else {
+            window::win32::disable_hwnd_host_backdrop(gh);
+        }
     }
 
     if let Ok(mut lock) = APP.lock() {
@@ -462,9 +653,30 @@ fn refresh_all_gpu_backdrops(island_hwnd: HWND) {
             let reset_ts = now
                 .checked_sub(std::time::Duration::from_secs(10))
                 .unwrap_or(app.boot_time);
+            let show_in_screenshots = app.dock_config.show_in_screenshots;
+
+            let island_was_enabled = app.window.has_gpu_backdrop();
             app.window.set_gpu_host_backdrop_enabled(allow_host);
-            if allow_host {
+            if allow_host && island_was_enabled {
                 app.window.refresh_gpu_backdrop_brushes();
+            }
+            let island_gpu_bd = app.window.has_gpu_backdrop();
+            app.layout.use_gpu_backdrop = island_gpu_bd;
+            app.backdrop.set_probe_only(
+                island_gpu_bd,
+                app.window.width,
+                app.window.height,
+                app.dpi_scale,
+            );
+            if !island_gpu_bd {
+                app.backdrop.capture(app.window.win_x, app.window.win_y);
+            } else if app.luminance_probe.is_none() && app.window.has_gpu_compositor() {
+                app.luminance_probe = Some(AsyncLuminanceProbe::new(
+                    island_hwnd,
+                    app.window.width,
+                    app.window.height,
+                    app.dpi_scale,
+                ));
             }
             app.prev_island_clear_rect = None;
             app.dirty_frame = true;
@@ -472,20 +684,40 @@ fn refresh_all_gpu_backdrops(island_hwnd: HWND) {
             app.luminance_reprobe_at = Some(now + std::time::Duration::from_millis(80));
             let mut has_dock_or_tray = false;
             if let Some(dock) = app.dock.as_mut() {
+                let dock_was_enabled = dock.window.has_gpu_backdrop();
                 dock.window.set_gpu_host_backdrop_enabled(allow_host);
-                if allow_host {
+                if allow_host && dock_was_enabled {
                     dock.window.refresh_gpu_backdrop_brushes();
                 }
-                dock.ui.invalidate_luminance_cache();
+                let dock_gpu_bd = dock.window.has_gpu_backdrop();
+                if !dock_was_enabled && dock_gpu_bd && show_in_screenshots {
+                    app.host_backdrop_verify_at =
+                        Some(now + std::time::Duration::from_millis(450));
+                }
+                dock.window.set_exclude_from_capture(!show_in_screenshots);
+                dock.ui.set_gpu_backdrop_mode(
+                    dock_gpu_bd,
+                    dock.window.width,
+                    dock.window.height,
+                    dock.dpi_scale,
+                );
                 dock.dirty = true;
                 has_dock_or_tray = true;
             }
             if let Some(tray) = app.tray.as_mut() {
+                let tray_was_enabled = tray.window.has_gpu_backdrop();
                 tray.window.set_gpu_host_backdrop_enabled(allow_host);
-                if allow_host {
+                if allow_host && tray_was_enabled {
                     tray.window.refresh_gpu_backdrop_brushes();
                 }
-                tray.ui.invalidate_luminance_cache();
+                let tray_gpu_bd = tray.window.has_gpu_backdrop();
+                tray.window.set_exclude_from_capture(!show_in_screenshots);
+                tray.ui.set_gpu_backdrop_mode(
+                    tray_gpu_bd,
+                    tray.window.width,
+                    tray.window.height,
+                    tray.dpi_scale,
+                );
                 tray.dirty = true;
                 has_dock_or_tray = true;
             }
@@ -511,6 +743,7 @@ fn apply_power_status_update(hwnd: HWND, app: &mut App, status: system::power::P
             status.battery_percent,
         );
         if energy_saver_changed {
+            app.host_backdrop_black_detected = false;
             schedule_backdrop_heals(app, Instant::now(), &[0, 600]);
         }
         if let Some(t) = app.tray.as_mut() {
@@ -1488,7 +1721,7 @@ fn sync_dock_runtime(island_hwnd: HWND) {
                 need_dock_create = app.dock.is_none();
                 need_tray_create = show_tray && app.tray.is_none();
                 if need_dock_create || need_tray_create {
-                    shared_gpu = app.window.shared_gpu_context();
+                    shared_gpu = app.window.shared_gpu_compositor_context();
                     icon_size = app.dock_config.icon_size_px;
                     show_in_screenshots = app.dock_config.show_in_screenshots;
                 }
@@ -1633,19 +1866,34 @@ fn sync_dock_runtime(island_hwnd: HWND) {
             }
         }
 
+        let mut attached_tray = false;
         if let Ok(mut lock) = APP.lock() {
             if let Some(app) = lock.as_mut() {
                 let mut attached = false;
                 if let Some(d) = new_dock {
                     if app.dock_config.enabled && app.dock.is_none() {
+                        if d.window.has_gpu_backdrop() {
+                            if app.dock_config.show_in_screenshots {
+                                app.host_backdrop_verify_at =
+                                    Some(Instant::now() + std::time::Duration::from_millis(550));
+                            }
+                        } else {
+                            app.gdi_dock_recapture_at =
+                                Some(Instant::now() + std::time::Duration::from_millis(450));
+                        }
                         app.dock = Some(d);
                         attached = true;
                     }
                 }
                 if let Some(t) = new_tray {
                     if app.dock_config.enabled && app.dock_config.show_system_tray && app.tray.is_none() {
+                        if !t.window.has_gpu_backdrop() {
+                            app.gdi_dock_recapture_at =
+                                Some(Instant::now() + std::time::Duration::from_millis(450));
+                        }
                         app.tray = Some(t);
                         attached = true;
+                        attached_tray = true;
                     }
                 }
                 if attached {
@@ -1653,6 +1901,9 @@ fn sync_dock_runtime(island_hwnd: HWND) {
                     wake_dock_animation(island_hwnd, app);
                 }
             }
+        }
+        if attached_tray {
+            system::dock::request_tray_hidden_icons_probe(island_hwnd, true);
         }
     } else if let Some(mon) = mon_opt {
         relocate_dock_for_monitor(island_hwnd, &mon);
@@ -1963,7 +2214,11 @@ fn execute_tray_menu_command(island_hwnd: HWND, cmd_id: u32) {
                     windows::Win32::UI::WindowsAndMessaging::ASFW_ANY,
                 );
             }
-            system::dock::spawn_toggle_hidden_icons_overflow(tray_anchor);
+            if system::dock::tray_has_hidden_icons() {
+                system::dock::spawn_toggle_hidden_icons_overflow(tray_anchor, island_hwnd);
+            } else {
+                system::dock::spawn_toggle_virtual_keyboard(island_hwnd);
+            }
         }
         5020 => {
             if let Ok(mut lock) = APP.lock() {
@@ -2494,6 +2749,7 @@ pub unsafe extern "system" fn dock_window_proc(
         }
 
         WM_CAPTURECHANGED => {
+            DOCK_TRACKING_MOUSE.store(false, Ordering::SeqCst);
             if let Ok(mut lock) = APP.lock() {
                 if let Some(app) = lock.as_mut() {
                     if let Some(dock) = app.dock.as_mut() {
@@ -2583,6 +2839,13 @@ pub unsafe extern "system" fn dock_window_proc(
                             ui::DockReleaseAction::None => {}
                         }
                     }
+                    if matches!(
+                        action,
+                        ui::DockReleaseAction::ActivateItem(_) | ui::DockReleaseAction::ClickStart
+                    ) {
+                        app.dock_post_action_sync_at =
+                            Some(Instant::now() + std::time::Duration::from_millis(280));
+                    }
                     wake_dock_animation(island_hwnd, app);
                 }
             }
@@ -2590,6 +2853,7 @@ pub unsafe extern "system" fn dock_window_proc(
             unsafe {
                 let _ = ReleaseCapture();
             }
+            DOCK_TRACKING_MOUSE.store(false, Ordering::SeqCst);
             if close_switcher_now {
                 ui::dock_switcher::close();
             } else if let Some((iid, lbl, ax, ay, wins, icon_opt, spref, tp, sg, tr)) = switcher_toggle_spec {
@@ -2876,6 +3140,7 @@ pub unsafe extern "system" fn tray_window_proc(
             let ts = TRAY_DPI_SCALE_X100.load(Ordering::Relaxed) as f32 / 100.0;
             let lx = (((lparam.0 & 0xFFFF) as i16) as f32) / ts;
             let ly = ((((lparam.0 >> 16) & 0xFFFF) as i16) as f32) / ts;
+            let mut tray_hover_changed = false;
             if let Ok(mut lock) = APP.lock() {
                 if let Some(app) = lock.as_mut() {
                     let smart = app.dock_config.smart_autohide;
@@ -2885,12 +3150,16 @@ pub unsafe extern "system" fn tray_window_proc(
                         .map(|t| t.ui.update_pointer_move(lx, ly, smart))
                         .unwrap_or(false);
                     if changed {
+                        tray_hover_changed = true;
                         if let Some(t) = app.tray.as_mut() {
                             t.dirty = true;
                         }
                         wake_dock_animation(island_hwnd, app);
                     }
                 }
+            }
+            if tray_hover_changed {
+                system::dock::request_tray_hidden_icons_probe(island_hwnd, false);
             }
             LRESULT(0)
         }
@@ -2994,7 +3263,14 @@ pub unsafe extern "system" fn tray_window_proc(
                 }
                 match zone {
                     ui::TrayZone::HiddenIcons => {
-                        system::dock::spawn_toggle_hidden_icons_overflow(tray_anchor);
+                        if system::dock::tray_has_hidden_icons() {
+                            system::dock::spawn_toggle_hidden_icons_overflow(
+                                tray_anchor,
+                                island_hwnd,
+                            );
+                        } else {
+                            system::dock::spawn_toggle_virtual_keyboard(island_hwnd);
+                        }
                     }
                     ui::TrayZone::ControlCenter => {
                         system::dock::spawn_open_quick_settings();
@@ -3107,10 +3383,15 @@ pub unsafe extern "system" fn tray_window_proc(
                     radio: false,
                 };
 
+                let hidden_label = if system::dock::tray_has_hidden_icons() {
+                    "Show Hidden Icons"
+                } else {
+                    "Open Touch Keyboard"
+                };
                 let mut items = Vec::new();
                 match zone {
                     Some(ui::TrayZone::HiddenIcons) => {
-                        items.push(action_item(5012, "Show Hidden Icons"));
+                        items.push(action_item(5012, hidden_label));
                         items.push(action_item(5007, "System Tray Icon Settings"));
                         items.push(action_item(5008, "Task Manager"));
                     }
@@ -3131,7 +3412,7 @@ pub unsafe extern "system" fn tray_window_proc(
                     None => {
                         items.push(action_item(5010, "Open Quick Settings (Win+A)"));
                         items.push(action_item(5011, "Open Notification Center (Win+N)"));
-                        items.push(action_item(5012, "Show Hidden Icons"));
+                        items.push(action_item(5012, hidden_label));
                     }
                 }
                 items.push(GlassMenuItem::Separator);
@@ -3307,6 +3588,74 @@ fn tick_animation_frame_impl(hwnd: HWND, try_only: bool) {
                     need_backdrop_heal = true;
                 }
             }
+            if !try_only {
+                if let Some(recap_at) = app.gdi_dock_recapture_at {
+                    if now >= recap_at {
+                        app.gdi_dock_recapture_at = None;
+                        if let Some(d) = app.dock.as_mut() {
+                            if !d.window.has_gpu_backdrop() {
+                                d.dirty = true;
+                            }
+                        }
+                        if let Some(t) = app.tray.as_mut() {
+                            if !t.window.has_gpu_backdrop() {
+                                t.dirty = true;
+                            }
+                        }
+                    }
+                }
+                if let Some(verify_at) = app.host_backdrop_verify_at {
+                    if now >= verify_at {
+                        app.host_backdrop_verify_at = None;
+                        if app.dock_config.show_in_screenshots && !app.host_backdrop_black_detected {
+                            if let Some(ref dock) = app.dock {
+                                if dock.window.has_gpu_backdrop() {
+                                    if let Some(strip_rect) = dock.ui.glass_top_strip_screen_rect(
+                                        dock.window.win_x,
+                                        dock.window.win_y,
+                                        dock.dpi_scale,
+                                    ) {
+                                        let side_lum = dock
+                                            .ui
+                                            .glass_side_strip_screen_rect(
+                                                dock.window.win_x,
+                                                dock.window.win_y,
+                                                dock.dpi_scale,
+                                            )
+                                            .map(render::backdrop::sample_screen_rect_luminance);
+                                        let above_lum = dock
+                                            .ui
+                                            .luminance_sample_screen_rect(
+                                                dock.window.win_x,
+                                                dock.window.win_y,
+                                                dock.dpi_scale,
+                                                true,
+                                            )
+                                            .map(render::backdrop::sample_screen_rect_luminance);
+                                        let post_lum = render::backdrop::sample_screen_rect_luminance(
+                                            strip_rect,
+                                        );
+                                        if is_host_backdrop_black_box(
+                                            side_lum,
+                                            above_lum,
+                                            post_lum,
+                                            app.island_state.theme_spring.current,
+                                        ) {
+                                            app.host_backdrop_black_detected = true;
+                                            need_backdrop_heal = true;
+                                        }
+                                    } else if !dock.ui.was_hidden_last_frame
+                                        && dock.ui.reveal_spring.current < 0.95
+                                    {
+                                        app.host_backdrop_verify_at =
+                                            Some(now + std::time::Duration::from_millis(250));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
 
             // Live resting lyrics sync (runs before spring update so lyric transitions trigger fade kinetics on the same frame)
             if matches!(app.island_state.mode, IslandMode::Closed)
@@ -3337,7 +3686,7 @@ fn tick_animation_frame_impl(hwnd: HWND, try_only: bool) {
                                     let privacy_pad =
                                         (if app.island_state.privacy.camera_active { 12.0 } else { 0.0 })
                                             + (if app.island_state.privacy.mic_active { 12.0 } else { 0.0 });
-                                    let max_pill_w = ((CANVAS_W as f32) - 64.0).min(540.0);
+                                    let max_pill_w = ((CANVAS_W as f32) - 64.0).min(580.0);
                                     let can_shrink = app
                                         .island_state
                                         .resting_lyric_last_shrink
@@ -3529,6 +3878,16 @@ fn tick_animation_frame_impl(hwnd: HWND, try_only: bool) {
                 if fg_changed {
                     app.last_foreground_hwnd = cur_fg;
                     app.luminance_reprobe_at = Some(now + std::time::Duration::from_millis(140));
+                    if let Some(dock) = app.dock.as_mut() {
+                        if !dock.window.has_gpu_backdrop() {
+                            dock.dirty = true;
+                        }
+                    }
+                    if let Some(tray) = app.tray.as_mut() {
+                        if !tray.window.has_gpu_backdrop() {
+                            tray.dirty = true;
+                        }
+                    }
                 }
                 if fg_changed && !menu_active_now {
                     if let Some(ref dock) = app.dock {
@@ -3617,9 +3976,24 @@ fn tick_animation_frame_impl(hwnd: HWND, try_only: bool) {
                     || app.dock_switcher_close_deadline.is_some()
                     || switcher_open
                     || app.luminance_reprobe_at.is_some()
+                    || (app.dock_needs_item_sync && app.dock.is_some())
                 {
                     (Some(60), false)
-                } else if !app.backdrop_heal_deadlines.is_empty() {
+                } else if !app.backdrop_heal_deadlines.is_empty()
+                    || app.host_backdrop_verify_at.is_some()
+                    || app.gdi_dock_recapture_at.is_some()
+                    || app.dock_post_action_sync_at.is_some()
+                    || app
+                        .dock
+                        .as_ref()
+                        .map(|d| d.ui.auto_hidden && (d.ui.pointer_inside || d.ui.peek_active))
+                        .unwrap_or(false)
+                    || app
+                        .tray
+                        .as_ref()
+                        .map(|t| t.ui.auto_hidden && (t.ui.pointer_inside || t.ui.peek_active))
+                        .unwrap_or(false)
+                {
                     (Some(250), false)
                 } else {
                     (None, false)
@@ -3632,21 +4006,51 @@ fn tick_animation_frame_impl(hwnd: HWND, try_only: bool) {
             }
             app.island_was_kinetic = is_kinetic;
 
+            let cur_opacity = app.springs.opacity.current.clamp(0.0, 1.0);
+            let sub_geom = app.island_state.sub_notification.as_ref().and_then(|sub| {
+                LayoutManager::compute_sub_notification_rect(
+                    CANVAS_W as f32,
+                    cur_y + cur_h + 8.0,
+                    sub,
+                    app.island_state.sub_notif_spring.current,
+                    cur_opacity,
+                )
+            });
+            let compute_island_clips = |shape: ui::IslandShape| {
+                let make_clip = |x: f32, y: f32, w: f32, h: f32, r: f32| {
+                    if w > 10.0 && h > 10.0 && cur_opacity > 0.01 {
+                        let s = match shape {
+                            ui::IslandShape::TopNotch => BackdropClipShape::TopNotch { x, w, h, r },
+                            ui::IslandShape::FloatingPill => {
+                                BackdropClipShape::FloatingPill { x, y, w, h, r }
+                            }
+                        };
+                        Some((s, cur_opacity))
+                    } else {
+                        None
+                    }
+                };
+                let main_clip = make_clip(cur_x, cur_y, cur_w, cur_h, cur_r)
+                    .map(|(sh, a)| (sh.scaled(island_scale), a));
+                let target_main_clip = make_clip(tx, ty, tw, th, tr)
+                    .map(|(sh, a)| (sh.scaled(island_scale), a));
+                let sub_geom_phys = sub_geom.map(|(sx, sy, sw, sh, sr, sa)| {
+                    (
+                        sx * island_scale,
+                        sy * island_scale,
+                        sw * island_scale,
+                        sh * island_scale,
+                        sr * island_scale,
+                        sa,
+                    )
+                });
+                (main_clip, target_main_clip, sub_geom_phys)
+            };
+
             if app.window.has_gpu_backdrop() {
                 // GPU HostBackdropBlur path: DWM blurs live 60-240Hz desktop/video natively in GPU.
                 // CPU only runs a coarse 8x luminance probe for Background-Adaptive text contrast
                 // and skips re-rendering / SwapChain uploads completely when idle!
-                let cur_opacity = app.springs.opacity.current.clamp(0.0, 1.0);
-                let sub_geom = app.island_state.sub_notification.as_ref().and_then(|sub| {
-                    LayoutManager::compute_sub_notification_rect(
-                        CANVAS_W as f32,
-                        cur_y + cur_h + 8.0,
-                        sub,
-                        app.island_state.sub_notif_spring.current,
-                        cur_opacity,
-                    )
-                });
-
                 let reprobe_due = app
                     .luminance_reprobe_at
                     .map(|t| now >= t)
@@ -3717,35 +4121,8 @@ fn tick_animation_frame_impl(hwnd: HWND, try_only: bool) {
                     }
 
                     if !rendered_fast {
-                        let make_clip = |x: f32, y: f32, w: f32, h: f32, r: f32| {
-                            if w > 10.0 && h > 10.0 && cur_opacity > 0.01 {
-                                let shape = match app.island_state.shape {
-                                    ui::IslandShape::TopNotch => {
-                                        BackdropClipShape::TopNotch { x, w, h, r }
-                                    }
-                                    ui::IslandShape::FloatingPill => {
-                                        BackdropClipShape::FloatingPill { x, y, w, h, r }
-                                    }
-                                };
-                                Some((shape, cur_opacity))
-                            } else {
-                                None
-                            }
-                        };
-                        let main_clip = make_clip(cur_x, cur_y, cur_w, cur_h, cur_r)
-                            .map(|(sh, a)| (sh.scaled(island_scale), a));
-                        let target_main_clip = make_clip(tx, ty, tw, th, tr)
-                            .map(|(sh, a)| (sh.scaled(island_scale), a));
-                        let sub_geom_phys = sub_geom.map(|(sx, sy, sw, sh, sr, sa)| {
-                            (
-                                sx * island_scale,
-                                sy * island_scale,
-                                sw * island_scale,
-                                sh * island_scale,
-                                sr * island_scale,
-                                sa,
-                            )
-                        });
+                        let (main_clip, target_main_clip, sub_geom_phys) =
+                            compute_island_clips(app.island_state.shape);
 
                         let dirty_rect = app.window.update_gpu_backdrop_shapes(
                             main_clip,
@@ -3788,23 +4165,40 @@ fn tick_animation_frame_impl(hwnd: HWND, try_only: bool) {
                     }
                 }
             } else {
-                // GDI Fallback path: StretchBlt readback + CPU optical blur + UpdateLayeredWindow
+                // CPU optical blur path: either pure GDI fallback (Windows 10) or DirectComposition
+                // SwapChain with HostBackdropBrush suppressed (Energy Saver / Transparency off on Win11).
+                let has_compositor = app.window.has_gpu_compositor();
                 let min_interval = if fg_changed {
                     std::time::Duration::from_millis(0)
                 } else if is_animating_kinetics {
                     std::time::Duration::from_secs(3600)
                 } else if is_open_or_hovered {
-                    std::time::Duration::from_millis(33)
+                    std::time::Duration::from_millis(if has_compositor { 150 } else { 33 })
                 } else {
-                    std::time::Duration::from_millis(120)
+                    std::time::Duration::from_millis(if has_compositor { 500 } else { 120 })
                 };
 
+                let mut captured_fresh = false;
                 if !in_modal_shelf_drag && now.duration_since(app.last_backdrop_capture) >= min_interval {
                     app.backdrop.capture(app.window.win_x, app.window.win_y);
                     app.last_backdrop_capture = now;
+                    captured_fresh = true;
+                }
+                if captured_fresh && (fg_changed || has_compositor) {
+                    app.dirty_frame = true;
                 }
 
                 if is_busy || app.dirty_frame || timed_out || app.is_animating {
+                    if has_compositor {
+                        let (main_clip, target_main_clip, sub_geom_phys) =
+                            compute_island_clips(app.island_state.shape);
+                        let _ = app.window.update_gpu_backdrop_shapes(
+                            main_clip,
+                            sub_geom_phys,
+                            target_main_clip,
+                            is_spring_moving || is_sub_notif_moving,
+                        );
+                    }
                     app.pixel_buffer.clear();
                     app.prev_island_clear_rect = None;
                     app.layout.render(
@@ -3818,6 +4212,7 @@ fn tick_animation_frame_impl(hwnd: HWND, try_only: bool) {
                     );
                     app.window
                         .update_layered_surface(&app.pixel_buffer.data, None);
+                    app.last_gpu_present = now;
                     app.dirty_frame = false;
                 }
             }
@@ -3873,6 +4268,52 @@ fn tick_animation_frame_impl(hwnd: HWND, try_only: bool) {
                     .map(|t| t.ui.is_kinetic())
                     .unwrap_or(false);
                 let is_currently_kinetic = dock_kinetic_now || tray_kinetic_now;
+                if let Some(sync_at) = app.dock_post_action_sync_at {
+                    if now >= sync_at {
+                        app.dock_post_action_sync_at = None;
+                        app.dock_needs_item_sync = true;
+                    }
+                }
+                if !in_modal_shelf_drag && !menu_active_now {
+                    let mut cur_pt = POINT::default();
+                    let have_pt = unsafe { GetCursorPos(&mut cur_pt) }.is_ok();
+                    if have_pt {
+                        if let Some(dock) = app.dock.as_mut() {
+                            if (dock.ui.pointer_inside || dock.ui.peek_active)
+                                && dock.ui.dragging_index.is_none()
+                                && !switcher_hovered
+                                && !dock.ui.is_screen_point_in_hover_zone(
+                                    cur_pt.x,
+                                    cur_pt.y,
+                                    dock.window.win_x,
+                                    dock.window.win_y,
+                                    dock.dpi_scale,
+                                )
+                            {
+                                DOCK_TRACKING_MOUSE.store(false, Ordering::SeqCst);
+                                if dock.ui.clear_hover(&app.dock_config) {
+                                    dock.dirty = true;
+                                }
+                            }
+                        }
+                        if let Some(tray) = app.tray.as_mut() {
+                            if (tray.ui.pointer_inside || tray.ui.peek_active)
+                                && !tray.ui.is_screen_point_in_hover_zone(
+                                    cur_pt.x,
+                                    cur_pt.y,
+                                    tray.window.win_x,
+                                    tray.window.win_y,
+                                    tray.dpi_scale,
+                                )
+                            {
+                                TRAY_TRACKING_MOUSE.store(false, Ordering::SeqCst);
+                                if tray.ui.clear_hover(app.dock_config.smart_autohide) {
+                                    tray.dirty = true;
+                                }
+                            }
+                        }
+                    }
+                }
                 if !menu_active_now {
                     if let Some(dock) = app.dock.as_mut() {
                         if switcher_hovered {
@@ -3948,10 +4389,19 @@ fn tick_animation_frame_impl(hwnd: HWND, try_only: bool) {
                     .as_ref()
                     .map(|d| d.dpi_scale)
                     .unwrap_or(island_scale);
-                let need_sync = !is_kinetic
-                    && !is_currently_kinetic
-                    && (app.dock_needs_item_sync
-                        || now.duration_since(app.dock_last_sync) >= std::time::Duration::from_millis(10000));
+                let is_dragging = app
+                    .dock
+                    .as_ref()
+                    .map(|d| d.ui.dragging_index.is_some())
+                    .unwrap_or(false);
+                let need_sync = !is_dragging
+                    && ((app.dock_needs_item_sync
+                        && now.duration_since(app.dock_last_sync)
+                            >= std::time::Duration::from_millis(80))
+                        || (!is_kinetic
+                            && !is_currently_kinetic
+                            && now.duration_since(app.dock_last_sync)
+                                >= std::time::Duration::from_millis(10000)));
                 let mut items_changed = false;
                 if need_sync {
                     app.dock_needs_item_sync = false;
@@ -3965,16 +4415,16 @@ fn tick_animation_frame_impl(hwnd: HWND, try_only: bool) {
                     if let Some(ref t) = app.tray {
                         exclude.push(t.window.hwnd.0 as isize);
                     }
-                    let (mon_rect, work_rect) = app
+                    let mon_rect = app
                         .dock
                         .as_ref()
-                        .map(|d| (d.last_mon_rect, d.last_work_rect))
-                        .or_else(|| app.tray.as_ref().map(|t| (t.last_mon_rect, t.last_work_rect)))
+                        .map(|d| d.last_mon_rect)
+                        .or_else(|| app.tray.as_ref().map(|t| t.last_mon_rect))
                         .unwrap_or_default();
                     let (new_items, hidden) = system::dock::scan_dock_state(
                         &app.dock_config,
                         mon_rect,
-                        work_rect.bottom - (52.0 * dock_scale).round() as i32,
+                        mon_rect.bottom - (64.0 * dock_scale).round() as i32,
                         app.dock_config.smart_autohide,
                         &exclude,
                     );
@@ -4061,7 +4511,7 @@ fn tick_animation_frame_impl(hwnd: HWND, try_only: bool) {
                             DOCK_HIT_MIN_Y.store(0, Ordering::Relaxed);
                             DOCK_HIT_MAX_Y.store(0, Ordering::Relaxed);
                         }
-                        if has_gpu {
+                        if dock.window.has_gpu_compositor() {
                             dock.window.update_gpu_backdrop_shapes_with_rgn(
                                 out.main_clip,
                                 None,
@@ -4214,6 +4664,7 @@ fn tick_animation_frame_impl(hwnd: HWND, try_only: bool) {
                     has_battery: app.tray_has_battery,
                     unread_notifications: app.tray_unread_notifications,
                     use_24h: app.dock_config.tray_use_24h,
+                    has_hidden_icons: system::dock::tray_has_hidden_icons(),
                 };
                 let tray_shots = app.dock_config.show_in_screenshots;
                 if let Some(tray) = app.tray.as_mut() {
@@ -4250,7 +4701,7 @@ fn tick_animation_frame_impl(hwnd: HWND, try_only: bool) {
                             TRAY_HIT_MIN_Y.store(0, Ordering::Relaxed);
                             TRAY_HIT_MAX_Y.store(0, Ordering::Relaxed);
                         }
-                        if has_gpu {
+                        if tray.window.has_gpu_compositor() {
                             tray.window.update_gpu_backdrop_shapes_with_rgn(
                                 out.main_clip,
                                 None,
@@ -4332,7 +4783,7 @@ fn tick_animation_frame_impl(hwnd: HWND, try_only: bool) {
                     || app.tray.as_ref().map(|t| t.dirty).unwrap_or(false);
                 let next_interval = if any_dirty_pending {
                     16
-                } else if app.window.has_gpu_backdrop() {
+                } else if app.window.has_gpu_compositor() {
                     ambient_timer_ms.unwrap_or(if is_open_or_hovered { 250 } else { 650 })
                 } else if let Some(amb) = ambient_timer_ms {
                     amb.min(if is_open_or_hovered { 66 } else { 120 })
@@ -4518,6 +4969,9 @@ pub unsafe extern "system" fn window_proc(
             }
             if close_switcher_on_fg {
                 ui::dock_switcher::close();
+            }
+            if tray_hwnd_opt.is_some() {
+                system::dock::request_tray_hidden_icons_probe(hwnd, false);
             }
             if let Some(mon) = island_mon_relocate {
                 relocate_and_scale_island(hwnd, &mon);
@@ -6801,6 +7255,18 @@ pub unsafe extern "system" fn window_proc(
             LRESULT(0)
         }
 
+        system::dock::WM_APP_TRAY_HIDDEN_STATE => {
+            if let Ok(mut lock) = APP.lock() {
+                if let Some(app) = lock.as_mut() {
+                    if let Some(t) = app.tray.as_mut() {
+                        t.dirty = true;
+                    }
+                    wake_dock_animation(hwnd, app);
+                }
+            }
+            LRESULT(0)
+        }
+
         ui::glass_menu::WM_APP_GLASS_MENU_DISMISS => {
             ui::glass_menu::close_active_menu();
             IS_MENU_ACTIVE.store(false, Ordering::Relaxed);
@@ -7012,7 +7478,28 @@ pub unsafe extern "system" fn window_proc(
             LRESULT(0)
         }
 
+        WM_APP_BACKDROP_STATE_CHANGED => {
+            if let Ok(mut lock) = APP.lock() {
+                if let Some(app) = lock.as_mut() {
+                    app.host_backdrop_black_detected = false;
+                }
+            }
+            refresh_all_gpu_backdrops(hwnd);
+            if let Ok(mut lock) = APP.lock() {
+                if let Some(app) = lock.as_mut() {
+                    schedule_backdrop_heals(app, Instant::now(), &[350]);
+                    wake_animation(hwnd, app);
+                }
+            }
+            LRESULT(0)
+        }
+
         WM_DWMCOMPOSITIONCHANGED | WM_DWMCOLORIZATIONCOLORCHANGED | WM_THEMECHANGED => {
+            if let Ok(mut lock) = APP.lock() {
+                if let Some(app) = lock.as_mut() {
+                    app.host_backdrop_black_detected = false;
+                }
+            }
             refresh_all_gpu_backdrops(hwnd);
             LRESULT(0)
         }
@@ -7045,15 +7532,16 @@ pub unsafe extern "system" fn window_proc(
 
         WM_SETTINGCHANGE => {
             system::dock::enforce_hidden_taskbar_if_enabled();
-            let cur_trans = window::win32::is_system_transparency_enabled();
-            let mut transparency_changed = false;
+            let cur_effects = window::win32::is_system_transparency_enabled()
+                && window::win32::is_advanced_effects_enabled();
+            let mut effects_changed = false;
             let mut cursor_pt = POINT::default();
             let _ = unsafe { GetCursorPos(&mut cursor_pt) };
             let dock_mon = if let Ok(mut lock) = APP.try_lock() {
                 if let Some(app) = lock.as_mut() {
-                    if app.last_system_transparency != cur_trans {
-                        app.last_system_transparency = cur_trans;
-                        transparency_changed = true;
+                    if app.last_backdrop_effects_allowed != cur_effects {
+                        app.last_backdrop_effects_allowed = cur_effects;
+                        effects_changed = true;
                     }
                     app.display_manager.refresh();
                     app.display_manager.get_target_monitor(Some(cursor_pt))
@@ -7063,7 +7551,12 @@ pub unsafe extern "system" fn window_proc(
             } else {
                 None
             };
-            if transparency_changed {
+            if effects_changed {
+                if let Ok(mut lock) = APP.try_lock() {
+                    if let Some(app) = lock.as_mut() {
+                        app.host_backdrop_black_detected = false;
+                    }
+                }
                 refresh_all_gpu_backdrops(hwnd);
             }
             if let Some(mon) = dock_mon {
@@ -7414,6 +7907,7 @@ fn main() {
             tray_unread_notifications: false,
             dock_needs_item_sync: true,
             dock_last_sync: past_sync,
+            dock_post_action_sync_at: None,
             dock_switcher_pending: None,
             dock_switcher_close_deadline: None,
             is_animating: true,
@@ -7435,7 +7929,11 @@ fn main() {
             boot_time: boot_now,
             boot_trimmed: false,
             backdrop_heal_deadlines,
-            last_system_transparency: window::win32::is_system_transparency_enabled(),
+            last_backdrop_effects_allowed: window::win32::is_system_transparency_enabled()
+                && window::win32::is_advanced_effects_enabled(),
+            host_backdrop_black_detected: false,
+            host_backdrop_verify_at: None,
+            gdi_dock_recapture_at: None,
             last_hover_cursor: None,
             last_hover_zone: None,
         });
@@ -7451,7 +7949,10 @@ fn main() {
         }
     }
 
-    // 8. Register Shell Hook and TaskbarCreated message for Z-order & Explorer/DWM recovery
+    // 8. Register Shell Hook, TaskbarCreated & WinRT AdvancedEffectsEnabledChanged/EnergySaver listeners
+    let _ui_settings_listener = register_ui_settings_effects_listener(hwnd);
+    let _energy_saver_token = register_energy_saver_listener(hwnd);
+    let _dock_win_event_hooks = register_dock_win_event_hooks();
     unsafe {
         let shell_msg = RegisterWindowMessageW(windows::core::w!("SHELLHOOK"));
         SHELL_HOOK_MSG.store(shell_msg, Ordering::Relaxed);
@@ -7737,5 +8238,23 @@ mod tests {
             compute_media_volume_drag(track_x + track_w + 25.0, cur_x, cur_y, cur_w),
             (1.0, 100.0)
         );
+    }
+
+    #[test]
+    fn test_is_host_backdrop_black_box() {
+        // Matches user screenshot: wallpaper lum ~50-61, Frosted Light black box ~9-13
+        assert!(is_host_backdrop_black_box(Some(55.0), Some(60.8), 12.8, 0.0));
+        assert!(is_host_backdrop_black_box(None, Some(60.8), 9.0, 0.0));
+        // Dark Obsidian black box over visibly non-black desktop
+        assert!(is_host_backdrop_black_box(Some(50.0), Some(52.0), 3.0, 1.0));
+        assert!(is_host_backdrop_black_box(Some(50.0), Some(52.0), 9.0, 1.0));
+
+        // Healthy translucent glass must never trip
+        assert!(!is_host_backdrop_black_box(Some(55.0), Some(60.8), 52.0, 0.0));
+        assert!(!is_host_backdrop_black_box(Some(30.0), Some(30.0), 26.7, 1.0));
+        // Very dark wallpaper must never false-positive
+        assert!(!is_host_backdrop_black_box(Some(8.0), Some(10.0), 4.0, 0.0));
+        assert!(!is_host_backdrop_black_box(Some(60.0), Some(12.0), 9.0, 0.0));
+        assert!(!is_host_backdrop_black_box(None, None, 0.0, 0.0));
     }
 }
