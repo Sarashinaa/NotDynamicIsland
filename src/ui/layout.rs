@@ -64,6 +64,11 @@ pub enum ClickAction {
     CalendarDeleteEvent(u32),
     CalendarSyncGoogle,
     RefreshWeather,
+    WeatherPromptCity,
+    WeatherFocusCityInput,
+    WeatherCommitCity,
+    WeatherCancelCity,
+    WeatherUseAutoLocation,
     TodoFocusInput,
     CalendarFocusInput,
     AssistantFocusInput,
@@ -2296,12 +2301,12 @@ fn wrap_lyric_line<'a>(
         draw_nav_arrow_button_ex(buf, x + w - 21.0, y + 88.0, 10.5, true, next_hover, opacity, is_light);
         self.click_targets.push((next_btn_rect, ClickAction::NextPage));
 
-        // Left Side: Hero Weather Section (Icon + Big Temp + Condition + City)
+        // Left Side: Hero Weather Section (Icon + Big Temp + Condition) + Interactive Location Pin Pill
         let hero_card_rect = Rect {
             x: x + 35.0,
             y: y + 60.0,
-            w: 105.0,
-            h: 84.0,
+            w: 107.0,
+            h: 58.0,
         };
         let hero_hover = cursor_pos.map(|(px, py)| hero_card_rect.contains(px, py)).unwrap_or(false);
         if hero_hover {
@@ -2327,75 +2332,417 @@ fn wrap_lyric_line<'a>(
         }
         self.click_targets.push((hero_card_rect, ClickAction::RefreshWeather));
 
-        let hero_cx = x + 60.0;
-        let hero_cy = y + 81.0;
+        let hero_cx = x + 59.0;
+        let hero_cy = y + 80.0;
         draw_weather_icon(
             buf,
             hero_cx,
             hero_cy,
-            36.0,
+            34.0,
             state.weather.condition(),
             state.weather.is_day,
             palette.icon_col,
         );
 
         let temp_str = state.weather.format_temp_compact();
-        let temp_x = x + 92.0;
         text_renderer.draw_text(
             buf,
             &temp_str,
-            temp_x,
-            hero_cy + 10.0,
-            28.0,
+            x + 89.0,
+            y + 90.0,
+            27.0,
             palette.primary_fg,
             true,
         );
 
         // Weather Condition Text (e.g. "Partly Cloudy", "Overcast")
         let cond_text = state.weather.condition_text();
-        let cond_x = x + 38.0;
-        text_renderer.draw_text(
+        text_renderer.draw_text_truncated(
             buf,
             cond_text,
-            cond_x,
-            hero_cy + 30.0,
-            11.5,
+            x + 40.0,
+            y + 111.0,
+            11.0,
+            98.0,
             palette.secondary_fg,
             true,
         );
 
-        // Location / City (e.g. "Tokyo" or "Tokyo (Offline)")
+        // Interactive Location Pin Pill (click to open inline Pin Weather City editor)
+        let accent_blue = if is_light {
+            Color::rgba(2, 132, 199, 0.96 * opacity)
+        } else {
+            Color::rgba(56, 189, 248, 0.96 * opacity)
+        };
+        let accent_blue_soft = if is_light {
+            Color::rgba(2, 132, 199, 0.14 * opacity)
+        } else {
+            Color::rgba(56, 189, 248, 0.16 * opacity)
+        };
+        let accent_blue_stroke = if is_light {
+            Color::rgba(2, 132, 199, 0.45 * opacity)
+        } else {
+            Color::rgba(56, 189, 248, 0.50 * opacity)
+        };
+        let accent_red = if is_light {
+            Color::rgba(220, 38, 38, 0.96 * opacity)
+        } else {
+            Color::rgba(248, 113, 113, 0.98 * opacity)
+        };
+        let loc_pill_rect = Rect {
+            x: x + 35.0,
+            y: y + 121.0,
+            w: 107.0,
+            h: 22.0,
+        };
+        let loc_hover = cursor_pos
+            .map(|(px, py)| loc_pill_rect.contains(px, py))
+            .unwrap_or(false);
+        let loc_bg = if loc_hover || state.weather_city_input_active {
+            palette.btn_hover_bg
+        } else {
+            palette.btn_bg
+        };
+        let loc_stroke = if state.weather_is_manual || state.weather_city_input_active {
+            accent_blue_stroke
+        } else {
+            palette.card_stroke
+        };
+        draw_rounded_rect(
+            buf,
+            loc_pill_rect.x,
+            loc_pill_rect.y,
+            loc_pill_rect.w,
+            loc_pill_rect.h,
+            11.0,
+            loc_bg,
+        );
+        draw_rounded_rect_stroke(
+            buf,
+            loc_pill_rect.x,
+            loc_pill_rect.y,
+            loc_pill_rect.w,
+            loc_pill_rect.h,
+            11.0,
+            1.0,
+            loc_stroke,
+        );
+
         let city_text = if !state.weather.is_loaded {
-            "No Connection".to_string()
+            "Set City".to_string()
         } else if state.weather.is_offline {
-            format!("{} (Offline)", state.weather.city)
+            format!("{} (Off)", state.weather.city)
         } else {
             state.weather.city.clone()
         };
-
-        let pin_x = cond_x + 4.0;
-        let pin_y = hero_cy + 45.0;
-        draw_location_pin(buf, pin_x, pin_y, 8.5, palette.secondary_fg);
-        text_renderer.draw_text(
+        let pin_col = if state.weather_is_manual || state.weather_city_input_active {
+            accent_blue
+        } else {
+            palette.secondary_fg
+        };
+        let city_fg = if loc_hover || state.weather_city_input_active {
+            palette.primary_fg
+        } else {
+            palette.secondary_fg
+        };
+        draw_location_pin(buf, x + 45.5, y + 132.0, 8.5, pin_col);
+        text_renderer.draw_text_truncated(
             buf,
             &city_text,
-            pin_x + 8.0,
-            hero_cy + 48.0,
-            10.5,
-            palette.secondary_fg,
-            false,
+            x + 54.0,
+            y + 135.5,
+            10.0,
+            82.0,
+            city_fg,
+            state.weather_is_manual || state.weather_city_input_active,
         );
+        self.click_targets.push((
+            loc_pill_rect,
+            if state.weather_city_input_active {
+                ClickAction::WeatherCancelCity
+            } else {
+                ClickAction::WeatherPromptCity
+            },
+        ));
 
-        // Right Side: 4 Frosted Glass Metric Pills (2x2 Grid)
+        // Right Pane: Inline Pin Weather City Editor OR 4 Frosted Glass Metric Pills (2x2 Grid)
         let grid_x = x + 148.0;
+        let glass_card_bg = palette.card_bg;
+        let glass_card_border = palette.card_stroke;
+
+        if state.weather_city_input_active {
+            let panel_y = y + 60.0;
+            let panel_w = 220.0;
+            let panel_h = 83.0;
+            draw_rounded_rect(buf, grid_x, panel_y, panel_w, panel_h, 10.0, glass_card_bg);
+            draw_rounded_rect_stroke(
+                buf,
+                grid_x,
+                panel_y,
+                panel_w,
+                panel_h,
+                10.0,
+                1.0,
+                glass_card_border,
+            );
+
+            // Header row: title + Auto reset pill
+            let (title_text, title_col) = if state.weather_city_searching {
+                ("Searching city...", accent_blue)
+            } else {
+                ("Pin Weather City", palette.primary_fg)
+            };
+            text_renderer.draw_text(
+                buf,
+                title_text,
+                x + 157.0,
+                y + 76.5,
+                9.5,
+                title_col,
+                true,
+            );
+
+            let auto_rect = Rect {
+                x: x + 318.0,
+                y: y + 65.0,
+                w: 42.0,
+                h: 16.0,
+            };
+            let auto_hover = cursor_pos
+                .map(|(px, py)| auto_rect.contains(px, py))
+                .unwrap_or(false);
+            let auto_bg = if state.weather_is_manual {
+                if auto_hover {
+                    accent_blue_soft
+                } else {
+                    Color::rgba(accent_blue.r, accent_blue.g, accent_blue.b, 0.14 * opacity)
+                }
+            } else if auto_hover {
+                palette.btn_hover_bg
+            } else {
+                palette.btn_bg
+            };
+            let auto_stroke = if state.weather_is_manual {
+                accent_blue_stroke
+            } else {
+                palette.card_stroke
+            };
+            let auto_fg = if state.weather_is_manual {
+                accent_blue
+            } else {
+                palette.secondary_fg
+            };
+            draw_rounded_rect(
+                buf,
+                auto_rect.x,
+                auto_rect.y,
+                auto_rect.w,
+                auto_rect.h,
+                8.0,
+                auto_bg,
+            );
+            draw_rounded_rect_stroke(
+                buf,
+                auto_rect.x,
+                auto_rect.y,
+                auto_rect.w,
+                auto_rect.h,
+                8.0,
+                1.0,
+                auto_stroke,
+            );
+            let (aw, _) = text_renderer.measure_text("Auto", 8.5, true);
+            text_renderer.draw_text(
+                buf,
+                "Auto",
+                auto_rect.x + (auto_rect.w - aw) * 0.5,
+                auto_rect.y + 11.2,
+                8.5,
+                auto_fg,
+                true,
+            );
+            self.click_targets
+                .push((auto_rect, ClickAction::WeatherUseAutoLocation));
+
+            // Unified TextInput box
+            let input_rect = Rect {
+                x: x + 156.0,
+                y: y + 85.0,
+                w: 204.0,
+                h: 26.0,
+            };
+            let (input_bg, input_text_col) = if is_light {
+                (
+                    Color::rgba(240, 243, 246, 0.96 * opacity),
+                    Color::rgba(15, 23, 42, 0.98 * opacity),
+                )
+            } else {
+                (
+                    Color::rgba(18, 22, 28, 0.96 * opacity),
+                    Color::rgba(255, 255, 255, 0.98 * opacity),
+                )
+            };
+            let input_stroke = if state.weather_city_error.is_some() {
+                accent_red
+            } else {
+                Color::rgba(accent_blue.r, accent_blue.g, accent_blue.b, 0.55 * opacity)
+            };
+            draw_rounded_rect(
+                buf,
+                input_rect.x,
+                input_rect.y,
+                input_rect.w,
+                input_rect.h,
+                7.0,
+                input_bg,
+            );
+            draw_rounded_rect_stroke(
+                buf,
+                input_rect.x,
+                input_rect.y,
+                input_rect.w,
+                input_rect.h,
+                7.0,
+                1.0,
+                input_stroke,
+            );
+
+            let text_rect = Rect {
+                x: input_rect.x,
+                y: input_rect.y,
+                w: input_rect.w - 38.0,
+                h: input_rect.h,
+            };
+            self.click_targets
+                .push((text_rect, ClickAction::WeatherFocusCityInput));
+
+            state.weather_city_input.render(
+                buf,
+                text_renderer,
+                input_rect.x,
+                input_rect.y,
+                input_rect.w - 38.0,
+                input_rect.h,
+                10.0,
+                input_text_col,
+                "City or City, Country",
+                !state.weather_city_searching,
+                false,
+                opacity,
+                state.anim_time,
+            );
+
+            // Inline ✓ Save & × Cancel
+            let ok_rect = Rect {
+                x: input_rect.x + input_rect.w - 36.0,
+                y: input_rect.y + 2.0,
+                w: 16.0,
+                h: 22.0,
+            };
+            let ok_hover = cursor_pos
+                .map(|(px, py)| ok_rect.contains(px, py))
+                .unwrap_or(false);
+            let ok_col = if state.weather_city_searching {
+                palette.muted_fg
+            } else if ok_hover {
+                Color::rgba(34, 197, 94, 1.0 * opacity)
+            } else {
+                Color::rgba(34, 197, 94, 0.78 * opacity)
+            };
+            text_renderer.draw_text(
+                buf,
+                "✓",
+                ok_rect.x + 2.5,
+                ok_rect.y + 15.5,
+                12.0,
+                ok_col,
+                true,
+            );
+            if !state.weather_city_searching {
+                self.click_targets
+                    .push((ok_rect, ClickAction::WeatherCommitCity));
+            }
+
+            let cancel_rect = Rect {
+                x: input_rect.x + input_rect.w - 18.0,
+                y: input_rect.y + 2.0,
+                w: 16.0,
+                h: 22.0,
+            };
+            let cancel_hover = cursor_pos
+                .map(|(px, py)| cancel_rect.contains(px, py))
+                .unwrap_or(false);
+            let cancel_col = if cancel_hover {
+                accent_red
+            } else {
+                palette.muted_fg
+            };
+            text_renderer.draw_text(
+                buf,
+                "×",
+                cancel_rect.x + 2.5,
+                cancel_rect.y + 15.5,
+                13.0,
+                cancel_col,
+                true,
+            );
+            self.click_targets
+                .push((cancel_rect, ClickAction::WeatherCancelCity));
+
+            // Footer status / validation error / hint
+            if state.weather_city_searching {
+                text_renderer.draw_text_truncated(
+                    buf,
+                    "Verifying via Open-Meteo / OSM...",
+                    x + 157.0,
+                    y + 129.0,
+                    9.0,
+                    202.0,
+                    accent_blue,
+                    false,
+                );
+            } else if let Some(err) = state.weather_city_error.as_deref() {
+                text_renderer.draw_text_truncated(
+                    buf,
+                    err,
+                    x + 157.0,
+                    y + 129.0,
+                    9.0,
+                    202.0,
+                    accent_red,
+                    true,
+                );
+            } else if state.weather_is_manual {
+                text_renderer.draw_text_truncated(
+                    buf,
+                    "Pinned \u{00B7} Enter to save, Auto to reset",
+                    x + 157.0,
+                    y + 129.0,
+                    8.5,
+                    202.0,
+                    palette.muted_fg,
+                    false,
+                );
+            } else {
+                text_renderer.draw_text_truncated(
+                    buf,
+                    "e.g. Tokyo, Seoul, or Bandung, ID",
+                    x + 157.0,
+                    y + 129.0,
+                    8.5,
+                    202.0,
+                    palette.muted_fg,
+                    false,
+                );
+            }
+            return;
+        }
+
         let col_w = 106.0;
         let col_gap = 8.0;
         let row_h = 36.0;
         let row1_y = y + 60.0;
         let row2_y = y + 102.0;
-
-        let glass_card_bg = palette.card_bg;
-        let glass_card_border = palette.card_stroke;
 
         // Pill 1: High / Low
         let p1_x = grid_x;
@@ -4099,6 +4446,18 @@ fn wrap_lyric_line<'a>(
     #[inline]
     pub fn calendar_input_text_start_x(cur_x: f32) -> f32 {
         cur_x + 252.0
+    }
+
+    /// Exact visible width for Weather manual city input
+    #[inline]
+    pub fn weather_input_visible_w() -> f32 {
+        154.0
+    }
+
+    /// Exact text start X position for Weather manual city input given island X
+    #[inline]
+    pub fn weather_input_text_start_x(cur_x: f32) -> f32 {
+        cur_x + 162.0
     }
 
     /// Mode: Gemini AI Assistant (Page 8) - Native AI desktop assistant powered by Antigravity
@@ -7737,6 +8096,234 @@ mod tests {
                 bytes.extend_from_slice(&px.to_le_bytes());
             }
             std::fs::write(&out_path, bytes).expect("failed to write preview BMP");
+        }
+    }
+
+    #[test]
+    fn test_render_weather_city_pin_ui_states() {
+        let tr = TextRenderer::new();
+        let lyrics = SyncedLyrics::default();
+
+        let make_state = |mode_idx: usize, is_light: bool| -> IslandState {
+            let mut s = IslandState::new();
+            s.shape = IslandShape::FloatingPill;
+            s.mode = IslandMode::Expanded(ExpandedPage::Weather);
+            s.active_page = ExpandedPage::Weather;
+            s.dock_pos.snap_to(ExpandedPage::Weather.to_index() as f32);
+            s.weather.is_loaded = true;
+            s.weather.is_offline = false;
+            s.weather.is_day = is_light;
+            s.weather.temperature = 24.0;
+            s.weather.apparent_temperature = 26.0;
+            s.weather.temp_max = 27.0;
+            s.weather.temp_min = 19.0;
+            s.weather.relative_humidity = 72;
+            s.weather.wind_speed = 9.4;
+            s.weather.weather_code = 2;
+            s.weather.city = "Harborview".to_string();
+            if is_light {
+                s.glass_theme = crate::ui::state::GlassTheme::FrostedLight;
+                s.theme_spring.snap_to(0.0);
+            } else {
+                s.glass_theme = crate::ui::state::GlassTheme::DarkObsidian;
+                s.theme_spring.snap_to(1.0);
+            }
+            match mode_idx {
+                0 => {}
+                1 => {
+                    s.start_weather_city_input();
+                    s.weather_is_manual = true;
+                    s.weather_city_input.set_text("Tokyo, Japan");
+                }
+                2 => {
+                    s.start_weather_city_input();
+                    s.weather_city_input.set_text("Wakanda999");
+                    s.weather_city_error =
+                        Some("City not found — try 'City, Country'".to_string());
+                }
+                _ => {
+                    s.start_weather_city_input();
+                    s.weather_city_input.set_text("Seoul");
+                    s.weather_city_searching = true;
+                }
+            }
+            s
+        };
+
+        for is_light in [false, true] {
+            let bg_pixel = if is_light { 0xFFF0_F5FAu32 } else { 0xFF12_1C2Eu32 };
+            let mut bd = BackdropBlur::new(820, 240);
+            bd.raw_buffer.fill(bg_pixel);
+            bd.apply_optical_blur(2);
+
+            for mode_idx in 0..4 {
+                let state = make_state(mode_idx, is_light);
+                let mut lm = LayoutManager::new();
+                let (tx, ty, tw, th, tr_val) = lm.compute_target_geometry(820.0, &state);
+                assert_eq!((tw, th, tr_val), (420.0, 160.0, 24.0));
+                let mut springs = SpringRect::new(tx, ty, tw, th, tr_val);
+                springs.x.current = tx;
+                springs.y.current = ty;
+                springs.width.current = tw;
+                springs.height.current = th;
+                springs.corner_radius.current = tr_val;
+                springs.opacity.current = 1.0;
+
+                let mut buf = PixelBuffer::new(820, 200);
+                lm.render(&mut buf, &tr, &springs, &state, &lyrics, None, Some(&bd));
+                assert!(buf.data.iter().any(|&px| px != 0));
+
+                match mode_idx {
+                    0 => {
+                        assert!(lm.click_targets.iter().any(|(_, a)| *a == ClickAction::WeatherPromptCity));
+                        assert!(lm.click_targets.iter().any(|(_, a)| *a == ClickAction::RefreshWeather));
+                        assert!(!lm.click_targets.iter().any(|(_, a)| *a == ClickAction::WeatherCommitCity));
+                    }
+                    1 | 2 => {
+                        assert!(lm.click_targets.iter().any(|(_, a)| *a == ClickAction::WeatherFocusCityInput));
+                        assert!(lm.click_targets.iter().any(|(_, a)| *a == ClickAction::WeatherCommitCity));
+                        assert!(lm.click_targets.iter().any(|(_, a)| *a == ClickAction::WeatherCancelCity));
+                        assert!(lm.click_targets.iter().any(|(_, a)| *a == ClickAction::WeatherUseAutoLocation));
+                        for (r, _) in &lm.click_targets {
+                            assert!(
+                                r.x >= tx && r.y >= ty && r.x + r.w <= tx + tw && r.y + r.h <= ty + th,
+                                "Hit target {:?} escaped weather card bounds ({}, {}, {}, {})",
+                                r, tx, ty, tw, th
+                            );
+                        }
+                    }
+                    _ => {
+                        assert!(!lm.click_targets.iter().any(|(_, a)| *a == ClickAction::WeatherCommitCity));
+                        assert!(lm.click_targets.iter().any(|(_, a)| *a == ClickAction::WeatherCancelCity));
+                    }
+                }
+            }
+        }
+
+        if let Some(out_path) = std::env::var_os("NDI_WEATHER_PIN_PREVIEW_BMP") {
+            let sample_bg = |col: usize, u: f32, v: f32| -> u32 {
+                if col == 0 {
+                    let base_r = 14.0 + (32.0 - 14.0) * (0.45 * u + 0.55 * v);
+                    let base_g = 22.0 + (46.0 - 22.0) * (0.45 * u + 0.55 * v);
+                    let base_b = 38.0 + (74.0 - 38.0) * (0.45 * u + 0.55 * v);
+                    let dx1 = (u - 0.25) * 1.6;
+                    let dy1 = v - 0.35;
+                    let g1 = (-(dx1 * dx1 + dy1 * dy1) * 3.8).exp();
+                    let dx2 = (u - 0.78) * 1.5;
+                    let dy2 = v - 0.72;
+                    let g2 = (-(dx2 * dx2 + dy2 * dy2) * 3.2).exp();
+                    let r = (base_r + g1 * 18.0 + g2 * 44.0).clamp(0.0, 255.0) as u32;
+                    let g = (base_g + g1 * 64.0 + g2 * 30.0).clamp(0.0, 255.0) as u32;
+                    let b = (base_b + g1 * 88.0 + g2 * 96.0).clamp(0.0, 255.0) as u32;
+                    0xFF00_0000 | (r << 16) | (g << 8) | b
+                } else {
+                    let base_r = 226.0 + (248.0 - 226.0) * (0.4 * u + 0.6 * v);
+                    let base_g = 238.0 + (250.0 - 238.0) * (0.4 * u + 0.6 * v);
+                    let base_b = 250.0 + (252.0 - 250.0) * (0.4 * u + 0.6 * v);
+                    let dx1 = (u - 0.24) * 1.5;
+                    let dy1 = v - 0.30;
+                    let g1 = (-(dx1 * dx1 + dy1 * dy1) * 3.5).exp();
+                    let r = (base_r - g1 * 28.0).clamp(0.0, 255.0) as u32;
+                    let g = (base_g - g1 * 6.0).clamp(0.0, 255.0) as u32;
+                    let b = (base_b + g1 * 10.0).clamp(0.0, 255.0) as u32;
+                    0xFF00_0000 | (r << 16) | (g << 8) | b
+                }
+            };
+
+            let tile_lw = 460usize;
+            let tile_lh = 184usize;
+            let scale = 2.0f32;
+            let tile_pw = (tile_lw as f32 * scale) as usize;
+            let tile_ph = (tile_lh as f32 * scale) as usize;
+            let gap = 12usize;
+            let cols = 2usize;
+            let rows = 4usize;
+            let sheet_w = cols * tile_pw + (cols + 1) * gap;
+            let sheet_h = rows * tile_ph + (rows + 1) * gap;
+            let mut sheet = vec![0xFF1F_2937u32; sheet_w * sheet_h];
+
+            for row in 0..rows {
+                for col in 0..cols {
+                    let mut bd = BackdropBlur::new_scaled(tile_pw, tile_ph, scale);
+                    let bdw = bd.width;
+                    let bdh = bd.height;
+                    for by in 0..bdh {
+                        let v = by as f32 / (bdh.saturating_sub(1).max(1) as f32);
+                        for bx in 0..bdw {
+                            let u = bx as f32 / (bdw.saturating_sub(1).max(1) as f32);
+                            bd.raw_buffer[by * bdw + bx] = sample_bg(col, u, v);
+                        }
+                    }
+                    bd.apply_optical_blur(6);
+
+                    let state = make_state(row, col == 1);
+                    let mut lm = LayoutManager::new();
+                    let (tx, _ty, tw, th, tr_val) =
+                        lm.compute_target_geometry(tile_lw as f32, &state);
+                    let ty = (tile_lh as f32 - th) * 0.5;
+                    let mut springs = SpringRect::new(tx, ty, tw, th, tr_val);
+                    springs.x.current = tx;
+                    springs.y.current = ty;
+                    springs.width.current = tw;
+                    springs.height.current = th;
+                    springs.corner_radius.current = tr_val;
+                    springs.opacity.current = 1.0;
+
+                    let mut buf = PixelBuffer::new_scaled(tile_lw, tile_lh, scale);
+                    lm.render(&mut buf, &tr, &springs, &state, &lyrics, None, Some(&bd));
+
+                    let ox = gap + col * (tile_pw + gap);
+                    let oy = gap + row * (tile_ph + gap);
+                    for py in 0..tile_ph {
+                        let v = py as f32 / (tile_ph.saturating_sub(1).max(1) as f32);
+                        for px in 0..tile_pw {
+                            let u = px as f32 / (tile_pw.saturating_sub(1).max(1) as f32);
+                            let bg = sample_bg(col, u, v);
+                            let src = buf.data[py * tile_pw + px];
+                            let sa = (src >> 24) & 0xFF;
+                            let out = if sa == 255 {
+                                src
+                            } else if sa == 0 {
+                                bg
+                            } else {
+                                let inv_a = 255 - sa;
+                                let sr = (src >> 16) & 0xFF;
+                                let sg = (src >> 8) & 0xFF;
+                                let sb = src & 0xFF;
+                                let br = (bg >> 16) & 0xFF;
+                                let bg_c = (bg >> 8) & 0xFF;
+                                let bb = bg & 0xFF;
+                                let r = (sr + (br * inv_a) / 255).min(255);
+                                let g = (sg + (bg_c * inv_a) / 255).min(255);
+                                let b = (sb + (bb * inv_a) / 255).min(255);
+                                0xFF00_0000 | (r << 16) | (g << 8) | b
+                            };
+                            sheet[(oy + py) * sheet_w + (ox + px)] = out;
+                        }
+                    }
+                }
+            }
+
+            let w_u32 = sheet_w as u32;
+            let h_u32 = sheet_h as u32;
+            let file_size = 54 + w_u32 * h_u32 * 4;
+            let mut bytes = Vec::with_capacity(file_size as usize);
+            bytes.extend_from_slice(b"BM");
+            bytes.extend_from_slice(&file_size.to_le_bytes());
+            bytes.extend_from_slice(&0u32.to_le_bytes());
+            bytes.extend_from_slice(&54u32.to_le_bytes());
+            bytes.extend_from_slice(&40u32.to_le_bytes());
+            bytes.extend_from_slice(&w_u32.to_le_bytes());
+            bytes.extend_from_slice(&(-(sheet_h as i32)).to_le_bytes());
+            bytes.extend_from_slice(&1u16.to_le_bytes());
+            bytes.extend_from_slice(&32u16.to_le_bytes());
+            bytes.extend_from_slice(&0u32.to_le_bytes());
+            bytes.extend_from_slice(&(w_u32 * h_u32 * 4).to_le_bytes());
+            bytes.extend_from_slice(&[0u8; 16]);
+            for px in sheet {
+                bytes.extend_from_slice(&px.to_le_bytes());
+            }
+            std::fs::write(&out_path, bytes).expect("failed to write weather pin preview BMP");
         }
     }
 }

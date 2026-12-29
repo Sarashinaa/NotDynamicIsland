@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Arc, RwLock,
+    atomic::{AtomicBool, AtomicU64, Ordering},
+    Arc, Mutex, RwLock,
 };
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
@@ -12,6 +12,51 @@ use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 use crate::system::calendar::fetch_url_native;
 
 pub const WM_APP_WEATHER_UPDATED: u32 = 0x8010;
+pub const WM_APP_WEATHER_PIN_RESULT: u32 = 0x8034;
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum WeatherPinOutcome {
+    Success { city: String },
+    NotFound { query: String },
+    NetworkError,
+}
+
+/// Validates and normalizes a manual weather city query before geocoding.
+/// Accepts Unicode letters (Latin, Kanji/Kana, Hangul, Hanzi, etc.) and rejects
+/// empty strings, URLs/paths, control chars, excessive length, or non-alphabetic input.
+pub fn validate_city_query(raw: &str) -> Result<String, &'static str> {
+    let mut cleaned = String::with_capacity(raw.len());
+    let mut prev_ws = true;
+    for ch in raw.chars() {
+        if ch.is_control() {
+            continue;
+        }
+        if ch.is_whitespace() {
+            if !prev_ws {
+                cleaned.push(' ');
+                prev_ws = true;
+            }
+        } else {
+            cleaned.push(ch);
+            prev_ws = false;
+        }
+    }
+    let cleaned = cleaned.trim().to_string();
+    let char_count = cleaned.chars().count();
+    if char_count < 2 {
+        return Err("Enter at least 2 characters");
+    }
+    if char_count > 80 {
+        return Err("City name is too long (max 80 chars)");
+    }
+    if cleaned.contains("://") || cleaned.contains('/') || cleaned.contains('\\') {
+        return Err("Enter a city name, not a URL or path");
+    }
+    if cleaned.chars().filter(|c| c.is_alphabetic()).count() < 2 {
+        return Err("Enter a valid city name");
+    }
+    Ok(cleaned)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WeatherCondition {
@@ -133,6 +178,8 @@ pub struct WeatherManager {
     running: Arc<AtomicBool>,
     refresh_requested: Arc<AtomicBool>,
     manual_override_active: Arc<AtomicBool>,
+    pending_pin_outcome: Arc<Mutex<Option<WeatherPinOutcome>>>,
+    pin_request_seq: Arc<AtomicU64>,
     worker_handle: Option<JoinHandle<()>>,
     worker_thread: Arc<RwLock<Option<thread::Thread>>>,
 }
@@ -181,6 +228,8 @@ impl WeatherManager {
         let running = Arc::new(AtomicBool::new(true));
         let refresh_requested = Arc::new(AtomicBool::new(false));
         let manual_override_active = Arc::new(AtomicBool::new(load_manual_location().is_some()));
+        let pending_pin_outcome = Arc::new(Mutex::new(None));
+        let pin_request_seq = Arc::new(AtomicU64::new(0));
         let worker_thread = Arc::new(RwLock::new(None));
 
         let info_clone = Arc::clone(&info);
@@ -419,6 +468,8 @@ impl WeatherManager {
             running,
             refresh_requested,
             manual_override_active,
+            pending_pin_outcome,
+            pin_request_seq,
             worker_handle,
             worker_thread,
         }
@@ -455,9 +506,84 @@ impl WeatherManager {
     }
 
     pub fn clear_manual_location(&self) {
+        self.pin_request_seq.fetch_add(1, Ordering::AcqRel);
         remove_manual_location_file();
         self.manual_override_active.store(false, Ordering::SeqCst);
         self.trigger_refresh();
+    }
+
+    pub fn cancel_pending_pin(&self) {
+        self.pin_request_seq.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub fn take_pin_outcome(&self) -> Option<WeatherPinOutcome> {
+        self.pending_pin_outcome
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take())
+    }
+
+    /// Asynchronously verifies a city query via Open-Meteo / Nominatim before persisting
+    /// `weather_location.txt`, so invalid/non-existent queries never clobber the active city.
+    pub fn pin_manual_location_async(&self, query: &str, hwnd: HWND) {
+        let trimmed = query.trim();
+        if is_auto_location_keyword(trimmed) {
+            self.clear_manual_location();
+            return;
+        }
+        let seq = self.pin_request_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        let query_owned = trimmed.to_string();
+        let hwnd_val = hwnd.0 as usize;
+        let manual_override_active = Arc::clone(&self.manual_override_active);
+        let refresh_requested = Arc::clone(&self.refresh_requested);
+        let worker_thread = Arc::clone(&self.worker_thread);
+        let pending_pin_outcome = Arc::clone(&self.pending_pin_outcome);
+        let pin_request_seq = Arc::clone(&self.pin_request_seq);
+
+        let _ = thread::Builder::new()
+            .name("WeatherPinGeocode".to_string())
+            .spawn(move || {
+                let outcome = match geocode_manual_query(&query_owned) {
+                    GeocodeOutcome::Found(lat, lon, resolved_city) => {
+                        if pin_request_seq.load(Ordering::Acquire) != seq {
+                            return;
+                        }
+                        let loc = ManualLocation {
+                            query: query_owned,
+                            resolved_city: Some(resolved_city.clone()),
+                            lat: Some(lat),
+                            lon: Some(lon),
+                        };
+                        save_manual_location(&loc);
+                        manual_override_active.store(true, Ordering::SeqCst);
+                        refresh_requested.store(true, Ordering::SeqCst);
+                        if let Ok(guard) = worker_thread.read() {
+                            if let Some(t) = guard.as_ref() {
+                                t.unpark();
+                            }
+                        }
+                        WeatherPinOutcome::Success {
+                            city: resolved_city,
+                        }
+                    }
+                    GeocodeOutcome::NotFound => WeatherPinOutcome::NotFound { query: query_owned },
+                    GeocodeOutcome::NetworkError => WeatherPinOutcome::NetworkError,
+                };
+                if pin_request_seq.load(Ordering::Acquire) != seq {
+                    return;
+                }
+                if let Ok(mut g) = pending_pin_outcome.lock() {
+                    *g = Some(outcome);
+                }
+                unsafe {
+                    let _ = PostMessageW(
+                        HWND(hwnd_val as *mut _),
+                        WM_APP_WEATHER_PIN_RESULT,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+            });
     }
 
     pub fn is_manual_location(&self) -> bool {
@@ -699,7 +825,7 @@ fn geocode_city_open_meteo(query: &str) -> GeocodeOutcome {
 fn geocode_city_nominatim(query: &str) -> GeocodeOutcome {
     let encoded = url_encode_query(query);
     let url = format!(
-        "https://nominatim.openstreetmap.org/search?q={}&format=jsonv2&addressdetails=1&limit=1",
+        "https://nominatim.openstreetmap.org/search?q={}&format=jsonv2&addressdetails=1&limit=1&accept-language=en",
         encoded
     );
     match fetch_url_native(&url) {
@@ -1460,5 +1586,37 @@ mod tests {
         );
 
         assert_eq!(select_best_ip_geo(None, None, None, None), None);
+    }
+
+    #[test]
+    fn test_validate_city_query() {
+        assert_eq!(
+            validate_city_query("Harborview"),
+            Ok("Harborview".to_string())
+        );
+        assert_eq!(
+            validate_city_query("harborview"),
+            Ok("harborview".to_string())
+        );
+        assert_eq!(
+            validate_city_query("  New   Town  "),
+            Ok("New Town".to_string())
+        );
+        assert_eq!(
+            validate_city_query("Westport, Northland"),
+            Ok("Westport, Northland".to_string())
+        );
+        assert_eq!(validate_city_query("東京"), Ok("東京".to_string()));
+        assert_eq!(validate_city_query("서울"), Ok("서울".to_string()));
+        assert_eq!(validate_city_query("北京"), Ok("北京".to_string()));
+
+        assert!(validate_city_query("").is_err());
+        assert!(validate_city_query("a").is_err());
+        assert!(validate_city_query("12345").is_err());
+        assert!(validate_city_query("!!!").is_err());
+        assert!(validate_city_query("a1").is_err());
+        assert!(validate_city_query("https://example.com").is_err());
+        assert!(validate_city_query("foo/bar").is_err());
+        assert!(validate_city_query(&"a".repeat(81)).is_err());
     }
 }

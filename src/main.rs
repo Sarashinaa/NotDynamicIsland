@@ -29,7 +29,8 @@ use system::{
     WM_APP_NETWORK_TOPOLOGY_CHANGED, WM_APP_NOTIFICATION_ARRIVED, WM_APP_POWER_CHANGED,
     WM_APP_PRIVACY_CHANGED, WM_APP_SHELF_ITEM_READY, WM_APP_TIME_TICK, WM_APP_TODO_UPDATED,
     WM_APP_TRAY_NETWORK_CHANGED, WM_APP_UPDATE_APPLY_QUIT, WM_APP_UPDATE_STATUS,
-    WM_APP_VOLUME_CHANGED, WM_APP_WEATHER_UPDATED,
+    WM_APP_VOLUME_CHANGED, WM_APP_WEATHER_PIN_RESULT, WM_APP_WEATHER_UPDATED,
+    WeatherPinOutcome,
 };
 use system::dock::WM_APP_DOCK_SHELL_SYNC;
 use system::updater::{UpdateCardState, UpdateUiEvent};
@@ -892,6 +893,40 @@ fn copy_shelf_item_to_clipboard(item: &system::shelf::ShelfItem, state: &mut Isl
                 "Teks Disalin ke Clipboard".to_string(),
                 item.name.clone(),
             );
+        }
+    }
+}
+
+fn commit_weather_city_input(hwnd: HWND, app: &mut App) {
+    let raw = app.island_state.weather_city_input.text.trim().to_string();
+    if system::weather::is_auto_location_keyword(&raw) {
+        if let Some(wm) = &app.weather_manager {
+            wm.cancel_pending_pin();
+            wm.clear_manual_location();
+        }
+        app.island_state.weather_is_manual = false;
+        app.island_state.cancel_weather_city_input();
+        app.island_state.show_banner(
+            "Weather".to_string(),
+            "Auto Location Enabled".to_string(),
+            "Detecting weather for current location...".to_string(),
+        );
+        return;
+    }
+
+    match system::weather::validate_city_query(&raw) {
+        Ok(cleaned) => {
+            app.island_state.weather_city_error = None;
+            if let Some(wm) = &app.weather_manager {
+                app.island_state.weather_city_searching = true;
+                wm.pin_manual_location_async(&cleaned, hwnd);
+            } else {
+                app.island_state.weather_city_error =
+                    Some("Weather service unavailable".to_string());
+            }
+        }
+        Err(msg) => {
+            app.island_state.weather_city_error = Some(msg.to_string());
         }
     }
 }
@@ -2323,6 +2358,24 @@ fn execute_island_menu_command(hwnd: HWND, cmd_id: u32) {
         }
         return;
     }
+    if cmd_id == 1036 {
+        let mut focus_island = false;
+        if let Ok(mut lock) = APP.lock() {
+            if let Some(app) = lock.as_mut() {
+                app.island_state.select_page(ExpandedPage::Weather);
+                app.island_state.start_weather_city_input();
+                wake_animation(hwnd, app);
+                focus_island = true;
+            }
+        }
+        if focus_island {
+            unsafe {
+                let _ = SetForegroundWindow(hwnd);
+                let _ = SetFocus(hwnd);
+            }
+        }
+        return;
+    }
     if cmd_id == 1031 {
         // Non-blocking browser launch detached from the UI thread and outside of APP lock
         std::thread::spawn(|| unsafe {
@@ -2422,6 +2475,8 @@ fn execute_island_menu_command(hwnd: HWND, cmd_id: u32) {
                 1035 => {
                     if let Some(wm) = &app.weather_manager {
                         wm.clear_manual_location();
+                        app.island_state.weather_is_manual = false;
+                        app.island_state.cancel_weather_city_input();
                         app.island_state.show_banner(
                             "Weather".to_string(),
                             "Auto Location Enabled".to_string(),
@@ -3959,6 +4014,8 @@ fn tick_animation_frame_impl(hwnd: HWND, try_only: bool) {
                     (Some(66), true)
                 } else if app.island_state.todo.is_input_active
                     || app.island_state.calendar.is_input_active
+                    || app.island_state.weather_city_input_active
+                    || app.island_state.weather_city_searching
                     || app.island_state.assistant.is_input_active
                 {
                     let interval = if app.island_state.active_call.is_active
@@ -5399,6 +5456,8 @@ pub unsafe extern "system" fn window_proc(
                     if !app.island_state.is_dragging_slider
                         && !app.island_state.is_dragging_media_volume
                         && !app.island_state.todo.is_input_active
+                        && !app.island_state.weather_city_input_active
+                        && !app.island_state.weather_city_searching
                     {
                         app.island_state.assistant.is_input_active = false;
                         app.island_state.on_mouse_leave();
@@ -5716,6 +5775,57 @@ pub unsafe extern "system" fn window_proc(
                                 );
                                 wake_animation(hwnd, app);
                             }
+                        }
+                        Some(ClickAction::WeatherPromptCity) => {
+                            app.island_state.start_weather_city_input();
+                            unsafe {
+                                let _ = SetFocus(hwnd);
+                            }
+                            wake_animation(hwnd, app);
+                        }
+                        Some(ClickAction::WeatherFocusCityInput) => {
+                            let is_shift = unsafe { (windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(0x10) as i16) < 0 };
+                            let cur_x = app.springs.x.current;
+                            let text_start_x = LayoutManager::weather_input_text_start_x(cur_x);
+                            app.island_state.weather_city_input.set_cursor_from_x(
+                                cx,
+                                text_start_x,
+                                &app.text_renderer,
+                                10.0,
+                                false,
+                                is_shift,
+                            );
+                            let visible_w = LayoutManager::weather_input_visible_w();
+                            app.island_state.weather_city_input.update_scroll(&app.text_renderer, 10.0, false, visible_w, 12.0);
+                            unsafe {
+                                let _ = SetFocus(hwnd);
+                            }
+                            wake_animation(hwnd, app);
+                        }
+                        Some(ClickAction::WeatherCommitCity) => {
+                            commit_weather_city_input(hwnd, app);
+                            wake_animation(hwnd, app);
+                        }
+                        Some(ClickAction::WeatherCancelCity) => {
+                            if let Some(wm) = &app.weather_manager {
+                                wm.cancel_pending_pin();
+                            }
+                            app.island_state.cancel_weather_city_input();
+                            wake_animation(hwnd, app);
+                        }
+                        Some(ClickAction::WeatherUseAutoLocation) => {
+                            if let Some(wm) = &app.weather_manager {
+                                wm.cancel_pending_pin();
+                                wm.clear_manual_location();
+                            }
+                            app.island_state.weather_is_manual = false;
+                            app.island_state.cancel_weather_city_input();
+                            app.island_state.show_banner(
+                                "Weather".to_string(),
+                                "Auto Location Enabled".to_string(),
+                                "Detecting weather for current location...".to_string(),
+                            );
+                            wake_animation(hwnd, app);
                         }
                         Some(ClickAction::AssistantFocusInput) => {
                             app.island_state.assistant.start_input();
@@ -6068,6 +6178,7 @@ pub unsafe extern "system" fn window_proc(
                             },
                         ),
                         item(1032, "Save Screenshot (PNG)"),
+                        item(1036, "Pin Weather City..."),
                         item(1033, "Refresh Weather Data"),
                     ];
                     if is_manual_loc {
@@ -6236,6 +6347,55 @@ pub unsafe extern "system" fn window_proc(
                                 wake_animation(hwnd, app);
                             }
                         }
+                    } else if app.island_state.weather_city_input_active {
+                        let visible_w = LayoutManager::weather_input_visible_w();
+                        if code == 13 {
+                            if !app.island_state.weather_city_searching {
+                                commit_weather_city_input(hwnd, app);
+                                wake_animation(hwnd, app);
+                            }
+                        } else if code == 27 {
+                            if let Some(wm) = &app.weather_manager {
+                                wm.cancel_pending_pin();
+                            }
+                            app.island_state.cancel_weather_city_input();
+                            wake_animation(hwnd, app);
+                        } else if code == 1 {
+                            app.island_state.weather_city_input.select_all();
+                            wake_animation(hwnd, app);
+                        } else if code == 3 {
+                            if let Some(clip) = app.island_state.weather_city_input.selected_text() {
+                                system::shelf::copy_text_to_clipboard(&clip);
+                            }
+                            wake_animation(hwnd, app);
+                        } else if code == 24 {
+                            if let Some(clip) = app.island_state.weather_city_input.selected_text() {
+                                system::shelf::copy_text_to_clipboard(&clip);
+                                app.island_state.weather_city_input.delete_selection();
+                                app.island_state.weather_city_error = None;
+                                app.island_state.weather_city_input.update_scroll(&app.text_renderer, 10.0, false, visible_w, 12.0);
+                                wake_animation(hwnd, app);
+                            }
+                        } else if code == 22 {
+                            if let Some(clip) = read_clipboard_unicode_text(hwnd) {
+                                app.island_state.weather_city_input.insert_text(&clip);
+                                app.island_state.weather_city_error = None;
+                                app.island_state.weather_city_input.update_scroll(&app.text_renderer, 10.0, false, visible_w, 12.0);
+                                wake_animation(hwnd, app);
+                            }
+                        } else if code == 8 {
+                            app.island_state.weather_city_input.backspace();
+                            app.island_state.weather_city_error = None;
+                            app.island_state.weather_city_input.update_scroll(&app.text_renderer, 10.0, false, visible_w, 12.0);
+                            wake_animation(hwnd, app);
+                        } else if let Some(ch) = char::from_u32(code as u32) {
+                            if !ch.is_control() && !app.island_state.weather_city_searching {
+                                app.island_state.weather_city_input.insert_char(ch);
+                                app.island_state.weather_city_error = None;
+                                app.island_state.weather_city_input.update_scroll(&app.text_renderer, 10.0, false, visible_w, 12.0);
+                                wake_animation(hwnd, app);
+                            }
+                        }
                     } else if app.island_state.assistant.is_input_active {
                         let cur_w = app.springs.width.current;
                         let visible_w = LayoutManager::assistant_input_visible_w(cur_w);
@@ -6314,10 +6474,14 @@ pub unsafe extern "system" fn window_proc(
             if let Ok(mut lock) = APP.lock() {
                 if let Some(app) = lock.as_mut() {
                     let cur_w = app.springs.width.current;
+                    let is_weather_input = app.island_state.weather_city_input_active;
+                    let mut weather_deleted = false;
                     let (active_input, font_size, visible_w, scroll_margin) = if app.island_state.todo.is_input_active {
                         (Some(&mut app.island_state.todo.input), 10.0f32, LayoutManager::todo_input_visible_w(), 12.0f32)
                     } else if app.island_state.calendar.is_input_active {
                         (Some(&mut app.island_state.calendar.input), 10.0f32, LayoutManager::calendar_input_visible_w(cur_w), 12.0f32)
+                    } else if is_weather_input {
+                        (Some(&mut app.island_state.weather_city_input), 10.0f32, LayoutManager::weather_input_visible_w(), 12.0f32)
                     } else if app.island_state.assistant.is_input_active {
                         (Some(&mut app.island_state.assistant.input), LayoutManager::ASSISTANT_INPUT_FONT_SIZE, LayoutManager::assistant_input_visible_w(cur_w), 16.0f32)
                     } else {
@@ -6362,6 +6526,7 @@ pub unsafe extern "system" fn window_proc(
                                 // VK_DELETE
                                 input.delete();
                                 input.update_scroll(&app.text_renderer, font_size, false, visible_w, scroll_margin);
+                                weather_deleted = is_weather_input;
                                 wake_animation(hwnd, app);
                             }
                             0x1B => {
@@ -6374,6 +6539,9 @@ pub unsafe extern "system" fn window_proc(
                                 }
                             }
                             _ => {}
+                        }
+                        if weather_deleted {
+                            app.island_state.weather_city_error = None;
                         }
                     } else if vk == 0x1B && app.island_state.is_pinned_open {
                         app.island_state.is_pinned_open = false;
@@ -6411,6 +6579,11 @@ pub unsafe extern "system" fn window_proc(
             if let Ok(mut lock) = APP.lock() {
                 if let Some(app) = lock.as_mut() {
                     if matches!(app.island_state.mode, IslandMode::Update(_)) {
+                        return LRESULT(0);
+                    }
+                    if matches!(app.island_state.mode, IslandMode::Expanded(ExpandedPage::Weather))
+                        && app.island_state.weather_city_input_active
+                    {
                         return LRESULT(0);
                     }
                     let s = app.dpi_scale;
@@ -6633,6 +6806,9 @@ pub unsafe extern "system" fn window_proc(
                         }
                         app.island_state.assistant.is_input_active = false;
                         app.island_state.calendar.is_input_active = false;
+                        if app.island_state.weather_city_input_active && !app.island_state.weather_city_searching {
+                            app.island_state.cancel_weather_city_input();
+                        }
                         let mut pt = POINT::default();
                         if unsafe { GetCursorPos(&mut pt) }.is_ok() {
                             unsafe {
@@ -7181,9 +7357,62 @@ pub unsafe extern "system" fn window_proc(
             if let Ok(mut lock) = APP.lock() {
                 if let Some(app) = lock.as_mut() {
                     if let Some(mgr) = app.weather_manager.as_ref() {
+                        app.island_state.weather_is_manual = mgr.is_manual_location();
                         if let Some(w) = mgr.get_weather() {
                             app.island_state.weather = w;
                             wake_animation(hwnd, app);
+                        }
+                    }
+                }
+            }
+            LRESULT(0)
+        }
+
+        WM_APP_WEATHER_PIN_RESULT => {
+            if let Ok(mut lock) = APP.lock() {
+                if let Some(app) = lock.as_mut() {
+                    if let Some(mgr) = app.weather_manager.as_ref() {
+                        match mgr.take_pin_outcome() {
+                            Some(WeatherPinOutcome::Success { city }) => {
+                                app.island_state.weather_is_manual = true;
+                                app.island_state.weather.city = city.clone();
+                                app.island_state.cancel_weather_city_input();
+                                app.island_state.show_banner(
+                                    "Weather".to_string(),
+                                    "Location Pinned".to_string(),
+                                    format!("Pinned weather to {}. Fetching forecast...", city),
+                                );
+                                wake_animation(hwnd, app);
+                            }
+                            Some(WeatherPinOutcome::NotFound { query }) => {
+                                app.island_state.weather_city_searching = false;
+                                if app.island_state.weather_city_input_active {
+                                    app.island_state.weather_city_error =
+                                        Some("City not found — try 'City, Country'".to_string());
+                                } else {
+                                    app.island_state.show_banner(
+                                        "Weather".to_string(),
+                                        "City Not Found".to_string(),
+                                        format!("Could not find '{}'. Keeping current location.", query),
+                                    );
+                                }
+                                wake_animation(hwnd, app);
+                            }
+                            Some(WeatherPinOutcome::NetworkError) => {
+                                app.island_state.weather_city_searching = false;
+                                if app.island_state.weather_city_input_active {
+                                    app.island_state.weather_city_error =
+                                        Some("Network error — check connection".to_string());
+                                } else {
+                                    app.island_state.show_banner(
+                                        "Weather".to_string(),
+                                        "Weather Location Error".to_string(),
+                                        "Network error while verifying city.".to_string(),
+                                    );
+                                }
+                                wake_animation(hwnd, app);
+                            }
+                            None => {}
                         }
                     }
                 }
@@ -7881,6 +8110,7 @@ fn main() {
     screenshot_watcher.start(hwnd);
 
     let weather_manager = WeatherManager::new(hwnd);
+    island_state.weather_is_manual = weather_manager.is_manual_location();
     let update_manager = UpdateManager::new(hwnd);
     update_manager.check_on_startup_if_due();
     let assistant_manager = AssistantManager::new();

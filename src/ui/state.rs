@@ -205,6 +205,11 @@ pub struct IslandState {
     pub calendar: CalendarManager,
     pub network_speed: NetworkSpeed,
     pub weather: WeatherInfo,
+    pub weather_is_manual: bool,
+    pub weather_city_input: crate::ui::text_input::TextInput,
+    pub weather_city_input_active: bool,
+    pub weather_city_searching: bool,
+    pub weather_city_error: Option<String>,
     pub assistant: crate::system::assistant::AssistantState,
     pub is_color_picker_active: bool,
     pub show_romaji: bool,
@@ -294,6 +299,11 @@ impl IslandState {
             calendar: CalendarManager::new(),
             network_speed: NetworkSpeed::default(),
             weather: WeatherInfo::default(),
+            weather_is_manual: false,
+            weather_city_input: crate::ui::text_input::TextInput::new(80),
+            weather_city_input_active: false,
+            weather_city_searching: false,
+            weather_city_error: None,
             assistant: crate::system::assistant::AssistantState::default(),
             is_color_picker_active: false,
             show_romaji: true,
@@ -498,6 +508,7 @@ impl IslandState {
     pub fn navigate_page_clamped(&mut self, forward: bool) {
         self.todo.cancel_input();
         self.calendar.cancel_input();
+        self.cancel_weather_city_input();
         let target = match self.active_page {
             ExpandedPage::Music => {
                 if forward {
@@ -564,6 +575,7 @@ impl IslandState {
     pub fn select_page(&mut self, page: ExpandedPage) {
         self.todo.cancel_input();
         self.calendar.cancel_input();
+        self.cancel_weather_city_input();
         self.active_page = page;
         self.mode = IslandMode::Expanded(page);
         self.dock_pos.set_target(page.to_index() as f32);
@@ -848,6 +860,23 @@ impl IslandState {
         }
     }
 
+    pub fn start_weather_city_input(&mut self) {
+        self.todo.cancel_input();
+        self.calendar.cancel_input();
+        self.assistant.is_input_active = false;
+        self.weather_city_input.clear();
+        self.weather_city_input_active = true;
+        self.weather_city_searching = false;
+        self.weather_city_error = None;
+    }
+
+    pub fn cancel_weather_city_input(&mut self) {
+        self.weather_city_input_active = false;
+        self.weather_city_searching = false;
+        self.weather_city_error = None;
+        self.weather_city_input.clear();
+    }
+
     pub fn check_timeouts(&mut self) -> bool {
         let now = Instant::now();
         let mut woke = false;
@@ -865,6 +894,9 @@ impl IslandState {
 
         // While user is actively typing, dragging slider, dragging files over/out of Shelf, or island is pinned open by hotkey, pause unhover collapse
         if self.todo.is_input_active
+            || self.calendar.is_input_active
+            || self.weather_city_input_active
+            || self.weather_city_searching
             || self.assistant.is_input_active
             || self.is_dragging_slider
             || self.is_external_drag_over
@@ -1228,5 +1260,39 @@ mod tests {
         // Dismissing while hovered collapses cleanly instead of jumping into Expanded
         s.dismiss_update_card();
         assert_eq!(s.mode, IslandMode::Resting);
+    }
+
+    #[test]
+    fn test_weather_city_input_lifecycle() {
+        let mut s = IslandState::new();
+        s.mode = IslandMode::Expanded(ExpandedPage::Weather);
+        s.active_page = ExpandedPage::Weather;
+        s.todo.is_input_active = true;
+        s.calendar.is_input_active = true;
+        s.assistant.is_input_active = true;
+
+        s.start_weather_city_input();
+        assert!(s.weather_city_input_active);
+        assert!(!s.weather_city_searching);
+        assert!(s.weather_city_error.is_none());
+        assert!(!s.todo.is_input_active);
+        assert!(!s.calendar.is_input_active);
+        assert!(!s.assistant.is_input_active);
+
+        // Must not auto-collapse while typing or waiting for geocoding
+        s.is_hovered = false;
+        s.unhover_deadline = Some(Instant::now() - std::time::Duration::from_secs(1));
+        assert!(!s.check_timeouts());
+        assert_eq!(s.mode, IslandMode::Expanded(ExpandedPage::Weather));
+
+        s.weather_city_input.set_text("Tokyo");
+        s.weather_city_searching = true;
+        assert!(!s.check_timeouts());
+
+        // Switching pages cancels weather city input cleanly
+        s.select_page(ExpandedPage::Music);
+        assert!(!s.weather_city_input_active);
+        assert!(!s.weather_city_searching);
+        assert!(s.weather_city_input.is_empty());
     }
 }

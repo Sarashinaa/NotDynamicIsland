@@ -61,5 +61,8 @@ pub use todo::{TodoItem, TodoList, WM_APP_TODO_UPDATED};
 #[allow(unused_imports)]
 pub use updater::{UpdateManager, WM_APP_UPDATE_APPLY_QUIT, WM_APP_UPDATE_STATUS};
 #[allow(unused_imports)]
-pub use weather::{WeatherCondition, WeatherInfo, WeatherManager, WM_APP_WEATHER_UPDATED};
+pub use weather::{
+    WeatherCondition, WeatherInfo, WeatherManager, WeatherPinOutcome, WM_APP_WEATHER_PIN_RESULT,
+    WM_APP_WEATHER_UPDATED,
+};
 
