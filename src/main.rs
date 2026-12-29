@@ -62,17 +62,18 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::Shell::{DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, GetCursorPos,
-    IsIconic, MsgWaitForMultipleObjectsEx, PeekMessageW, PostMessageW, PostQuitMessage,
-    RegisterShellHookWindow, RegisterWindowMessageW, SetForegroundWindow, SetTimer, SetWindowPos,
-    ShowWindow, TranslateMessage, WaitMessage, EVENT_OBJECT_LOCATIONCHANGE,
-    EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MOVESIZEEND, HTCLIENT, HTTRANSPARENT, HWND_BOTTOM,
-    HWND_NOTOPMOST, HWND_TOPMOST, MSG, MWMO_INPUTAVAILABLE, OBJID_WINDOW, PM_REMOVE, QS_ALLINPUT,
-    SC_MINIMIZE, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_SHOWNORMAL,
-    SW_SHOWNOACTIVATE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WINDOWPOS, WM_CHAR,
-    WM_DESTROY, WM_DROPFILES, WM_DWMCOLORIZATIONCOLORCHANGED, WM_DWMCOMPOSITIONCHANGED,
-    WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCHITTEST, WM_PAINT,
-    WM_POWERBROADCAST, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SYSCOMMAND,
-    WM_THEMECHANGED, WM_TIMER, WM_WINDOWPOSCHANGING,
+    GetWindowRect, GetWindowThreadProcessId, IsIconic, IsZoomed, MsgWaitForMultipleObjectsEx,
+    PeekMessageW, PostMessageW, PostQuitMessage, RegisterShellHookWindow, RegisterWindowMessageW,
+    SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, TranslateMessage, WaitMessage,
+    EVENT_OBJECT_LOCATIONCHANGE, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
+    EVENT_SYSTEM_MOVESIZEEND, HTCLIENT, HTTRANSPARENT, HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOPMOST,
+    MSG, MWMO_INPUTAVAILABLE, OBJID_WINDOW, PM_REMOVE, QS_ALLINPUT, SC_MINIMIZE, SWP_HIDEWINDOW,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_SHOWNORMAL, SW_SHOWNOACTIVATE,
+    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WINDOWPOS, WM_CHAR, WM_DESTROY, WM_DROPFILES,
+    WM_DWMCOLORIZATIONCOLORCHANGED, WM_DWMCOMPOSITIONCHANGED, WM_ERASEBKGND, WM_KEYDOWN,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCHITTEST, WM_PAINT, WM_POWERBROADCAST, WM_QUIT,
+    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SYSCOMMAND, WM_THEMECHANGED, WM_TIMER,
+    WM_WINDOWPOSCHANGING,
 };
 
 const WM_MBUTTONUP: u32 = 0x0208;
@@ -223,28 +224,131 @@ fn dock_winevent_now_ms() -> u64 {
     EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64
 }
 
-unsafe extern "system" fn dock_win_event_proc(
-    _hook: HWINEVENTHOOK,
-    event: u32,
-    hwnd: HWND,
-    id_object: i32,
-    id_child: i32,
-    _event_thread: u32,
-    _event_time: u32,
-) {
-    if hwnd.0.is_null() || id_object != OBJID_WINDOW.0 || id_child != 0 {
-        return;
+type FgWindowGeom = (isize, i32, i32, i32, i32, bool); // (hwnd, left, top, right, bottom, is_zoomed)
+
+#[inline]
+fn should_emit_fg_location_sync(prev: Option<FgWindowGeom>, curr: FgWindowGeom) -> bool {
+    prev.map(|p| p != curr).unwrap_or(true)
+}
+
+unsafe fn query_fg_window_geom(hwnd: HWND) -> Option<FgWindowGeom> {
+    if hwnd.0.is_null() {
+        return None;
     }
-    if event == EVENT_OBJECT_LOCATIONCHANGE
-        && hwnd != unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() }
-    {
-        return;
+    let mut rc = windows::Win32::Foundation::RECT::default();
+    if unsafe { GetWindowRect(hwnd, &mut rc) }.is_err() {
+        return None;
     }
-    let min_gap_ms = if event == EVENT_OBJECT_LOCATIONCHANGE {
-        100
+    let zoomed = unsafe { IsZoomed(hwnd).as_bool() };
+    Some((hwnd.0 as isize, rc.left, rc.top, rc.right, rc.bottom, zoomed))
+}
+
+struct FgLocationHookState {
+    hook: HWINEVENTHOOK,
+    pid: u32,
+    tid: u32,
+    last_geom: Option<FgWindowGeom>,
+}
+
+impl Default for FgLocationHookState {
+    fn default() -> Self {
+        Self {
+            hook: HWINEVENTHOOK::default(),
+            pid: 0,
+            tid: 0,
+            last_geom: None,
+        }
+    }
+}
+
+thread_local! {
+    static FG_LOCATION_HOOK: std::cell::RefCell<FgLocationHookState> =
+        std::cell::RefCell::new(FgLocationHookState::default());
+}
+
+fn unhook_fg_location_hook() {
+    let old_hook = FG_LOCATION_HOOK.with(|cell| {
+        let mut st = cell.borrow_mut();
+        let old = st.hook;
+        st.hook = HWINEVENTHOOK::default();
+        st.pid = 0;
+        st.tid = 0;
+        st.last_geom = None;
+        old
+    });
+    if !old_hook.is_invalid() {
+        unsafe {
+            let _ = UnhookWinEvent(old_hook);
+        }
+    }
+}
+
+fn retarget_fg_location_hook(fg_hwnd: HWND) {
+    let mut pid: u32 = 0;
+    let tid = if !fg_hwnd.0.is_null() {
+        unsafe { GetWindowThreadProcessId(fg_hwnd, Some(&mut pid)) }
     } else {
-        40
+        0
     };
+    let cur_geom = unsafe { query_fg_window_geom(fg_hwnd) };
+
+    if fg_hwnd.0.is_null() || pid == 0 || tid == 0 || pid == std::process::id() {
+        unhook_fg_location_hook();
+        return;
+    }
+
+    let unchanged = FG_LOCATION_HOOK.with(|cell| {
+        let mut st = cell.borrow_mut();
+        if st.pid == pid && st.tid == tid && !st.hook.is_invalid() {
+            st.last_geom = cur_geom;
+            true
+        } else {
+            false
+        }
+    });
+    if unchanged {
+        return;
+    }
+
+    let old_hook = FG_LOCATION_HOOK.with(|cell| {
+        let mut st = cell.borrow_mut();
+        let old = st.hook;
+        st.hook = HWINEVENTHOOK::default();
+        st.pid = 0;
+        st.tid = 0;
+        st.last_geom = None;
+        old
+    });
+    if !old_hook.is_invalid() {
+        unsafe {
+            let _ = UnhookWinEvent(old_hook);
+        }
+    }
+
+    let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
+    let new_hook = unsafe {
+        SetWinEventHook(
+            EVENT_OBJECT_LOCATIONCHANGE,
+            EVENT_OBJECT_LOCATIONCHANGE,
+            None,
+            Some(dock_win_event_proc),
+            pid,
+            tid,
+            flags,
+        )
+    };
+    if !new_hook.is_invalid() {
+        FG_LOCATION_HOOK.with(|cell| {
+            let mut st = cell.borrow_mut();
+            st.hook = new_hook;
+            st.pid = pid;
+            st.tid = tid;
+            st.last_geom = cur_geom;
+        });
+    }
+}
+
+fn post_dock_win_event_sync(min_gap_ms: u64) {
     let now_ms = dock_winevent_now_ms();
     let prev_ms = DOCK_WINEVENT_LAST_MS.load(Ordering::Acquire);
     if prev_ms != 0 && now_ms.saturating_sub(prev_ms) < min_gap_ms {
@@ -264,10 +368,52 @@ unsafe extern "system" fn dock_win_event_proc(
     }
 }
 
+unsafe extern "system" fn dock_win_event_proc(
+    _hook: HWINEVENTHOOK,
+    event: u32,
+    hwnd: HWND,
+    id_object: i32,
+    id_child: i32,
+    _event_thread: u32,
+    _event_time: u32,
+) {
+    if hwnd.0.is_null() || id_object != OBJID_WINDOW.0 || id_child != 0 {
+        return;
+    }
+    if event == EVENT_SYSTEM_FOREGROUND {
+        retarget_fg_location_hook(hwnd);
+        post_dock_win_event_sync(40);
+    } else if event == EVENT_OBJECT_LOCATIONCHANGE {
+        if hwnd != unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() } {
+            return;
+        }
+        let Some(curr_geom) = (unsafe { query_fg_window_geom(hwnd) }) else {
+            return;
+        };
+        let prev_geom = FG_LOCATION_HOOK.with(|cell| cell.borrow().last_geom);
+        if !should_emit_fg_location_sync(prev_geom, curr_geom) {
+            return;
+        }
+        FG_LOCATION_HOOK.with(|cell| {
+            cell.borrow_mut().last_geom = Some(curr_geom);
+        });
+        post_dock_win_event_sync(100);
+    } else {
+        if hwnd == unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() } {
+            let curr_geom = unsafe { query_fg_window_geom(hwnd) };
+            FG_LOCATION_HOOK.with(|cell| {
+                cell.borrow_mut().last_geom = curr_geom;
+            });
+        }
+        post_dock_win_event_sync(40);
+    }
+}
+
 struct DockWinEventHooks(Vec<HWINEVENTHOOK>);
 
 impl Drop for DockWinEventHooks {
     fn drop(&mut self) {
+        unhook_fg_location_hook();
         for hook in self.0.drain(..) {
             if !hook.is_invalid() {
                 unsafe {
@@ -295,8 +441,8 @@ fn register_dock_win_event_hooks() -> DockWinEventHooks {
             hooks.push(h1);
         }
         let h2 = SetWinEventHook(
-            EVENT_OBJECT_LOCATIONCHANGE,
-            EVENT_OBJECT_LOCATIONCHANGE,
+            EVENT_SYSTEM_FOREGROUND,
+            EVENT_SYSTEM_FOREGROUND,
             None,
             Some(dock_win_event_proc),
             0,
@@ -307,6 +453,7 @@ fn register_dock_win_event_hooks() -> DockWinEventHooks {
             hooks.push(h2);
         }
     }
+    retarget_fg_location_hook(unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() });
     DockWinEventHooks(hooks)
 }
 static TRAY_HIT_MIN_X: AtomicI32 = AtomicI32::new(0);
@@ -490,6 +637,7 @@ fn wake_animation(hwnd: HWND, app: &mut App) {
     set_app_timer(hwnd, app, timer_ms);
     if !app.is_animating {
         app.is_animating = true;
+        app.reset_physics_dt_next = true;
     }
 }
 
@@ -513,6 +661,7 @@ fn wake_dock_animation(island_hwnd: HWND, app: &mut App) {
     set_app_timer(island_hwnd, app, 250);
     if !app.is_animating {
         app.is_animating = true;
+        app.reset_physics_dt_next = true;
     }
 }
 
@@ -4047,7 +4196,7 @@ fn tick_animation_frame_impl(hwnd: HWND, try_only: bool) {
                     || app.dock_switcher_close_deadline.is_some()
                     || switcher_open
                     || app.luminance_reprobe_at.is_some()
-                    || (app.dock_needs_item_sync && app.dock.is_some())
+                    || (app.dock_needs_item_sync && (app.dock.is_some() || app.tray.is_some()))
                 {
                     (Some(60), false)
                 } else if !app.backdrop_heal_deadlines.is_empty()
@@ -4967,6 +5116,7 @@ pub unsafe extern "system" fn window_proc(
             let mut island_mon_relocate: Option<system::MonitorInfo> = None;
             let mut dock_mon_relocate: Option<system::MonitorInfo> = None;
             let mut close_switcher_on_fg = false;
+            let mut retarget_fg_hwnd: Option<HWND> = None;
             // Re-assert topmost Z-order so Dynamic Island is never pushed behind newly active windows (unless context menu is active)
             if !IS_MENU_ACTIVE.load(Ordering::Relaxed) {
                 unsafe {
@@ -4997,6 +5147,7 @@ pub unsafe extern "system" fn window_proc(
                     let cur_fg = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
                     if cur_fg != app.last_foreground_hwnd {
                         app.last_foreground_hwnd = cur_fg;
+                        retarget_fg_hwnd = Some(cur_fg);
                         if ui::dock_switcher::is_open() && !ui::dock_switcher::is_pointer_inside() {
                             close_switcher_on_fg = true;
                             app.dock_switcher_pending = None;
@@ -5037,6 +5188,9 @@ pub unsafe extern "system" fn window_proc(
                         }
                     }
                 }
+            }
+            if let Some(fg) = retarget_fg_hwnd {
+                retarget_fg_location_hook(fg);
             }
             if close_switcher_on_fg {
                 ui::dock_switcher::close();
@@ -7525,8 +7679,10 @@ pub unsafe extern "system" fn window_proc(
                 sync_dock_runtime(hwnd);
             } else if let Ok(mut lock) = APP.lock() {
                 if let Some(app) = lock.as_mut() {
-                    app.dock_needs_item_sync = true;
-                    wake_animation(hwnd, app);
+                    if app.dock.is_some() || app.tray.is_some() {
+                        app.dock_needs_item_sync = true;
+                        wake_dock_animation(hwnd, app);
+                    }
                 }
             }
             LRESULT(0)
@@ -8353,6 +8509,7 @@ fn main() {
                     }
                 } else {
                     next_frame_deadline = None;
+                    timer_due = false;
                 }
             } else {
                 next_frame_deadline = None;
@@ -8442,6 +8599,25 @@ mod tests {
         assert_eq!(frame_period_ns_for_hz(144), 6_944_444);
         assert_eq!(frame_period_ns_for_hz(180), 5_555_555);
         assert_eq!(frame_period_ns_for_hz(240), 4_166_666);
+    }
+
+    #[test]
+    fn test_should_emit_fg_location_sync() {
+        let base = (100isize, 0, 0, 1280, 720, false);
+        assert!(should_emit_fg_location_sync(None, base));
+        assert!(!should_emit_fg_location_sync(Some(base), base));
+        assert!(should_emit_fg_location_sync(
+            Some(base),
+            (200isize, 0, 0, 1280, 720, false)
+        ));
+        assert!(should_emit_fg_location_sync(
+            Some(base),
+            (100isize, 0, 0, 1536, 960, false)
+        ));
+        assert!(should_emit_fg_location_sync(
+            Some(base),
+            (100isize, 0, 0, 1280, 720, true)
+        ));
     }
 
     #[test]
