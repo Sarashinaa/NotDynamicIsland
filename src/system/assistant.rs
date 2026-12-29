@@ -383,20 +383,13 @@ fn execute_query(prompt: &str, history: &[ChatMessage]) -> (String, Option<Strin
     (clean_markdown_for_display(&resp), err)
 }
 
-/// Native WinHttp HTTPS POST to Groq Cloud API (Free Tier LPU) with multi-turn history & disambiguation
-fn execute_groq_query(api_key: &str, history: &[ChatMessage], prompt: &str) -> Result<String, String> {
-    let host = "api.groq.com";
-    let path = "/openai/v1/chat/completions";
+const GROQ_SYSTEM_PROMPT: &str = "You are the Windows Dynamic Island AI Assistant. Always reply concisely, accurately, and naturally in 1-3 lines matching the language of the user's message (e.g. Indonesian, Japanese, English, etc.) or whichever language the user requests—never refuse to speak another language. Understand multilingual commands, typos, slang, and phrasing (e.g. open/launch/buka/bukain; wa->whatsapp, dc->discord, wrod/word->winword, eksel/excel->excel, spoti->spotify, tele->telegram, calc/kalkulator->calc, krom->chrome, brv->brave, wt->terminal, cmd->cmd, pwsh->powershell, steam, anydesk, vlc, obs, figma, etc.).\\n\\n[IMPORTANT CLARIFICATION]: If the user asks to open something vague, ambiguous, or having multiple Windows alternatives (e.g. 'note'/'catatan' -> Notepad, OneNote, or Sticky Notes; 'browser' -> Chrome, Brave, or Edge; 'terminal' -> Windows Terminal, PowerShell, or CMD; 'office' -> Word, Excel, or PowerPoint):\\nDO NOT launch yet and DO NOT emit an action tag! Ask a friendly brief clarification in the user's language naming 2-3 specific options (e.g. Notepad, OneNote, or Sticky Notes).\\n\\n[ACTION EXECUTION]: Once the request is clear/specific or the user picks an option from clarification, give a brief confirmation in the user's language and append ONE action tag on the very last line:\\n[ACTION:OPEN:app_name] (e.g. [ACTION:OPEN:steam], [ACTION:OPEN:anydesk], [ACTION:OPEN:notepad], [ACTION:OPEN:whatsapp], [ACTION:OPEN:discord], [ACTION:OPEN:winword], [ACTION:OPEN:excel], [ACTION:OPEN:chrome])\\n[ACTION:EXPLORER:folder] (e.g. [ACTION:EXPLORER:downloads], [ACTION:EXPLORER:documents], [ACTION:EXPLORER:desktop], [ACTION:EXPLORER:pictures], [ACTION:EXPLORER:screenshots], [ACTION:EXPLORER:C:\\\\Users\\\\Public\\\\Projects]). If a specific drive/folder path is provided, use [ACTION:EXPLORER:path].\\n[ACTION:PLAY_MUSIC:title artist] (or [ACTION:PLAY_MUSIC:title artist:youtube|ytmusic|spotify], default YouTube Music)\\n[ACTION:MUSIC_PLAYER:edge-app|edge|brave-app|chrome-app|default]\\n[ACTION:BROWSER:browser:profile] (e.g. [ACTION:BROWSER:brave:Default])\\n[ACTION:FILE_NEW:folder:file] (e.g. [ACTION:FILE_NEW:desktop:notes.txt])\\n[ACTION:LOCK]\\n[ACTION:TODO:text]\\n[ACTION:TIMER:minutes]\\n[ACTION:MUTE]\\n[ACTION:SNIP]\\n[ACTION:WEATHER]\\n[ACTION:WEATHER_CITY:city] (use 'auto' to restore auto location)";
 
-    let host_w: Vec<u16> = host.encode_utf16().chain(std::iter::once(0)).collect();
-    let path_w: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
-
-    let system_content = "You are the Windows Dynamic Island AI Assistant. Reply concisely, accurately, and naturally in 1-3 lines in English (unless the user explicitly asks to reply in another language). Understand both English and Indonesian commands, typos, slang, and phrasing (e.g. open/launch/buka/bukain; wa->whatsapp, dc->discord, wrod/word->winword, eksel/excel->excel, spoti->spotify, tele->telegram, calc/kalkulator->calc, krom->chrome, brv->brave, wt->terminal, cmd->cmd, pwsh->powershell, steam, anydesk, vlc, obs, figma, etc.).\\n\\n[IMPORTANT CLARIFICATION]: If the user asks to open something vague, ambiguous, or having multiple Windows alternatives (e.g. 'note'/'catatan' -> Notepad, OneNote, or Sticky Notes; 'browser' -> Chrome, Brave, or Edge; 'terminal' -> Windows Terminal, PowerShell, or CMD; 'office' -> Word, Excel, or PowerPoint):\\nDO NOT launch yet and DO NOT emit an action tag! Ask a friendly brief clarification naming 2-3 specific options (e.g. 'There are a few note apps: Notepad, OneNote, or Sticky Notes. Which one would you like to open?').\\n\\n[ACTION EXECUTION]: Once the request is clear/specific or the user picks an option from clarification, give a brief confirmation in English and append ONE action tag on the very last line:\\n[ACTION:OPEN:app_name] (e.g. [ACTION:OPEN:steam], [ACTION:OPEN:anydesk], [ACTION:OPEN:notepad], [ACTION:OPEN:whatsapp], [ACTION:OPEN:discord], [ACTION:OPEN:winword], [ACTION:OPEN:excel], [ACTION:OPEN:chrome])\\n[ACTION:EXPLORER:folder] (e.g. [ACTION:EXPLORER:downloads], [ACTION:EXPLORER:documents], [ACTION:EXPLORER:desktop], [ACTION:EXPLORER:pictures], [ACTION:EXPLORER:screenshots], [ACTION:EXPLORER:C:\\\\Users\\\\Public\\\\Projects]). If a specific drive/folder path is provided, use [ACTION:EXPLORER:path].\\n[ACTION:PLAY_MUSIC:title artist] (or [ACTION:PLAY_MUSIC:title artist:youtube|ytmusic|spotify], default YouTube Music)\\n[ACTION:MUSIC_PLAYER:edge-app|edge|brave-app|chrome-app|default]\\n[ACTION:BROWSER:browser:profile] (e.g. [ACTION:BROWSER:brave:Default])\\n[ACTION:FILE_NEW:folder:file] (e.g. [ACTION:FILE_NEW:desktop:notes.txt])\\n[ACTION:LOCK]\\n[ACTION:TODO:text]\\n[ACTION:TIMER:minutes]\\n[ACTION:MUTE]\\n[ACTION:SNIP]\\n[ACTION:WEATHER]\\n[ACTION:WEATHER_CITY:city] (use 'auto' to restore auto location)";
-
+fn build_groq_request_body(history: &[ChatMessage], prompt: &str) -> String {
     let mut messages_json = Vec::new();
     messages_json.push(format!(
         r#"{{"role":"system","content":"{}"}}"#,
-        system_content
+        GROQ_SYSTEM_PROMPT
     ));
 
     // Include up to 6 recent messages from history (multi-turn context)
@@ -424,10 +417,21 @@ fn execute_groq_query(api_key: &str, history: &[ChatMessage], prompt: &str) -> R
     ));
 
     let messages_array = messages_json.join(",");
-    let json_body = format!(
-        r#"{{"model":"qwen/qwen3.8-27b","messages":[{}],"max_tokens":350}}"#,
+    format!(
+        r#"{{"model":"qwen/qwen3.8-27b","messages":[{}],"max_tokens":1024,"temperature":0.6}}"#,
         messages_array
-    );
+    )
+}
+
+/// Native WinHttp HTTPS POST to Groq Cloud API (Free Tier LPU) with multi-turn history & disambiguation
+fn execute_groq_query(api_key: &str, history: &[ChatMessage], prompt: &str) -> Result<String, String> {
+    let host = "api.groq.com";
+    let path = "/openai/v1/chat/completions";
+
+    let host_w: Vec<u16> = host.encode_utf16().chain(std::iter::once(0)).collect();
+    let path_w: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+
+    let json_body = build_groq_request_body(history, prompt);
     let body_bytes = json_body.as_bytes();
 
     let user_agent = windows::core::w!("Mozilla/5.0 (Windows NT 10.0; Win64; x64) NotDynamicIsland/3.0");
@@ -691,12 +695,12 @@ fn execute_gemini_query(history: &[ChatMessage], prompt: &str) -> (String, Optio
 
     let concise_prompt = if history_context.is_empty() {
         format!(
-            "Answer the following directly and concisely in 1-3 sentences in English (unless asked otherwise). Understand both English and Indonesian commands/slang (e.g. open/buka/launch; steam, anydesk, wa, dc, wrod). If ambiguous (e.g. 'note', 'browser', 'terminal'), do not execute yet—ask briefly between 2-3 options. If specific or after user picks an option, append ONE action tag on the last line: [ACTION:OPEN:app], [ACTION:EXPLORER:folder], [ACTION:PLAY_MUSIC:song artist], [ACTION:MUSIC_PLAYER:mode], [ACTION:BROWSER:browser:profile], [ACTION:FILE_NEW:folder:file], [ACTION:LOCK], [ACTION:TODO:text], [ACTION:TIMER:minutes]: {}",
+            "Answer the following directly and concisely in 1-3 sentences matching the user's language (English, Indonesian, Japanese, etc.) or whichever language the user requests. Understand multilingual commands/slang (e.g. open/buka/launch; steam, anydesk, wa, dc, wrod). If ambiguous (e.g. 'note', 'browser', 'terminal'), do not execute yet—ask briefly in the user's language between 2-3 options. If specific or after user picks an option, append ONE action tag on the last line: [ACTION:OPEN:app], [ACTION:EXPLORER:folder], [ACTION:PLAY_MUSIC:song artist], [ACTION:MUSIC_PLAYER:mode], [ACTION:BROWSER:browser:profile], [ACTION:FILE_NEW:folder:file], [ACTION:LOCK], [ACTION:TODO:text], [ACTION:TIMER:minutes]: {}",
             prompt
         )
     } else {
         format!(
-            "Conversation history:\n{}\nUser: {}\nIf ambiguous, ask briefly to clarify. If specific or the user made a selection, append the action tag on the last line [ACTION:OPEN:app], [ACTION:EXPLORER:folder], [ACTION:PLAY_MUSIC:song artist], [ACTION:MUSIC_PLAYER:mode], etc. Reply concisely in 1-3 sentences in English:",
+            "Conversation history:\n{}\nUser: {}\nIf ambiguous, ask briefly in the user's language to clarify. If specific or the user made a selection, append the action tag on the last line [ACTION:OPEN:app], [ACTION:EXPLORER:folder], [ACTION:PLAY_MUSIC:song artist], [ACTION:MUSIC_PLAYER:mode], etc. Reply concisely in 1-3 sentences matching the user's language (English, Indonesian, Japanese, etc.):",
             history_context, prompt
         )
     };
@@ -861,6 +865,31 @@ pub fn extract_assistant_response(json: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_groq_request_body_multilingual_and_token_budget() {
+        assert!(GROQ_SYSTEM_PROMPT.contains("matching the language of the user's message"));
+        assert!(!GROQ_SYSTEM_PROMPT.contains("in English"));
+
+        let now = Instant::now();
+        let history: Vec<ChatMessage> = (0..8)
+            .map(|i| ChatMessage {
+                is_user: i % 2 == 0,
+                text: format!("msg_{}", i),
+                timestamp: now,
+            })
+            .collect();
+        let body = build_groq_request_body(&history, "halo");
+        assert!(body.contains(r#""model":"qwen/qwen3.8-27b""#));
+        assert!(body.contains(r#""max_tokens":1024"#));
+        assert!(body.contains(r#""temperature":0.6"#));
+        assert!(!body.contains("msg_0"));
+        assert!(!body.contains("msg_1"));
+        for i in 2..8 {
+            assert!(body.contains(&format!("msg_{}", i)));
+        }
+        assert!(body.contains(r#"{"role":"user","content":"halo"}"#));
+    }
 
     #[test]
     fn test_extract_chat_completion_content() {
