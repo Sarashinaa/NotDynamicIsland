@@ -1,5 +1,4 @@
 //! To-do List Management with persistence, scrolling, and seamless inline input
-//! Matches to-do.png in follow_this_design
 
 use std::fs;
 use std::path::PathBuf;

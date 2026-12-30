@@ -8,6 +8,9 @@ calendar_sync.txt
 calendar.json
 todo.json
 tasks.json
+dock_config.json
+display_config.txt
+tray_config.txt
 weather_cache.txt
 weather_location.txt
 music_player.txt
@@ -32,4 +35,11 @@ token.json
 run_log*.txt
 dist/
 GEMINI.md
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# GitHub Social Preview banner (uploaded manually via Repo Settings)
+assets/social-preview.png
 

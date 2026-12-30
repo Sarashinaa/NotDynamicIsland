@@ -1,6 +1,5 @@
-//! Project Nova: High-Performance Dynamic Island for Windows 11
-//! Architecture: 100% Native Rust, Windows Native Heap, CPU Software Renderer, Event-Driven, Zero Polling.
-//! Follows design specification in follow_this_design (Resting, Closed, Music, Lyrics, Shelf, To-do, Notifications)
+//! NotDynamicIsland: High-Performance Native Dynamic Island for Windows 10 & 11
+//! Architecture: 100% Pure Rust, Win32 + DirectComposition GPU Backdrop Blur, Event-Driven, Zero Idle Polling.
 
 #![windows_subsystem = "windows"]
 
@@ -8165,7 +8164,7 @@ fn main() {
     let (initial_win_x, initial_win_y) = compute_island_origin(&initial_mon, init_phys_w);
 
     let window = match Win32LayeredWindow::create_hidden_with_scale(
-        "Project Nova - Dynamic Island",
+        "NotDynamicIsland",
         windows::core::w!("NotDynamicIsland_Class"),
         window_proc,
         initial_win_x,
@@ -8402,7 +8401,7 @@ fn main() {
 
     trim_working_set();
 
-    println!("[Project Nova] Dynamic Island started with follow_this_design specifications.");
+    println!("[NotDynamicIsland] Started.");
 
     // 10. Event-driven Hybrid Windows Message Loop:
     //     - High-resolution waitable timer (CREATE_WAITABLE_TIMER_HIGH_RESOLUTION) breaks Win32 SetTimer's

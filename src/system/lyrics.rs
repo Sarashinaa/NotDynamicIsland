@@ -1,6 +1,5 @@
 //! Synced Lyrics Fetcher & Synchronizer
 //! Uses LRCLIB (open lyrics database) via WinHTTP API
-//! Matches lyrics.png in follow_this_design
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};

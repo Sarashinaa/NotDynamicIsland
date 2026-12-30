@@ -1,5 +1,5 @@
 //! UI State Management for the Dynamic Island
-//! Implements exact designs from follow_this_design (Resting, Closed, Music, Lyrics, Shelf, To-do, Notifications)
+//! State models for Resting, Closed, Music, Lyrics, Shelf, To-do, Calendar, Timer, Weather, AI, and Update views
 
 use std::time::Instant;
 use crate::physics::Spring;

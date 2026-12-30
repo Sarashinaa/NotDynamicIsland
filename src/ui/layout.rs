@@ -1,5 +1,5 @@
 //! Island Layout, Component Rendering, and Interaction Hit-Testing
-//! Faithful implementation of follow_this_design with high-precision spacing and scrubbing
+//! High-precision island layout, spacing, scrubbing, and hit-testing
 
 use crate::physics::SpringRect;
 use crate::render::{

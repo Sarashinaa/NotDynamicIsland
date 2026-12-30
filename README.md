@@ -19,7 +19,7 @@
 <p align="center">
   <a href="#-overview">Overview</a> •
   <a href="#-key-features">Key Features</a> •
-  <a href="#-performance-benchmark">Performance</a> •
+  <a href="#-performance--resource-profile">Performance</a> •
   <a href="#-getting-started">Getting Started</a> •
   <a href="#-shortcuts--controls">Controls</a> •
   <a href="#-building-from-source">Build</a>
@@ -152,7 +152,7 @@ Personal runtime settings (saved pins, to-do tasks, pinned city, private `calend
 git clone https://github.com/Sarashinaa/NotDynamicIsland.git
 cd NotDynamicIsland
 
-# 2. Run the unit test suite (109 tests covering layouts, parsers, downscalers, DPI, and GPU interop)
+# 2. Run the unit test suite (170 tests covering layouts, parsers, downscalers, DPI, and GPU interop)
 cargo test
 
 # 3. Build optimized LTO release binary (< 1.5 MB)
