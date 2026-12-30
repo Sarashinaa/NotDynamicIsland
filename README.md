@@ -11,6 +11,7 @@
 [![Platform](https://img.shields.io/badge/Platform-Windows_10_%7C_11-0078D4?style=flat-square&logo=windows)](https://microsoft.com/windows)
 [![Memory](https://img.shields.io/badge/RAM_Usage-%3C_10_MB_Idle-brightgreen?style=flat-square)]()
 [![Binary Size](https://img.shields.io/badge/Binary_Size-%3C_1.5_MB-blueviolet?style=flat-square)]()
+[![Lifetime Views](https://img.shields.io/endpoint?url=https%3A%2F%2Fsarashinaa.github.io%2Frepo-analytics%2Fbadges%2FNotDynamicIsland-views.json&style=flat-square)](https://sarashinaa.github.io/repo-analytics/?repo=NotDynamicIsland)
 [![License](https://img.shields.io/badge/License-MIT-lightgrey?style=flat-square)](LICENSE)
 
 <br />
@@ -23,6 +24,16 @@
   <a href="#-shortcuts--controls">Controls</a> •
   <a href="#-building-from-source">Build</a>
 </p>
+
+<br />
+
+<a href="https://sarashinaa.github.io/repo-analytics/?repo=NotDynamicIsland" title="Open interactive lifetime traffic & release downloads dashboard">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://sarashinaa.github.io/repo-analytics/cards/NotDynamicIsland-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="https://sarashinaa.github.io/repo-analytics/cards/NotDynamicIsland-light.svg" />
+    <img alt="NotDynamicIsland Lifetime Traffic & Growth" src="https://sarashinaa.github.io/repo-analytics/cards/NotDynamicIsland-dark.svg" width="820" />
+  </picture>
+</a>
 
 ---
 
