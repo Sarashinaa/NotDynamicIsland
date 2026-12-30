@@ -2135,6 +2135,7 @@ fn apply_dock_setting_toggle(app: &mut App, toggle: DockSettingToggle) -> bool {
         }
         DockSettingToggle::ReimportPins => {
             app.dock_config.reimport_windows_pins();
+            app.dock_icons.clear();
             app.dock_needs_item_sync = true;
             false
         }

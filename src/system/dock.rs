@@ -70,6 +70,52 @@ unsafe extern "system" {
     fn SetSuspendState(hibernate: u8, force: u8, wakeup_events_disabled: u8) -> u8;
 }
 
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetApplicationUserModelId(
+        hprocess: HANDLE,
+        application_user_model_id_length: *mut u32,
+        application_user_model_id: *mut u16,
+    ) -> i32;
+
+    fn LoadLibraryExW(
+        lp_lib_file_name: PCWSTR,
+        h_file: HANDLE,
+        dw_flags: u32,
+    ) -> isize;
+
+    fn FreeLibrary(h_lib_module: isize) -> BOOL;
+
+    fn EnumResourceNamesW(
+        h_module: isize,
+        lp_type: PCWSTR,
+        lp_enum_func: Option<unsafe extern "system" fn(isize, PCWSTR, PCWSTR, LPARAM) -> BOOL>,
+        l_param: LPARAM,
+    ) -> BOOL;
+
+    fn FindResourceW(h_module: isize, lp_name: PCWSTR, lp_type: PCWSTR) -> isize;
+
+    fn LoadResource(h_module: isize, h_res_info: isize) -> isize;
+
+    fn LockResource(h_res_data: isize) -> *const core::ffi::c_void;
+
+    fn SizeofResource(h_module: isize, h_res_info: isize) -> u32;
+}
+
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn PrivateExtractIconsW(
+        sz_file_name: PCWSTR,
+        n_icon_index: i32,
+        cx_icon: i32,
+        cy_icon: i32,
+        phicon: *mut HICON,
+        piconid: *mut u32,
+        n_icons: u32,
+        flags: u32,
+    ) -> u32;
+}
+
 #[link(name = "shell32")]
 unsafe extern "system" {
     fn SHCreateItemFromIDList(
@@ -292,17 +338,41 @@ impl DockConfig {
 
     pub fn add_pinned_app_from_running(&mut self, exe_path: &str, title: &str) -> bool {
         let clean_exe = sanitize_single_line(exe_path);
-        if clean_exe.is_empty() || !Path::new(&clean_exe).exists() {
+        if clean_exe.is_empty() {
             return false;
         }
-        let friendly = friendly_name_from_exe(&clean_exe, title);
-        let app = PinnedDockApp {
-            name: friendly,
-            resolved_exe: normalize_exe_key(&clean_exe),
-            target_path: clean_exe.clone(),
-            args: String::new(),
-            icon_path: clean_exe,
-            icon_index: 0,
+        let lower = clean_exe.to_ascii_lowercase();
+        let is_shell_target =
+            lower.starts_with("shell:appsfolder\\") || lower.starts_with("ms-settings:");
+        if !is_shell_target && !Path::new(&clean_exe).exists() {
+            return false;
+        }
+        let app = if is_shell_target {
+            let name = sanitize_single_line(title);
+            let name = if name.is_empty() {
+                "App".to_string()
+            } else {
+                name
+            };
+            let resolved_exe = infer_uwp_exe_hint(&name, &clean_exe);
+            PinnedDockApp {
+                name,
+                resolved_exe,
+                target_path: clean_exe.clone(),
+                args: String::new(),
+                icon_path: clean_exe,
+                icon_index: 0,
+            }
+        } else {
+            let friendly = friendly_name_from_exe(&clean_exe, title);
+            PinnedDockApp {
+                name: friendly,
+                resolved_exe: normalize_exe_key(&clean_exe),
+                target_path: clean_exe.clone(),
+                args: String::new(),
+                icon_path: clean_exe,
+                icon_index: 0,
+            }
         };
         if self.is_already_pinned(&app) {
             return false;
@@ -459,6 +529,7 @@ pub struct RunningAppGroup {
     pub is_active: bool,
     pub aumid: String,
     pub is_pwa: bool,
+    pub has_pkg_aumid: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -568,7 +639,12 @@ pub fn is_pwa_window(aumid: &str, exe_stem: &str, title: &str) -> bool {
         return true;
     }
     if is_browser_exe(exe_stem) {
-        let _ = title;
+        if aumid.contains('!')
+            && !aumid_lower.starts_with("microsoft.microsoftedge")
+            && !has_regular_browser_title_suffix(title)
+        {
+            return true;
+        }
         return false;
     }
     false
@@ -623,14 +699,24 @@ pub fn merge_pinned_and_running(
     let metas: Vec<PinMeta> = pinned
         .iter()
         .map(|pin| {
+            let target_lower = pin.target_path.to_ascii_lowercase();
             let exe_key = if !pin.resolved_exe.is_empty() {
                 pin.resolved_exe.to_ascii_lowercase()
+            } else if target_lower.ends_with(".lnk") {
+                if file_stem_lower(&pin.icon_path) == "explorer" {
+                    normalize_exe_key(&pin.icon_path)
+                } else {
+                    String::new()
+                }
+            } else if target_lower.starts_with("shell:appsfolder\\")
+                || target_lower.starts_with("ms-settings:")
+            {
+                String::new()
             } else {
                 normalize_exe_key(&pin.target_path)
             };
             let stem = file_stem_lower(&exe_key);
             let name = pin.name.to_ascii_lowercase();
-            let target_lower = pin.target_path.to_ascii_lowercase();
             let args_lower = pin.args.to_ascii_lowercase();
             let is_shell_apps = target_lower.starts_with("shell:appsfolder\\");
             let shell_aumid = target_lower
@@ -679,15 +765,16 @@ pub fn merge_pinned_and_running(
                         || (!meta.stem.is_empty() && meta.stem == r_stem))
                     && aumid_matches_profile(&r.aumid, prof)
             } else if meta.is_shell_apps {
-                r.is_pwa
-                    && (meta
-                        .shell_aumid
-                        .as_deref()
-                        .map(|sa| !sa.is_empty() && r.aumid.eq_ignore_ascii_case(sa))
-                        .unwrap_or(false)
-                        || (!has_regular_browser_title_suffix(&r.title)
-                            && !meta.name.is_empty()
-                            && r.title.to_ascii_lowercase().contains(&meta.name)))
+                let exact_aumid = meta
+                    .shell_aumid
+                    .as_deref()
+                    .map(|sa| !sa.is_empty() && r.aumid.eq_ignore_ascii_case(sa))
+                    .unwrap_or(false);
+                let pwa_title_match = r.is_pwa
+                    && !has_regular_browser_title_suffix(&r.title)
+                    && !meta.name.is_empty()
+                    && r.title.to_ascii_lowercase().contains(&meta.name);
+                exact_aumid || pwa_title_match
             } else {
                 false
             };
@@ -836,14 +923,20 @@ pub fn merge_pinned_and_running(
                 .exe_path
                 .to_ascii_lowercase()
                 .contains("\\windowsapps\\")
-            || file_stem_lower(&primary.exe_path) == "applicationframehost";
-        let resolved_icon_path = if is_uwp_or_store && !primary.aumid.is_empty() {
+            || file_stem_lower(&primary.exe_path) == "applicationframehost"
+            || primary.has_pkg_aumid;
+        let resolved_icon_path = if (is_uwp_or_store || primary.is_pwa)
+            && !primary.aumid.is_empty()
+            && (is_uwp_or_store || primary.aumid.contains('!'))
+        {
             format!("shell:AppsFolder\\{}", primary.aumid)
         } else {
             primary.exe_path.clone()
         };
         let icon_key = if primary.is_pwa && !primary.aumid.is_empty() {
             format!("run:pwa:{}", primary.aumid.to_ascii_lowercase())
+        } else if is_uwp_or_store && !primary.aumid.is_empty() {
+            format!("run:appx:{}", primary.aumid.to_ascii_lowercase())
         } else if !primary.exe_key.is_empty() {
             format!("run:{}", primary.exe_key)
         } else {
@@ -1786,6 +1879,7 @@ fn resolve_lnk_to_pinned(lnk_path: &Path) -> Option<PinnedDockApp> {
     let mut args = String::new();
     let mut icon_path = String::new();
     let mut icon_index = 0i32;
+    let mut lnk_aumid = String::new();
 
     unsafe {
         if let Ok(link) = CoCreateInstance::<_, IShellLinkW>(&ShellLink, None, CLSCTX_INPROC_SERVER)
@@ -1810,27 +1904,53 @@ fn resolve_lnk_to_pinned(lnk_path: &Path) -> Option<PinnedDockApp> {
                             icon_index = iidx;
                         }
                     }
+                    if target.is_empty() {
+                        if let Ok(ps) = link.cast::<IPropertyStore>() {
+                            if let Ok(val) = ps.GetValue(&PKEY_APP_USER_MODEL_ID) {
+                                let raw_aumid = sanitize_single_line(&val.to_string());
+                                if raw_aumid.contains('!') {
+                                    lnk_aumid = raw_aumid;
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
     }
 
-    let resolved_exe = if !target.is_empty() && Path::new(&target).exists() {
+    let mut resolved_exe = if !target.is_empty() && Path::new(&target).exists() {
         normalize_exe_key(&target)
     } else {
         String::new()
     };
 
-    // For UWP/Store links where GetPath is empty, keep the .lnk itself as launch target & icon source
-    let final_target = if !resolved_exe.is_empty() {
-        target
+    let (final_target, final_icon) = if !resolved_exe.is_empty() {
+        let icon = if !icon_path.is_empty() {
+            icon_path
+        } else {
+            target.clone()
+        };
+        (target, icon)
+    } else if !lnk_aumid.is_empty() {
+        let normalized = normalize_apps_folder_target(&lnk_aumid);
+        resolved_exe = infer_uwp_exe_hint(&name, &normalized);
+        let icon = if !icon_path.is_empty() {
+            icon_path
+        } else {
+            normalized.clone()
+        };
+        (normalized, icon)
     } else {
-        lnk_str.clone()
-    };
-    let final_icon = if !icon_path.is_empty() {
-        icon_path
-    } else {
-        lnk_str
+        if file_stem_lower(&icon_path) == "explorer" {
+            resolved_exe = normalize_exe_key(&icon_path);
+        }
+        let icon = if !icon_path.is_empty() {
+            icon_path
+        } else {
+            lnk_str.clone()
+        };
+        (lnk_str, icon)
     };
 
     Some(PinnedDockApp {
@@ -1857,6 +1977,7 @@ struct DockScanEntry {
     is_minimized: bool,
     aumid: String,
     is_pwa: bool,
+    has_pkg_aumid: bool,
 }
 
 struct DockScanState {
@@ -2054,19 +2175,26 @@ unsafe extern "system" fn enum_dock_scan_proc(hwnd: HWND, lparam: LPARAM) -> BOO
         }
     }
 
-    let exe_path = if pid != 0 {
-        query_process_exe_path(pid).unwrap_or_default()
+    let (exe_path_opt, proc_aumid) = if pid != 0 {
+        query_process_identity(pid)
     } else {
-        String::new()
+        (None, String::new())
     };
+    let exe_path = exe_path_opt.unwrap_or_default();
+    let has_pkg_aumid = !proc_aumid.is_empty();
 
     let stem = file_stem_lower(&exe_path);
     let aumid = if !frame_aumid.is_empty() {
         frame_aumid
     } else if is_browser_exe(&stem) || stem == "applicationframehost" || exe_path.is_empty() {
-        query_window_aumid(hwnd)
+        let win_aumid = query_window_aumid(hwnd);
+        if win_aumid.is_empty() {
+            proc_aumid
+        } else {
+            win_aumid
+        }
     } else {
-        String::new()
+        proc_aumid
     };
     let exe_key = if !exe_path.is_empty() && stem != "applicationframehost" {
         normalize_exe_key(&exe_path)
@@ -2096,6 +2224,7 @@ unsafe extern "system" fn enum_dock_scan_proc(hwnd: HWND, lparam: LPARAM) -> BOO
         is_minimized,
         aumid,
         is_pwa,
+        has_pkg_aumid,
     });
     BOOL(1)
 }
@@ -2154,6 +2283,7 @@ pub fn scan_dock_state(
                 is_active: ent.is_active,
                 aumid: ent.aumid,
                 is_pwa: ent.is_pwa,
+                has_pkg_aumid: ent.has_pkg_aumid,
             });
         }
     }
@@ -3420,6 +3550,360 @@ impl DockIconCache {
             .get(icon_key)
             .map(|e| (e.pixels.clone(), e.width, e.height))
     }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+    }
+}
+
+fn path_ext_lower(path: &str) -> String {
+    Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default()
+}
+
+fn is_pe_icon_file(path: &str) -> bool {
+    matches!(
+        path_ext_lower(path).as_str(),
+        "exe" | "dll" | "ico" | "cpl" | "icl" | "ocx" | "scr"
+    )
+}
+
+fn is_dll_icon_container(path: &str) -> bool {
+    matches!(path_ext_lower(path).as_str(), "dll" | "cpl" | "icl" | "ocx")
+}
+
+fn is_exe_file(path: &str) -> bool {
+    path_ext_lower(path) == "exe"
+}
+
+fn parse_grp_icon_dir_max_dim(hmod: isize, res_name: PCWSTR) -> u32 {
+    const RT_GROUP_ICON: usize = 14;
+    unsafe {
+        let hr = FindResourceW(hmod, res_name, PCWSTR(RT_GROUP_ICON as *const u16));
+        if hr == 0 {
+            return 0;
+        }
+        let sz = SizeofResource(hmod, hr) as usize;
+        if sz < 6 {
+            return 0;
+        }
+        let hglobal = LoadResource(hmod, hr);
+        if hglobal == 0 {
+            return 0;
+        }
+        let ptr = LockResource(hglobal) as *const u8;
+        if ptr.is_null() {
+            return 0;
+        }
+        let bytes = std::slice::from_raw_parts(ptr, sz);
+        let count = u16::from_le_bytes([bytes[4], bytes[5]]) as usize;
+        let mut max_dim = 0u32;
+        for i in 0..count {
+            let off = 6 + i * 14;
+            if off + 14 > sz {
+                break;
+            }
+            let bw = if bytes[off] == 0 {
+                256u32
+            } else {
+                bytes[off] as u32
+            };
+            let bh = if bytes[off + 1] == 0 {
+                256u32
+            } else {
+                bytes[off + 1] as u32
+            };
+            max_dim = max_dim.max(bw).max(bh);
+        }
+        max_dim
+    }
+}
+
+struct EnumIconGroupState {
+    target_index: Option<usize>,
+    total: usize,
+    max_dim: u32,
+}
+
+unsafe extern "system" fn enum_icon_group_proc(
+    hmod: isize,
+    _res_type: PCWSTR,
+    res_name: PCWSTR,
+    lparam: LPARAM,
+) -> BOOL {
+    let state = unsafe { &mut *(lparam.0 as *mut EnumIconGroupState) };
+    if state.target_index == Some(state.total) {
+        state.max_dim = parse_grp_icon_dir_max_dim(hmod, res_name);
+    }
+    state.total += 1;
+    BOOL(1)
+}
+
+fn inspect_pe_icon_group(path: &str, icon_index: i32) -> Option<(usize, u32)> {
+    const LOAD_LIBRARY_AS_DATAFILE: u32 = 0x0000_0002;
+    const LOAD_LIBRARY_AS_IMAGE_RESOURCE: u32 = 0x0000_0020;
+    const RT_GROUP_ICON: usize = 14;
+
+    let wide = to_wide_null(path);
+    unsafe {
+        let mut hmod = LoadLibraryExW(
+            PCWSTR(wide.as_ptr()),
+            HANDLE::default(),
+            LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE,
+        );
+        if hmod == 0 {
+            hmod = LoadLibraryExW(
+                PCWSTR(wide.as_ptr()),
+                HANDLE::default(),
+                LOAD_LIBRARY_AS_DATAFILE,
+            );
+        }
+        if hmod == 0 {
+            return None;
+        }
+
+        let mut state = EnumIconGroupState {
+            target_index: if icon_index >= 0 {
+                Some(icon_index as usize)
+            } else {
+                None
+            },
+            total: 0,
+            max_dim: 0,
+        };
+        if icon_index < 0 {
+            let res_id = icon_index.unsigned_abs() as usize as *const u16;
+            state.max_dim = parse_grp_icon_dir_max_dim(hmod, PCWSTR(res_id));
+        }
+        let _ = EnumResourceNamesW(
+            hmod,
+            PCWSTR(RT_GROUP_ICON as *const u16),
+            Some(enum_icon_group_proc),
+            LPARAM(&mut state as *mut _ as isize),
+        );
+        if icon_index < 0 && state.total == 0 && state.max_dim > 0 {
+            state.total = 1;
+        }
+        let _ = FreeLibrary(hmod);
+        Some((state.total, state.max_dim))
+    }
+}
+
+fn extract_pe_icon_argb(path: &str, icon_index: i32, size_px: i32) -> Option<CachedDockIcon> {
+    let wide = to_wide_null(path);
+    let mut hicon = HICON::default();
+    let mut icon_id = 0u32;
+    let extracted = unsafe {
+        PrivateExtractIconsW(
+            PCWSTR(wide.as_ptr()),
+            icon_index,
+            size_px,
+            size_px,
+            &mut hicon,
+            &mut icon_id,
+            1,
+            0,
+        )
+    };
+    if extracted == 0 || extracted == u32::MAX || hicon.is_invalid() {
+        return None;
+    }
+    let res = read_hicon_argb(hicon);
+    unsafe {
+        let _ = DestroyIcon(hicon);
+    }
+    res
+}
+
+pub(crate) fn is_shell_framed_small_icon(pixels: &[u32], w: usize, h: usize) -> bool {
+    if w < 64 || h < 64 || pixels.len() < w * h {
+        return false;
+    }
+    let mut top_hits = 0usize;
+    let mut bot_hits = 0usize;
+    for x in 4..w - 4 {
+        if ((pixels[x] >> 24) & 0xFF) > 10
+            || ((pixels[w + x] >> 24) & 0xFF) > 10
+            || ((pixels[2 * w + x] >> 24) & 0xFF) > 10
+        {
+            top_hits += 1;
+        }
+        if ((pixels[(h - 1) * w + x] >> 24) & 0xFF) > 10
+            || ((pixels[(h - 2) * w + x] >> 24) & 0xFF) > 10
+            || ((pixels[(h - 3) * w + x] >> 24) & 0xFF) > 10
+        {
+            bot_hits += 1;
+        }
+    }
+    let mut left_hits = 0usize;
+    let mut right_hits = 0usize;
+    for y in 4..h - 4 {
+        let row = y * w;
+        if ((pixels[row] >> 24) & 0xFF) > 10
+            || ((pixels[row + 1] >> 24) & 0xFF) > 10
+            || ((pixels[row + 2] >> 24) & 0xFF) > 10
+        {
+            left_hits += 1;
+        }
+        if ((pixels[row + (w - 1)] >> 24) & 0xFF) > 10
+            || ((pixels[row + (w - 2)] >> 24) & 0xFF) > 10
+            || ((pixels[row + (w - 3)] >> 24) & 0xFF) > 10
+        {
+            right_hits += 1;
+        }
+    }
+    let span_x = w - 8;
+    let span_y = h - 8;
+    let has_border = top_hits * 100 >= span_x * 85
+        && bot_hits * 100 >= span_x * 85
+        && left_hits * 100 >= span_y * 85
+        && right_hits * 100 >= span_y * 85;
+
+    let pad = (w / 32).max(6);
+    if pad * 2 >= w || pad * 2 >= h {
+        return false;
+    }
+    let mut min_x = w;
+    let mut min_y = h;
+    let mut max_x = 0usize;
+    let mut max_y = 0usize;
+    let mut found = false;
+    for y in pad..h - pad {
+        let row = y * w;
+        for x in pad..w - pad {
+            if ((pixels[row + x] >> 24) & 0xFF) > 12 {
+                found = true;
+                if x < min_x {
+                    min_x = x;
+                }
+                if x > max_x {
+                    max_x = x;
+                }
+                if y < min_y {
+                    min_y = y;
+                }
+                if y > max_y {
+                    max_y = y;
+                }
+            }
+        }
+    }
+    if !found || max_x < min_x || max_y < min_y {
+        return false;
+    }
+    let iw = max_x - min_x + 1;
+    let ih = max_y - min_y + 1;
+
+    (has_border && iw * 100 <= w * 55 && ih * 100 <= h * 55)
+        || (!has_border && iw * 100 <= w * 40 && ih * 100 <= h * 40)
+}
+
+pub(crate) fn crop_inner_icon_square(pixels: &[u32], w: usize, h: usize) -> Option<CachedDockIcon> {
+    if w < 16 || h < 16 || pixels.len() < w * h {
+        return None;
+    }
+    let pad = (w / 32).max(6);
+    if pad * 2 >= w || pad * 2 >= h {
+        return None;
+    }
+    let mut min_x = w;
+    let mut min_y = h;
+    let mut max_x = 0usize;
+    let mut max_y = 0usize;
+    let mut found = false;
+    for y in pad..h - pad {
+        let row = y * w;
+        for x in pad..w - pad {
+            if ((pixels[row + x] >> 24) & 0xFF) > 12 {
+                found = true;
+                if x < min_x {
+                    min_x = x;
+                }
+                if x > max_x {
+                    max_x = x;
+                }
+                if y < min_y {
+                    min_y = y;
+                }
+                if y > max_y {
+                    max_y = y;
+                }
+            }
+        }
+    }
+    if !found || max_x < min_x || max_y < min_y {
+        return None;
+    }
+    let iw = max_x - min_x + 1;
+    let ih = max_y - min_y + 1;
+    if iw < 4 || ih < 4 {
+        return None;
+    }
+    let max_span = iw.max(ih);
+    let margin = (max_span / 16).max(2);
+    let side = (max_span + margin * 2).min(w.min(h));
+    let dst_x0 = (side.saturating_sub(iw)) / 2;
+    let dst_y0 = (side.saturating_sub(ih)) / 2;
+    let mut out = vec![0u32; side * side];
+    for ry in 0..ih {
+        let dy = dst_y0 + ry;
+        if dy >= side {
+            break;
+        }
+        let src_row = (min_y + ry) * w;
+        let dst_row = dy * side;
+        for rx in 0..iw {
+            let dx = dst_x0 + rx;
+            if dx >= side {
+                break;
+            }
+            out[dst_row + dx] = pixels[src_row + min_x + rx];
+        }
+    }
+    Some(CachedDockIcon {
+        width: side,
+        height: side,
+        pixels: out,
+        mip64_pixels: Vec::new(),
+        rest_size: 0,
+        rest_pixels: Vec::new(),
+    })
+}
+
+fn extract_best_shell_icon(path: &str, pe_fallback: Option<(&str, i32)>) -> Option<CachedDockIcon> {
+    let icon = extract_shell_item_icon(path, 256)?;
+    if !is_shell_framed_small_icon(&icon.pixels, icon.width, icon.height) {
+        return Some(icon);
+    }
+
+    if let Some((pe_path, pe_idx)) = pe_fallback {
+        if let Some((_, max_dim)) = inspect_pe_icon_group(pe_path, pe_idx) {
+            if max_dim >= 64 {
+                if let Some(pe_icon) = extract_pe_icon_argb(pe_path, pe_idx, 256) {
+                    if !is_shell_framed_small_icon(&pe_icon.pixels, pe_icon.width, pe_icon.height) {
+                        return Some(pe_icon);
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(i48) = extract_shell_item_icon(path, 48) {
+        if !is_shell_framed_small_icon(&i48.pixels, i48.width, i48.height) {
+            return Some(i48);
+        }
+    }
+    if let Some(i32_ico) = extract_shell_item_icon(path, 32) {
+        if !is_shell_framed_small_icon(&i32_ico.pixels, i32_ico.width, i32_ico.height) {
+            return Some(i32_ico);
+        }
+    }
+
+    crop_inner_icon_square(&icon.pixels, icon.width, icon.height).or(Some(icon))
 }
 
 fn load_dock_icon(item: &DockItem) -> CachedDockIcon {
@@ -3430,14 +3914,31 @@ fn load_dock_icon(item: &DockItem) -> CachedDockIcon {
         || item.icon_key.starts_with("run:pwa:")
         || item.args.to_ascii_lowercase().contains("--app=");
 
-    // Standalone PWAs (e.g. YouTube app window) carry their site icon on the window HICON,
-    // whereas host executables (brave.exe / msedge.exe) carry the generic browser icon.
+    // 1. Explicit non-zero icon_index or DLL/CPL/ICL/OCX icon container
+    if !item.icon_path.is_empty()
+        && Path::new(&item.icon_path).exists()
+        && is_pe_icon_file(&item.icon_path)
+        && (item.icon_index != 0 || is_dll_icon_container(&item.icon_path))
+    {
+        let req_sz = match inspect_pe_icon_group(&item.icon_path, item.icon_index) {
+            Some((_, m)) if m >= 64 => 256,
+            Some((_, m)) if m >= 48 => 48,
+            Some((_, m)) if m > 0 => 32,
+            _ => 256,
+        };
+        if let Some(icon) = extract_pe_icon_argb(&item.icon_path, item.icon_index, req_sz) {
+            return icon;
+        }
+    }
+
+    // 2. Standalone PWAs (e.g. YouTube app window) carry their site icon on the window HICON
+    // or on their AppsFolder / .ico source, whereas host browsers carry the browser icon.
     if is_pwa && !item.hwnds.is_empty() {
         if exists_or_shell(&item.icon_path)
             && (item.icon_path.to_ascii_lowercase().starts_with("shell:")
                 || item.icon_path.to_ascii_lowercase().ends_with(".ico"))
         {
-            if let Some(icon) = extract_shell_item_icon(&item.icon_path, 256) {
+            if let Some(icon) = extract_best_shell_icon(&item.icon_path, None) {
                 return icon;
             }
         }
@@ -3448,18 +3949,43 @@ fn load_dock_icon(item: &DockItem) -> CachedDockIcon {
         }
     }
 
-    // For all regular Pinned AND Running apps, extract crisp 256x256 Shell image first
-    // and downsample via exact box-area averaging (zero diagonal aliasing on the right Dock).
+    // 3. Running .exe with 0 embedded PE icon groups (launcher / WinUI3 / scripting hosts):
+    // prefer the live window HICON over Shell's generic white-window executable icon.
+    if !item.hwnds.is_empty()
+        && is_exe_file(&item.icon_path)
+        && Path::new(&item.icon_path).exists()
+        && matches!(inspect_pe_icon_group(&item.icon_path, 0), Some((0, _)))
+    {
+        for &raw in &item.hwnds {
+            if let Some(icon) = extract_window_hicon_argb(HWND(raw as *mut _)) {
+                return icon;
+            }
+        }
+    }
+
+    // 4. Primary icon_path via Shell image factory with framed-small-icon rescue
+    let pe_fallback = if is_pe_icon_file(&item.icon_path) && Path::new(&item.icon_path).exists() {
+        Some((item.icon_path.as_str(), item.icon_index))
+    } else if is_pe_icon_file(&item.target_path) && Path::new(&item.target_path).exists() {
+        Some((item.target_path.as_str(), 0))
+    } else {
+        None
+    };
+
     if exists_or_shell(&item.icon_path) {
-        if let Some(icon) = extract_shell_item_icon(&item.icon_path, 256) {
+        if let Some(icon) = extract_best_shell_icon(&item.icon_path, pe_fallback) {
             return icon;
         }
     }
+
+    // 5. Secondary target_path via Shell image factory
     if item.target_path != item.icon_path && exists_or_shell(&item.target_path) {
-        if let Some(icon) = extract_shell_item_icon(&item.target_path, 256) {
+        if let Some(icon) = extract_best_shell_icon(&item.target_path, pe_fallback) {
             return icon;
         }
     }
+
+    // 6. Window HICON, SHGetFileInfoW, and monogram tile fallbacks
     if !item.hwnds.is_empty() {
         for &raw in &item.hwnds {
             if let Some(icon) = extract_window_hicon_argb(HWND(raw as *mut _)) {
@@ -4017,26 +4543,41 @@ pub fn resample_icon_premul_bilinear(
 // Helpers: Process Path, Env Expansion, Strings, and Depth-Aware JSON Scanner
 // =========================================================================
 
-fn query_process_exe_path(pid: u32) -> Option<String> {
+fn query_process_identity(pid: u32) -> (Option<String>, String) {
     unsafe {
-        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return (None, String::new());
+        };
         let mut buf = vec![0u16; 520];
         let mut len = buf.len() as u32;
-        let ok = QueryFullProcessImageNameW(
+        let exe_path = if QueryFullProcessImageNameW(
             handle,
             PROCESS_NAME_WIN32,
             PWSTR(buf.as_mut_ptr()),
             &mut len,
         )
-        .is_ok();
-        let _ = CloseHandle(handle);
-        if ok && len > 0 {
+        .is_ok()
+            && len > 0
+        {
             Some(sanitize_single_line(&String::from_utf16_lossy(
                 &buf[..len as usize],
             )))
         } else {
             None
-        }
+        };
+
+        let mut aumid_buf = [0u16; 260];
+        let mut aumid_len = aumid_buf.len() as u32;
+        let aumid_rc = GetApplicationUserModelId(handle, &mut aumid_len, aumid_buf.as_mut_ptr());
+        let proc_aumid = if aumid_rc == 0 && aumid_len > 1 {
+            let slice_end = (aumid_len as usize - 1).min(aumid_buf.len());
+            sanitize_single_line(&from_wide_null(&aumid_buf[..slice_end]))
+        } else {
+            String::new()
+        };
+
+        let _ = CloseHandle(handle);
+        (exe_path, proc_aumid)
     }
 }
 
@@ -4464,6 +5005,7 @@ mod tests {
                 is_active: true,
                 aumid: "MyBrowser".to_string(),
                 is_pwa: false,
+                has_pkg_aumid: false,
             },
             RunningAppGroup {
                 exe_key: "apps\\term\\termapp.exe".to_string(),
@@ -4479,6 +5021,7 @@ mod tests {
                 is_active: false,
                 aumid: String::new(),
                 is_pwa: false,
+                has_pkg_aumid: false,
             },
         ];
 
@@ -4543,6 +5086,7 @@ mod tests {
             is_active: true,
             aumid: "Brave.UserData.Profile1".to_string(),
             is_pwa: false,
+            has_pkg_aumid: false,
         }];
 
         let items_a = merge_pinned_and_running(&pinned, &regular_tab_only);
@@ -4571,6 +5115,7 @@ mod tests {
                 is_active: false,
                 aumid: "Brave._crx_agimnkijcaahngcdmfeangaknmldooml".to_string(),
                 is_pwa: true,
+                has_pkg_aumid: false,
             },
         ];
         let items_b = merge_pinned_and_running(&pinned, &with_pwa);
@@ -4603,6 +5148,7 @@ mod tests {
                 is_active: false,
                 aumid: "Brave.UserData.Profile2".to_string(),
                 is_pwa: false,
+                has_pkg_aumid: false,
             },
             RunningAppGroup {
                 exe_key: "apps\\brave\\brave.exe".to_string(),
@@ -4618,6 +5164,7 @@ mod tests {
                 is_active: true,
                 aumid: "Brave.UserData.Profile1".to_string(),
                 is_pwa: false,
+                has_pkg_aumid: false,
             },
         ];
 
@@ -4648,6 +5195,7 @@ mod tests {
                 is_active: false,
                 aumid: "Browser.UserData.Profile1".to_string(),
                 is_pwa: false,
+                has_pkg_aumid: false,
             },
             RunningAppGroup {
                 exe_key: "apps\\browser\\browser.exe".to_string(),
@@ -4663,6 +5211,7 @@ mod tests {
                 is_active: true,
                 aumid: "Browser.UserData.Profile2".to_string(),
                 is_pwa: false,
+                has_pkg_aumid: false,
             },
         ];
 
@@ -4967,5 +5516,224 @@ mod tests {
             trigger_y,
             true
         ));
+    }
+
+    #[test]
+    fn test_is_shell_framed_small_icon_and_crop() {
+        let size = 256usize;
+        // 1. Explorer-framed 48x48 icon: 2px outer dark frame + 1px inner light rim + moat + 48x48 center
+        let mut framed = vec![0u32; size * size];
+        for y in 0..size {
+            for x in 0..size {
+                let d_edge = x.min(y).min(size - 1 - x).min(size - 1 - y);
+                if d_edge <= 1 {
+                    framed[y * size + x] = 0x2600_0000;
+                } else if d_edge == 2 {
+                    framed[y * size + x] = 0x4DFF_FFFF;
+                } else if (104..152).contains(&x) && (104..152).contains(&y) {
+                    framed[y * size + x] = 0xFF10_C080;
+                }
+            }
+        }
+        assert!(is_shell_framed_small_icon(&framed, size, size));
+        let cropped = crop_inner_icon_square(&framed, size, size).expect("expected cropped icon");
+        assert_eq!(cropped.width, cropped.height);
+        assert!(cropped.width >= 52 && cropped.width <= 60);
+        // Outer border of cropped result must be transparent (frame stripped)
+        assert_eq!(cropped.pixels[0] >> 24, 0);
+        assert_eq!(
+            cropped.pixels[(cropped.height / 2) * cropped.width + (cropped.width / 2)],
+            0xFF10_C080
+        );
+
+        // 2. Unbordered tiny icon (40x40 in top-left corner)
+        let mut tiny = vec![0u32; size * size];
+        for y in 0..40 {
+            for x in 0..40 {
+                tiny[y * size + x] = 0xFF33_66FF;
+            }
+        }
+        assert!(is_shell_framed_small_icon(&tiny, size, size));
+
+        // 3. Normal rounded tile (220x220 centered)
+        let mut normal = vec![0u32; size * size];
+        for y in 18..238 {
+            for x in 18..238 {
+                normal[y * size + x] = 0xFFFF_AA00;
+            }
+        }
+        assert!(!is_shell_framed_small_icon(&normal, size, size));
+
+        // 4. Full-bleed square tile (256x256)
+        let full = vec![0xFF25_D366u32; size * size];
+        assert!(!is_shell_framed_small_icon(&full, size, size));
+
+        // 5. Clean 48x48 icon
+        let clean48 = vec![0xFF11_2233u32; 48 * 48];
+        assert!(!is_shell_framed_small_icon(&clean48, 48, 48));
+    }
+
+    #[test]
+    fn test_file_explorer_lnk_pin_matches_running_explorer() {
+        let pinned = vec![PinnedDockApp {
+            name: "File Explorer".to_string(),
+            target_path: "Pins\\File Explorer.lnk".to_string(),
+            resolved_exe: String::new(),
+            args: String::new(),
+            icon_path: "SysRoot\\explorer.exe".to_string(),
+            icon_index: 0,
+        }];
+        let running = vec![RunningAppGroup {
+            exe_key: "sysroot\\explorer.exe".to_string(),
+            title: "Downloads".to_string(),
+            exe_path: "SysRoot\\Explorer.EXE".to_string(),
+            hwnds: vec![404],
+            windows: vec![DockWindowEntry {
+                hwnd: 404,
+                title: "Downloads".to_string(),
+                is_active: true,
+                is_minimized: false,
+            }],
+            is_active: true,
+            aumid: String::new(),
+            is_pwa: false,
+            has_pkg_aumid: false,
+        }];
+
+        let items = merge_pinned_and_running(&pinned, &running);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].kind, DockItemKind::Pinned);
+        assert_eq!(items[0].hwnds, vec![404]);
+        assert!(items[0].is_focused);
+    }
+
+    #[test]
+    fn test_packaged_app_uses_appsfolder_icon_and_matches_pin() {
+        let running = vec![RunningAppGroup {
+            exe_key: "programfiles\\windowsapps\\samplevendor.photoviewer_1.0\\viewer.exe"
+                .to_string(),
+            title: "vacation.png".to_string(),
+            exe_path: "ProgramFiles\\WindowsApps\\SampleVendor.PhotoViewer_1.0\\Viewer.exe"
+                .to_string(),
+            hwnds: vec![512],
+            windows: vec![DockWindowEntry {
+                hwnd: 512,
+                title: "vacation.png".to_string(),
+                is_active: false,
+                is_minimized: false,
+            }],
+            is_active: false,
+            aumid: "SampleVendor.PhotoViewer_12345!App".to_string(),
+            is_pwa: false,
+            has_pkg_aumid: true,
+        }];
+
+        // Unpinned: resolves icon_path to shell:AppsFolder\<AUMID>
+        let unpinned_items = merge_pinned_and_running(&[], &running);
+        assert_eq!(unpinned_items.len(), 1);
+        assert_eq!(
+            unpinned_items[0].icon_path,
+            "shell:AppsFolder\\SampleVendor.PhotoViewer_12345!App"
+        );
+        assert_eq!(
+            unpinned_items[0].icon_key,
+            "run:appx:samplevendor.photoviewer_12345!app"
+        );
+
+        // Pinned: matches running window by exact AUMID even when title is a filename
+        let pinned = vec![PinnedDockApp {
+            name: "Photo Viewer".to_string(),
+            target_path: "shell:AppsFolder\\SampleVendor.PhotoViewer_12345!App".to_string(),
+            resolved_exe: String::new(),
+            args: String::new(),
+            icon_path: "shell:AppsFolder\\SampleVendor.PhotoViewer_12345!App".to_string(),
+            icon_index: 0,
+        }];
+        let pinned_items = merge_pinned_and_running(&pinned, &running);
+        assert_eq!(pinned_items.len(), 1);
+        assert_eq!(pinned_items[0].kind, DockItemKind::Pinned);
+        assert_eq!(pinned_items[0].hwnds, vec![512]);
+    }
+
+    #[test]
+    fn test_edge_msix_webapp_detected_as_pwa_and_matches_pin() {
+        assert!(is_pwa_window(
+            "www.example.com-1234abcd_xyz!App",
+            "msedge",
+            "Example Video"
+        ));
+        assert!(!is_pwa_window(
+            "MSEdge.UserData.Profile1",
+            "msedge",
+            "Example Video"
+        ));
+        assert!(!is_pwa_window(
+            "www.example.com-1234abcd_xyz!App",
+            "msedge",
+            "Example - Microsoft Edge"
+        ));
+
+        let running = vec![RunningAppGroup {
+            exe_key: "programfiles\\browser\\msedge.exe".to_string(),
+            title: "Example Video".to_string(),
+            exe_path: "ProgramFiles\\Browser\\msedge.exe".to_string(),
+            hwnds: vec![618],
+            windows: vec![DockWindowEntry {
+                hwnd: 618,
+                title: "Example Video".to_string(),
+                is_active: true,
+                is_minimized: false,
+            }],
+            is_active: true,
+            aumid: "www.example.com-1234abcd_xyz!App".to_string(),
+            is_pwa: true,
+            has_pkg_aumid: false,
+        }];
+
+        let unpinned = merge_pinned_and_running(&[], &running);
+        assert_eq!(unpinned.len(), 1);
+        assert_eq!(
+            unpinned[0].icon_path,
+            "shell:AppsFolder\\www.example.com-1234abcd_xyz!App"
+        );
+        assert_eq!(
+            unpinned[0].icon_key,
+            "run:pwa:www.example.com-1234abcd_xyz!app"
+        );
+
+        let pinned = vec![PinnedDockApp {
+            name: "Example".to_string(),
+            target_path: "shell:AppsFolder\\www.example.com-1234abcd_xyz!App".to_string(),
+            resolved_exe: String::new(),
+            args: String::new(),
+            icon_path: "shell:AppsFolder\\www.example.com-1234abcd_xyz!App".to_string(),
+            icon_index: 0,
+        }];
+        let merged = merge_pinned_and_running(&pinned, &running);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].kind, DockItemKind::Pinned);
+        assert_eq!(merged[0].hwnds, vec![618]);
+    }
+
+    #[test]
+    fn test_add_pinned_app_from_running_allows_appsfolder() {
+        let test_path = std::env::temp_dir().join("test_notdynamicisland_pin_appsfolder.json");
+        let _ = fs::remove_file(&test_path);
+
+        let mut cfg = DockConfig::default();
+        cfg.config_path = test_path.clone();
+
+        let target = "shell:AppsFolder\\SampleVendor.PhotoViewer_12345!App";
+        assert!(cfg.add_pinned_app_from_running(target, "Photo Viewer"));
+        assert_eq!(cfg.pinned_apps.len(), 1);
+        assert_eq!(cfg.pinned_apps[0].name, "Photo Viewer");
+        assert_eq!(cfg.pinned_apps[0].target_path, target);
+        assert_eq!(cfg.pinned_apps[0].icon_path, target);
+
+        // Second identical pin must be deduplicated
+        assert!(!cfg.add_pinned_app_from_running(target, "Photo Viewer"));
+        assert_eq!(cfg.pinned_apps.len(), 1);
+
+        let _ = fs::remove_file(&test_path);
     }
 }
