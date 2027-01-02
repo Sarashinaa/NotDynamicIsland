@@ -6,14 +6,14 @@ use std::time::Instant;
 
 use crate::physics::Spring;
 use crate::render::{
-    draw_circle, draw_floating_pill_liquid_glass_gpu_overlay,
-    draw_floating_pill_liquid_glass_with_backdrop, draw_rounded_rect, draw_rounded_rect_stroke,
-    draw_soft_shadow, rounded_rect_sdf, BackdropBlur, Color, PixelBuffer, TextRenderer,
+    BackdropBlur, Color, PixelBuffer, TextRenderer, draw_circle, draw_rounded_rect,
+    draw_rounded_rect_stroke, draw_soft_shadow, rounded_rect_sdf,
 };
 use crate::system::dock::{
-    resample_icon_premul_area, DockConfig, DockIconCache, DockItem, DockItemKind,
+    DockConfig, DockIconCache, DockItem, DockItemKind, resample_icon_premul_area,
 };
-use crate::window::{compute_gpu_dirty_rect_for_canvas_scaled, BackdropClipShape};
+use crate::ui::glass_surface::{BarRenderOutput, draw_glass_pill};
+use crate::window::{BackdropClipShape, compute_gpu_dirty_rect_for_canvas_scaled};
 
 pub const DOCK_CANVAS_W: usize = 1280;
 pub const DOCK_CANVAS_H: usize = 124;
@@ -67,13 +67,7 @@ pub struct DockLayoutSnapshot {
     pub slots: Vec<DockSlotLayout>,
 }
 
-pub struct DockRenderOutput {
-    pub main_clip: Option<(BackdropClipShape, f32)>,
-    pub target_clip: Option<(BackdropClipShape, f32)>,
-    pub hit_rgn: Option<(i32, i32, i32, i32)>,
-    pub dirty_rect: Option<(u32, u32, u32, u32)>,
-    pub is_animating_geom: bool,
-}
+pub type DockRenderOutput = BarRenderOutput;
 
 pub struct DockUiState {
     pub items: Vec<DockItem>,
@@ -109,7 +103,13 @@ pub struct DockUiState {
 impl DockUiState {
     #[allow(dead_code)]
     pub fn new(has_gpu_backdrop: bool, icon_size_px: u32) -> Self {
-        Self::new_scaled(has_gpu_backdrop, DOCK_CANVAS_W, DOCK_CANVAS_H, 1.0, icon_size_px)
+        Self::new_scaled(
+            has_gpu_backdrop,
+            DOCK_CANVAS_W,
+            DOCK_CANVAS_H,
+            1.0,
+            icon_size_px,
+        )
     }
 
     pub fn new_scaled(
@@ -182,7 +182,12 @@ impl DockUiState {
         self.prev_clear_rect = None;
     }
 
-    pub fn sync_items(&mut self, new_items: Vec<DockItem>, _base_icon_px: f32, _magnification: bool) {
+    pub fn sync_items(
+        &mut self,
+        new_items: Vec<DockItem>,
+        _base_icon_px: f32,
+        _magnification: bool,
+    ) {
         if self.dragging_index.is_some() {
             // Preserve live drag order while user is actively reordering pinned icons
             return;
@@ -272,12 +277,7 @@ impl DockUiState {
         self.drag_reordered = true;
     }
 
-    pub fn update_pointer_move(
-        &mut self,
-        lx: f32,
-        ly: f32,
-        cfg: &mut DockConfig,
-    ) -> (bool, bool) {
+    pub fn update_pointer_move(&mut self, lx: f32, ly: f32, cfg: &mut DockConfig) -> (bool, bool) {
         if let Some((cand_idx, press_x)) = self.drag_candidate {
             if self.dragging_index.is_none() && (lx - press_x).abs() >= 6.0 {
                 self.dragging_index = Some(cand_idx);
@@ -381,12 +381,15 @@ impl DockUiState {
         let reveal = self.reveal_spring.current;
         if self.auto_hidden && reveal <= 0.25 {
             let cx = self.logical_w * 0.5;
-            let in_peek = (x - cx).abs() <= PEEK_STRIP_W as f32 * 0.5
-                && y >= (DOCK_CANVAS_H as f32 - 12.0);
+            let in_peek =
+                (x - cx).abs() <= PEEK_STRIP_W as f32 * 0.5 && y >= (DOCK_CANVAS_H as f32 - 12.0);
             if in_peek {
                 if self.pointer_inside
                     && self.peek_active
-                    && self.last_hover_x.map(|px| (x - px).abs() < 2.0).unwrap_or(false)
+                    && self
+                        .last_hover_x
+                        .map(|px| (x - px).abs() < 2.0)
+                        .unwrap_or(false)
                 {
                     return false;
                 }
@@ -411,7 +414,10 @@ impl DockUiState {
                 let new_target = Self::slot_at_x(lay, x);
                 if self.pointer_inside
                     && new_target == self.hovered_target
-                    && self.last_hover_x.map(|px| (x - px).abs() < 2.0).unwrap_or(false)
+                    && self
+                        .last_hover_x
+                        .map(|px| (x - px).abs() < 2.0)
+                        .unwrap_or(false)
                 {
                     return false;
                 }
@@ -431,7 +437,10 @@ impl DockUiState {
         // Keep revealed without jitter if already mid-peek in bottom band
         if self.auto_hidden && self.peek_active && y >= (DOCK_CANVAS_H as f32 - 16.0) {
             if self.pointer_inside
-                && self.last_hover_x.map(|px| (x - px).abs() < 2.0).unwrap_or(false)
+                && self
+                    .last_hover_x
+                    .map(|px| (x - px).abs() < 2.0)
+                    .unwrap_or(false)
             {
                 return false;
             }
@@ -517,7 +526,7 @@ impl DockUiState {
         } else {
             0.0
         };
-        let blend_alpha = (clamped_dt * 18.0).clamp(0.0, 1.0);
+        let blend_alpha = (1.0 - (-18.0 * clamped_dt).exp()).clamp(0.0, 1.0);
         if (self.hover_blend - target_blend).abs() > 0.006 {
             self.hover_blend += (target_blend - self.hover_blend) * blend_alpha;
             active = true;
@@ -564,7 +573,7 @@ impl DockUiState {
                 false
             };
 
-        let scale_alpha = (clamped_dt * 22.0).clamp(0.0, 1.0);
+        let scale_alpha = (1.0 - (-22.0 * clamped_dt).exp()).clamp(0.0, 1.0);
         if self.item_scales.len() != target_scales.len() {
             self.item_scales.resize(target_scales.len(), 1.0);
         }
@@ -806,10 +815,10 @@ impl DockUiState {
             } else {
                 None
             };
-            let dirty = self
-                .prev_clear_rect
-                .take()
-                .or(Some((0, 0, buf.width as u32, buf.height as u32)));
+            let dirty =
+                self.prev_clear_rect
+                    .take()
+                    .or(Some((0, 0, buf.width as u32, buf.height as u32)));
             return DockRenderOutput {
                 main_clip: None,
                 target_clip: None,
@@ -852,7 +861,8 @@ impl DockUiState {
                 if cfg.show_in_screenshots {
                     // Sample a strip immediately above the Dock canvas so WDA_NONE never reads the Dock's own glass
                     let strip_off = (24.0 * s).round() as i32;
-                    self.backdrop_blur.capture_luminance_only(win_x, win_y - strip_off);
+                    self.backdrop_blur
+                        .capture_luminance_only(win_x, win_y - strip_off);
                     self.last_bg_luminance = self
                         .backdrop_blur
                         .get_region_luminance(bar_x, 0.0, bar_w, 24.0);
@@ -867,7 +877,6 @@ impl DockUiState {
                 }
             } else {
                 self.backdrop_blur.capture(win_x, win_y);
-                self.backdrop_blur.apply_optical_blur((9.0 * s).round().max(1.0) as usize);
                 self.last_bg_luminance = self.backdrop_blur.get_region_luminance(
                     bar_x,
                     bar_y.min(DOCK_CANVAS_H as f32 - 2.0),
@@ -880,40 +889,21 @@ impl DockUiState {
 
         let dark_fg = self.last_bg_luminance > 135.0;
 
-        if !has_gpu_backdrop {
-            draw_soft_shadow(
-                buf,
-                bar_x,
-                bar_y,
-                bar_w,
-                bar_h,
-                BAR_RADIUS,
-                14.0,
-                0.30 * reveal,
-            );
-            draw_floating_pill_liquid_glass_with_backdrop(
-                buf,
-                bar_x,
-                bar_y,
-                bar_w,
-                bar_h,
-                BAR_RADIUS,
-                reveal,
-                theme_progress,
-                &self.backdrop_blur,
-            );
-        } else {
-            draw_floating_pill_liquid_glass_gpu_overlay(
-                buf,
-                bar_x,
-                bar_y,
-                bar_w,
-                bar_h,
-                BAR_RADIUS,
-                reveal,
-                theme_progress,
-            );
-        }
+        draw_glass_pill(
+            buf,
+            bar_x,
+            bar_y,
+            bar_w,
+            bar_h,
+            BAR_RADIUS,
+            reveal,
+            theme_progress,
+            0.0,
+            14.0,
+            0.30,
+            has_gpu_backdrop,
+            &self.backdrop_blur,
+        );
 
         let sep_col = if dark_fg {
             Color::rgba(24, 28, 36, 0.24 * reveal)
@@ -1051,15 +1041,7 @@ impl DockUiState {
                                 draw_circle(buf, cx + 3.6, dot_cy, 1.9, dot_col);
                             }
                         } else if item.is_focused {
-                            draw_rounded_rect(
-                                buf,
-                                cx - 5.0,
-                                dot_cy - 1.6,
-                                10.0,
-                                3.2,
-                                1.6,
-                                dot_col,
-                            );
+                            draw_rounded_rect(buf, cx - 5.0, dot_cy - 1.6, 10.0, 3.2, 1.6, dot_col);
                         } else {
                             draw_circle(buf, cx, dot_cy, 2.1, dot_col);
                         }
@@ -1200,14 +1182,7 @@ impl DockUiState {
                         let tx = tip_x + (tip_w - draw_w) * 0.5;
                         let ty = tip_y + 15.8;
                         text_renderer.draw_text_truncated(
-                            buf,
-                            label,
-                            tx,
-                            ty,
-                            font_sz,
-                            max_lbl_w,
-                            tip_txt,
-                            true,
+                            buf, label, tx, ty, font_sz, max_lbl_w, tip_txt, true,
                         );
                     }
                 }
@@ -1224,15 +1199,12 @@ impl DockUiState {
             },
             reveal,
         ));
-        let mut cur_dirty = compute_gpu_dirty_rect_for_canvas_scaled(
-            main_clip,
-            None,
-            buf.width,
-            buf.height,
-            s,
-        );
+        let mut cur_dirty =
+            compute_gpu_dirty_rect_for_canvas_scaled(main_clip, None, buf.width, buf.height, s);
         if let Some(ref mut d) = cur_dirty {
-            let extra_top = ((min_top_y - 6.0) * s).floor().clamp(0.0, buf.height as f32) as u32;
+            let extra_top = ((min_top_y - 6.0) * s)
+                .floor()
+                .clamp(0.0, buf.height as f32) as u32;
             d.1 = d.1.min(extra_top);
             d.3 = buf.height as u32;
         }
@@ -1256,8 +1228,9 @@ impl DockUiState {
             let max_top = phys_h_i - peek_h_phys;
             let rgn_top = ((min_top_y - 6.0) * s).floor().clamp(0.0, max_top as f32) as i32;
             let mut rgn_left = ((bar_x - 10.0) * s).floor().clamp(0.0, phys_w_i as f32) as i32;
-            let mut rgn_right =
-                ((bar_x + bar_w + 10.0) * s).ceil().clamp(0.0, phys_w_i as f32) as i32;
+            let mut rgn_right = ((bar_x + bar_w + 10.0) * s)
+                .ceil()
+                .clamp(0.0, phys_w_i as f32) as i32;
             if self.auto_hidden && reveal < 0.35 {
                 let cx = phys_w_i / 2;
                 rgn_left = rgn_left.min((cx - peek_half_phys).max(0));
@@ -1338,7 +1311,8 @@ fn draw_windows_start_icon(
             let ht = ((pxf - gx_s) / gs_s).clamp(0.0, 1.0);
             let mut max_cov = 0.0f32;
             for (px0, py0) in panes {
-                let d = rounded_rect_sdf(pxf, pyf, px0, py0, pane_s, pane_s, (pane_s * 0.14).max(1.0));
+                let d =
+                    rounded_rect_sdf(pxf, pyf, px0, py0, pane_s, pane_s, (pane_s * 0.14).max(1.0));
                 max_cov = max_cov.max((0.5 - d).clamp(0.0, 1.0));
             }
             if max_cov > 0.01 {
@@ -1417,8 +1391,8 @@ pub fn compute_dock_layout_for_width(
 
     let mut rest_centers = Vec::with_capacity(total_slots);
     let mut cursor = rest_start_x;
-    for i in 0..total_slots {
-        if sep_before[i] {
+    for &has_sep in sep_before.iter().take(total_slots) {
+        if has_sep {
             cursor += SEP_GAP_TOTAL;
         }
         rest_centers.push(cursor + base * 0.5);
@@ -1586,9 +1560,17 @@ mod tests {
         ui_state.sync_items(items, 42.0, true);
         ui_state.last_layout = Some(rest.clone());
         assert!(ui_state.set_pointer_hover(Some(center_x), Some(DOCK_CANVAS_H as f32 - 2.0), &cfg));
-        assert!(!ui_state.set_pointer_hover(Some(center_x), Some(DOCK_CANVAS_H as f32 - 2.0), &cfg));
+        assert!(!ui_state.set_pointer_hover(
+            Some(center_x),
+            Some(DOCK_CANVAS_H as f32 - 2.0),
+            &cfg
+        ));
         // Vertical movement and <2px jitter over the same icon slot must produce 0 redraws
-        assert!(!ui_state.set_pointer_hover(Some(center_x + 1.0), Some(DOCK_CANVAS_H as f32 - 20.0), &cfg));
+        assert!(!ui_state.set_pointer_hover(
+            Some(center_x + 1.0),
+            Some(DOCK_CANVAS_H as f32 - 20.0),
+            &cfg
+        ));
     }
 
     #[test]

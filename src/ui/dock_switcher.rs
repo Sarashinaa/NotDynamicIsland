@@ -1,35 +1,34 @@
 //! Non-Activating Apple Liquid Glass Hover Window Switcher for Dock Multi-Window / Multi-Profile Apps
 //! Renders crisp clickable window cards (status dot + title + close button) with 0% idle overhead.
 
+use std::cell::RefCell;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
 
-use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
-};
-use windows::Win32::UI::Input::KeyboardAndMouse::{
-    TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
-};
+use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DefWindowProcW, GetClientRect, LoadCursorW, PostMessageW, SetCursor, HTCLIENT, HTTRANSPARENT,
-    IDC_ARROW, WM_DESTROY, WM_ERASEBKGND, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
+    DefWindowProcW, GetClientRect, HTCLIENT, HTTRANSPARENT, IDC_ARROW, LoadCursorW, PostMessageW,
+    SetCursor, WM_DESTROY, WM_ERASEBKGND, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
     WM_NCHITTEST, WM_PAINT, WM_SETCURSOR,
 };
+use windows::core::w;
 
+use crate::render::primitives::draw_aa_segment;
 use crate::render::{
-    draw_circle, draw_floating_pill_liquid_glass_gpu_overlay,
-    draw_floating_pill_liquid_glass_with_backdrop, draw_rounded_rect, draw_rounded_rect_stroke,
-    draw_soft_shadow, BackdropBlur, Color, PixelBuffer, TextRenderer,
+    BackdropBlur, Color, PixelBuffer, TextRenderer, draw_circle, draw_rounded_rect,
+    draw_rounded_rect_stroke,
 };
-use crate::system::display::{get_scale_for_point, UiScalePref};
+use crate::system::display::{UiScalePref, get_scale_for_point};
 use crate::system::dock::DockWindowEntry;
+use crate::ui::glass_surface::{draw_glass_pill, query_monitor_rect};
 use crate::window::{BackdropClipShape, GpuSharedContext, GpuWindowMode, Win32LayeredWindow};
 
-pub const WM_APP_DOCK_SWITCHER_ACTIVATE: u32 = 0x8029;
-pub const WM_APP_DOCK_SWITCHER_CLOSE_WIN: u32 = 0x802A;
-pub const WM_APP_DOCK_SWITCHER_LEAVE: u32 = 0x802B;
+pub const WM_APP_DOCK_SWITCHER_ACTIVATE: u32 =
+    crate::platform::messages::WM_APP_DOCK_SWITCHER_ACTIVATE;
+pub const WM_APP_DOCK_SWITCHER_CLOSE_WIN: u32 =
+    crate::platform::messages::WM_APP_DOCK_SWITCHER_CLOSE_WIN;
+pub const WM_APP_DOCK_SWITCHER_LEAVE: u32 = crate::platform::messages::WM_APP_DOCK_SWITCHER_LEAVE;
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const MA_NOACTIVATE: isize = 3;
@@ -91,7 +90,9 @@ struct SwitcherSession {
     tracking_mouse: bool,
 }
 
-static SWITCHER: Mutex<Option<SwitcherSession>> = Mutex::new(None);
+thread_local! {
+    static SWITCHER: RefCell<Option<SwitcherSession>> = const { RefCell::new(None) };
+}
 static SWITCHER_HWND: AtomicIsize = AtomicIsize::new(0);
 static SWITCHER_POINTER_INSIDE: AtomicBool = AtomicBool::new(false);
 static SWITCHER_SCALE_X100: AtomicU32 = AtomicU32::new(100);
@@ -108,38 +109,41 @@ pub fn is_cursor_inside_card_or_bridge(pt: POINT) -> bool {
     if !is_open() {
         return false;
     }
-    let Ok(guard) = SWITCHER.lock() else {
-        return false;
-    };
-    let Some(sess) = guard.as_ref() else {
-        return false;
-    };
-    let pad = (6.0 * sess.scale).round() as i32;
-    let in_card = pt.x >= sess.card_screen_rect.left - pad
-        && pt.x <= sess.card_screen_rect.right + pad
-        && pt.y >= sess.card_screen_rect.top - pad
-        && pt.y <= sess.card_screen_rect.bottom + pad;
-    let in_bridge = pt.x >= sess.bridge_screen_rect.left
-        && pt.x <= sess.bridge_screen_rect.right
-        && pt.y >= sess.bridge_screen_rect.top
-        && pt.y <= sess.bridge_screen_rect.bottom;
-    in_card || in_bridge
+    SWITCHER.with(|cell| {
+        let Ok(guard) = cell.try_borrow() else {
+            return false;
+        };
+        let Some(sess) = guard.as_ref() else {
+            return false;
+        };
+        let pad = (6.0 * sess.scale).round() as i32;
+        let in_card = pt.x >= sess.card_screen_rect.left - pad
+            && pt.x <= sess.card_screen_rect.right + pad
+            && pt.y >= sess.card_screen_rect.top - pad
+            && pt.y <= sess.card_screen_rect.bottom + pad;
+        let in_bridge = pt.x >= sess.bridge_screen_rect.left
+            && pt.x <= sess.bridge_screen_rect.right
+            && pt.y >= sess.bridge_screen_rect.top
+            && pt.y <= sess.bridge_screen_rect.bottom;
+        in_card || in_bridge
+    })
 }
 
 pub fn open_for_item_id() -> Option<String> {
     if !is_open() {
         return None;
     }
-    SWITCHER
-        .lock()
-        .ok()
-        .and_then(|g| g.as_ref().map(|s| s.item_id.clone()))
+    SWITCHER.with(|cell| {
+        cell.try_borrow()
+            .ok()
+            .and_then(|g| g.as_ref().map(|s| s.item_id.clone()))
+    })
 }
 
 pub fn close() {
     SWITCHER_HWND.store(0, Ordering::Release);
     SWITCHER_POINTER_INSIDE.store(false, Ordering::Release);
-    let sess = SWITCHER.lock().ok().and_then(|mut g| g.take());
+    let sess = SWITCHER.with(|cell| cell.try_borrow_mut().ok().and_then(|mut g| g.take()));
     drop(sess);
 }
 
@@ -148,7 +152,7 @@ pub fn compute_switcher_layout(
     windows: &[DockWindowEntry],
     text_renderer: &TextRenderer,
 ) -> SwitcherLayout {
-    let shown = windows.len().min(MAX_VISIBLE_ROWS).max(1);
+    let shown = windows.len().clamp(1, MAX_VISIBLE_ROWS);
     let badge_txt = if windows.len() == 1 {
         "1 window".to_string()
     } else {
@@ -242,66 +246,6 @@ pub fn hit_test_switcher(layout: &SwitcherLayout, lx: f32, ly: f32) -> Option<Sw
     None
 }
 
-fn query_monitor_rect(pt: POINT) -> RECT {
-    unsafe {
-        let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
-        if !hmon.is_invalid() {
-            let mut mi = MONITORINFO {
-                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-                ..Default::default()
-            };
-            if GetMonitorInfoW(hmon, &mut mi).as_bool() {
-                return mi.rcMonitor;
-            }
-        }
-    }
-    RECT {
-        left: 0,
-        top: 0,
-        right: 1920,
-        bottom: 1080,
-    }
-}
-
-fn draw_aa_segment(
-    buf: &mut PixelBuffer,
-    x0: f32,
-    y0: f32,
-    x1: f32,
-    y1: f32,
-    half_w: f32,
-    color: Color,
-) {
-    let s = buf.scale;
-    let x0 = x0 * s;
-    let y0 = y0 * s;
-    let x1 = x1 * s;
-    let y1 = y1 * s;
-    let half_w = half_w * s;
-    let pad = half_w + 1.5;
-    let min_x = (x0.min(x1) - pad).floor().max(0.0) as usize;
-    let max_x = (x0.max(x1) + pad).ceil().min(buf.width as f32) as usize;
-    let min_y = (y0.min(y1) - pad).floor().max(0.0) as usize;
-    let max_y = (y0.max(y1) + pad).ceil().min(buf.height as f32) as usize;
-    let vx = x1 - x0;
-    let vy = y1 - y0;
-    let len_sq = (vx * vx + vy * vy).max(1e-6);
-    for py in min_y..max_y {
-        let pyf = py as f32 + 0.5;
-        for px in min_x..max_x {
-            let pxf = px as f32 + 0.5;
-            let wx = pxf - x0;
-            let wy = pyf - y0;
-            let t = ((wx * vx + wy * vy) / len_sq).clamp(0.0, 1.0);
-            let dist = (wx - vx * t).hypot(wy - vy * t) - half_w;
-            if dist < 0.75 {
-                let cov = (0.75 - dist).clamp(0.0, 1.0);
-                buf.blend_pixel(px, py, color.r, color.g, color.b, color.a * cov);
-            }
-        }
-    }
-}
-
 fn render_switcher(sess: &mut SwitcherSession) {
     let has_gpu = sess.window.has_gpu_backdrop();
     let pad = SHADOW_PAD as f32;
@@ -310,40 +254,21 @@ fn render_switcher(sess: &mut SwitcherSession) {
     let s = sess.scale;
 
     sess.pixel_buffer.clear();
-    if has_gpu {
-        draw_floating_pill_liquid_glass_gpu_overlay(
-            &mut sess.pixel_buffer,
-            pad,
-            pad,
-            card_w,
-            card_h,
-            CARD_RADIUS,
-            1.0,
-            sess.theme_progress,
-        );
-    } else {
-        draw_soft_shadow(
-            &mut sess.pixel_buffer,
-            pad,
-            pad + 2.0,
-            card_w,
-            card_h,
-            CARD_RADIUS,
-            10.0,
-            0.30,
-        );
-        draw_floating_pill_liquid_glass_with_backdrop(
-            &mut sess.pixel_buffer,
-            pad,
-            pad,
-            card_w,
-            card_h,
-            CARD_RADIUS,
-            1.0,
-            sess.theme_progress,
-            &sess.backdrop,
-        );
-    }
+    draw_glass_pill(
+        &mut sess.pixel_buffer,
+        pad,
+        pad,
+        card_w,
+        card_h,
+        CARD_RADIUS,
+        1.0,
+        sess.theme_progress,
+        2.0,
+        10.0,
+        0.30,
+        has_gpu,
+        &sess.backdrop,
+    );
 
     let bg_bright = sess.bg_lum > 135.0;
     let is_light_theme = sess.theme_progress < 0.5;
@@ -696,17 +621,22 @@ pub fn open_or_update_with_assets(
     }
 
     if is_open() {
-        if let Ok(guard) = SWITCHER.lock() {
-            if let Some(sess) = guard.as_ref() {
-                if sess.item_id == item_id
-                    && sess.windows == windows
-                    && (sess.theme_progress - theme_progress).abs() < 0.02
-                    && (sess.anchor_cx - anchor_cx).abs() <= 4
-                    && (sess.anchor_bottom_y - anchor_bottom_y).abs() <= 4
-                {
-                    return true;
-                }
-            }
+        let same = SWITCHER.with(|cell| {
+            cell.try_borrow()
+                .ok()
+                .and_then(|guard| {
+                    guard.as_ref().map(|sess| {
+                        sess.item_id == item_id
+                            && sess.windows == windows
+                            && (sess.theme_progress - theme_progress).abs() < 0.02
+                            && (sess.anchor_cx - anchor_cx).abs() <= 4
+                            && (sess.anchor_bottom_y - anchor_bottom_y).abs() <= 4
+                    })
+                })
+                .unwrap_or(false)
+        });
+        if same {
+            return true;
         }
         close();
     }
@@ -745,7 +675,6 @@ pub fn open_or_update_with_assets(
         backdrop.capture_luminance_only(win_x, win_y);
     } else {
         backdrop.capture(win_x, win_y);
-        backdrop.apply_optical_blur((8.0 * s).round().max(1.0) as usize);
     }
     let pad = SHADOW_PAD as f32;
     let bg_lum = backdrop.get_region_luminance(pad, pad, layout.card_w, layout.card_h);
@@ -814,11 +743,16 @@ pub fn open_or_update_with_assets(
     SWITCHER_POINTER_INSIDE.store(false, Ordering::Release);
     SWITCHER_SCALE_X100.store((s * 100.0).round() as u32, Ordering::Release);
     SWITCHER_HWND.store(hwnd.0 as isize, Ordering::Release);
-    if let Ok(mut guard) = SWITCHER.lock() {
-        *guard = Some(sess);
-    } else {
+    let stored = SWITCHER.with(|cell| {
+        if let Ok(mut guard) = cell.try_borrow_mut() {
+            *guard = Some(sess);
+            true
+        } else {
+            false
+        }
+    });
+    if !stored {
         SWITCHER_HWND.store(0, Ordering::Release);
-        drop(sess);
         return false;
     }
 
@@ -875,21 +809,23 @@ unsafe extern "system" fn dock_switcher_window_proc(
             let raw_lx = ((lparam.0 & 0xFFFF) as i16) as f32;
             let raw_ly = (((lparam.0 >> 16) & 0xFFFF) as i16) as f32;
             let mut need_track = false;
-            if let Ok(mut guard) = SWITCHER.lock() {
-                if let Some(sess) = guard.as_mut() {
-                    if !sess.tracking_mouse {
-                        sess.tracking_mouse = true;
-                        need_track = true;
-                    }
-                    let lx = raw_lx / sess.scale;
-                    let ly = raw_ly / sess.scale;
-                    let next_hit = hit_test_switcher(&sess.layout, lx, ly);
-                    if sess.hovered != next_hit {
-                        sess.hovered = next_hit;
-                        render_switcher(sess);
+            SWITCHER.with(|cell| {
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    if let Some(sess) = guard.as_mut() {
+                        if !sess.tracking_mouse {
+                            sess.tracking_mouse = true;
+                            need_track = true;
+                        }
+                        let lx = raw_lx / sess.scale;
+                        let ly = raw_ly / sess.scale;
+                        let next_hit = hit_test_switcher(&sess.layout, lx, ly);
+                        if sess.hovered != next_hit {
+                            sess.hovered = next_hit;
+                            render_switcher(sess);
+                        }
                     }
                 }
-            }
+            });
             if need_track {
                 let mut tme = TRACKMOUSEEVENT {
                     cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
@@ -907,16 +843,18 @@ unsafe extern "system" fn dock_switcher_window_proc(
         WM_MOUSELEAVE => {
             SWITCHER_POINTER_INSIDE.store(false, Ordering::Release);
             let mut notify_island = 0isize;
-            if let Ok(mut guard) = SWITCHER.lock() {
-                if let Some(sess) = guard.as_mut() {
-                    sess.tracking_mouse = false;
-                    notify_island = sess.island_hwnd;
-                    if sess.hovered.is_some() {
-                        sess.hovered = None;
-                        render_switcher(sess);
+            SWITCHER.with(|cell| {
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    if let Some(sess) = guard.as_mut() {
+                        sess.tracking_mouse = false;
+                        notify_island = sess.island_hwnd;
+                        if sess.hovered.is_some() {
+                            sess.hovered = None;
+                            render_switcher(sess);
+                        }
                     }
                 }
-            }
+            });
             if notify_island != 0 {
                 unsafe {
                     let _ = PostMessageW(
@@ -934,33 +872,35 @@ unsafe extern "system" fn dock_switcher_window_proc(
             let raw_lx = ((lparam.0 & 0xFFFF) as i16) as f32;
             let raw_ly = (((lparam.0 >> 16) & 0xFFFF) as i16) as f32;
             let mut post: Option<(isize, u32, isize)> = None;
-            if let Ok(guard) = SWITCHER.lock() {
-                if let Some(sess) = guard.as_ref() {
-                    let lx = raw_lx / sess.scale;
-                    let ly = raw_ly / sess.scale;
-                    match hit_test_switcher(&sess.layout, lx, ly) {
-                        Some(SwitcherHit::Row(idx)) => {
-                            if let Some(w) = sess.windows.get(idx) {
-                                post = Some((
-                                    sess.island_hwnd,
-                                    WM_APP_DOCK_SWITCHER_ACTIVATE,
-                                    w.hwnd,
-                                ));
+            SWITCHER.with(|cell| {
+                if let Ok(guard) = cell.try_borrow() {
+                    if let Some(sess) = guard.as_ref() {
+                        let lx = raw_lx / sess.scale;
+                        let ly = raw_ly / sess.scale;
+                        match hit_test_switcher(&sess.layout, lx, ly) {
+                            Some(SwitcherHit::Row(idx)) => {
+                                if let Some(w) = sess.windows.get(idx) {
+                                    post = Some((
+                                        sess.island_hwnd,
+                                        WM_APP_DOCK_SWITCHER_ACTIVATE,
+                                        w.hwnd,
+                                    ));
+                                }
                             }
-                        }
-                        Some(SwitcherHit::Close(idx)) => {
-                            if let Some(w) = sess.windows.get(idx) {
-                                post = Some((
-                                    sess.island_hwnd,
-                                    WM_APP_DOCK_SWITCHER_CLOSE_WIN,
-                                    w.hwnd,
-                                ));
+                            Some(SwitcherHit::Close(idx)) => {
+                                if let Some(w) = sess.windows.get(idx) {
+                                    post = Some((
+                                        sess.island_hwnd,
+                                        WM_APP_DOCK_SWITCHER_CLOSE_WIN,
+                                        w.hwnd,
+                                    ));
+                                }
                             }
+                            None => {}
                         }
-                        None => {}
                     }
                 }
-            }
+            });
             if let Some((island_raw, app_msg, target_hwnd)) = post {
                 if island_raw != 0 {
                     unsafe {
@@ -1022,11 +962,7 @@ mod tests {
             Some(SwitcherHit::Row(0))
         );
         assert_eq!(
-            hit_test_switcher(
-                &lay,
-                pad + lay.rows[1].close_cx,
-                pad + lay.rows[1].close_cy
-            ),
+            hit_test_switcher(&lay, pad + lay.rows[1].close_cx, pad + lay.rows[1].close_cy),
             Some(SwitcherHit::Close(1))
         );
         assert_eq!(hit_test_switcher(&lay, pad + 60.0, pad + 6.0), None);

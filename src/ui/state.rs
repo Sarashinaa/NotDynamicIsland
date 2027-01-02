@@ -1,7 +1,6 @@
 //! UI State Management for the Dynamic Island
 //! State models for Resting, Closed, Music, Lyrics, Shelf, To-do, Calendar, Timer, Weather, AI, and Update views
 
-use std::time::Instant;
 use crate::physics::Spring;
 use crate::system::calendar::CalendarManager;
 use crate::system::media::MediaTrackInfo;
@@ -12,6 +11,7 @@ use crate::system::timer::FocusTimer;
 use crate::system::todo::TodoList;
 use crate::system::updater::UpdateCardState;
 use crate::system::weather::WeatherInfo;
+use std::time::Instant;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ExpandedPage {
@@ -26,8 +26,8 @@ pub enum ExpandedPage {
 }
 
 impl ExpandedPage {
-    pub fn to_index(&self) -> usize {
-        *self as usize
+    pub fn to_index(self) -> usize {
+        self as usize
     }
 
     pub fn from_index(idx: usize) -> Self {
@@ -70,11 +70,6 @@ impl ExpandedPage {
             Self::Assistant => Self::Timer,
         }
     }
-
-    #[allow(dead_code)]
-    pub fn index(&self) -> usize {
-        *self as usize
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -86,27 +81,58 @@ pub enum ClipboardKind {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum NotificationKind {
-    Charging { percent: u32 },
-    ChargerDisconnected { percent: u32 },
-    Brightness { level: u32 },
-    Headphones { name: String, battery: u32, connected: bool },
-    Volume { level: u32, muted: bool },
-    CapsLock { enabled: bool },
-    Banner { app_name: String, title: String, message: String },
-    ColorPicked { hex: String, rgb: String },
-    PrivacyAlert { is_camera: bool, app_name: String },
-    TimerCompleted { message: String },
-    ClipboardCopied { preview: String, item_count: usize, kind: ClipboardKind },
+    Charging {
+        percent: u32,
+    },
+    ChargerDisconnected {
+        percent: u32,
+    },
+    Brightness {
+        level: u32,
+    },
+    Headphones {
+        name: String,
+        battery: u32,
+        connected: bool,
+    },
+    Volume {
+        level: u32,
+        muted: bool,
+    },
+    CapsLock {
+        enabled: bool,
+    },
+    Banner {
+        app_name: String,
+        title: String,
+        message: String,
+    },
+    ColorPicked {
+        hex: String,
+        rgb: String,
+    },
+    PrivacyAlert {
+        is_camera: bool,
+        app_name: String,
+    },
+    TimerCompleted {
+        message: String,
+    },
+    ClipboardCopied {
+        preview: String,
+        item_count: usize,
+        kind: ClipboardKind,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum IslandMode {
-    Resting,                              // resting.png: robot eyes
-    Closed,                               // closed.png: battery + time + sound wave
-    Expanded(ExpandedPage),               // music.png / shelf.png / to-do.png
-    Lyrics,                               // lyrics.png: side-by-side player & synced lyrics
-    Notification(NotificationKind),       // charging.png / headphones.png / volume / capslock / banner
-    Update(UpdateCardState),              // in-island Liquid Glass updater card with live progress
+    Resting,                        // resting.png: robot eyes
+    Closed,                         // closed.png: battery + time + sound wave
+    Expanded(ExpandedPage),         // music.png / shelf.png / to-do.png
+    Lyrics,                         // lyrics.png: side-by-side player & synced lyrics
+    Notification(NotificationKind), // charging.png / headphones.png / volume / capslock / banner
+    Update(UpdateCardState),        // in-island Liquid Glass updater card with live progress
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -147,7 +173,6 @@ pub struct SubNotification {
 
 pub struct IslandState {
     pub mode: IslandMode,
-    pub previous_mode: IslandMode,
     pub shape: IslandShape,
     pub timeout_at: Option<Instant>,
     pub sub_notification: Option<SubNotification>,
@@ -173,7 +198,6 @@ pub struct IslandState {
     pub drag_media_volume: Option<f32>,
     pub caps_lock: bool,
     pub anim_time: f32,
-    pub media_progress_accum: f32,
     pub playback_anchor_pos: f64,
     pub playback_anchor_time: Instant,
     pub playback_rate: f64,
@@ -217,16 +241,17 @@ pub struct IslandState {
     pub theme_spring: Spring,
     pub dock_pos: Spring,
     pub is_pinned_open: bool,
-    #[allow(dead_code)]
-    pub recording_start_time: Option<Instant>,
 }
 
 impl IslandState {
-    pub fn new() -> Self {
-        let (bat, chg, saver) = query_battery_status();
-        let saved_theme = Self::load_saved_glass_theme();
-        let saved_shape = Self::load_saved_shape();
-        let saved_resting_lyrics = Self::load_saved_resting_lyrics();
+    fn from_defaults(
+        bat: u32,
+        chg: bool,
+        saver: bool,
+        saved_theme: GlassTheme,
+        saved_shape: IslandShape,
+        saved_resting_lyrics: bool,
+    ) -> Self {
         let initial_theme_val = match saved_theme {
             GlassTheme::DarkObsidian => 1.0,
             GlassTheme::FrostedLight => 0.0,
@@ -241,7 +266,6 @@ impl IslandState {
         let shelf_drag_out_spring = Spring::new(0.0, 360.0, 26.0, 1.0);
         Self {
             mode: IslandMode::Resting,
-            previous_mode: IslandMode::Resting,
             shape: saved_shape,
             timeout_at: None,
             sub_notification: None,
@@ -267,7 +291,6 @@ impl IslandState {
             drag_media_volume: None,
             caps_lock: false,
             anim_time: 0.0,
-            media_progress_accum: 0.0,
             playback_anchor_pos: 0.0,
             playback_anchor_time: Instant::now(),
             playback_rate: 1.0,
@@ -310,20 +333,37 @@ impl IslandState {
             glass_theme: saved_theme,
             theme_spring,
             is_pinned_open: false,
-            recording_start_time: None,
             active_call: ActiveCallInfo::default(),
         }
     }
 
+    pub fn new() -> Self {
+        let (bat, chg, saver) = query_battery_status();
+        Self::from_defaults(
+            bat,
+            chg,
+            saver,
+            Self::load_saved_glass_theme(),
+            Self::load_saved_shape(),
+            Self::load_saved_resting_lyrics(),
+        )
+    }
+
+    /// Constructs a deterministic state with zero disk/OS reads for unit tests.
+    #[cfg(test)]
+    pub fn new_for_test() -> Self {
+        Self::from_defaults(
+            80,
+            false,
+            false,
+            GlassTheme::DarkObsidian,
+            IslandShape::TopNotch,
+            true,
+        )
+    }
+
     fn get_theme_path() -> std::path::PathBuf {
-        let app_data = std::env::var("APPDATA").unwrap_or_default();
-        if !app_data.is_empty() {
-            let p = std::path::PathBuf::from(app_data).join("NotDynamicIsland");
-            let _ = std::fs::create_dir_all(&p);
-            p.join("glass_theme.txt")
-        } else {
-            std::path::PathBuf::from("glass_theme.txt")
-        }
+        crate::platform::paths::config_file("glass_theme.txt")
     }
 
     fn load_saved_glass_theme() -> GlassTheme {
@@ -354,14 +394,7 @@ impl IslandState {
     }
 
     fn get_shape_path() -> std::path::PathBuf {
-        let app_data = std::env::var("APPDATA").unwrap_or_default();
-        if !app_data.is_empty() {
-            let p = std::path::PathBuf::from(app_data).join("NotDynamicIsland");
-            let _ = std::fs::create_dir_all(&p);
-            p.join("island_shape.txt")
-        } else {
-            std::path::PathBuf::from("island_shape.txt")
-        }
+        crate::platform::paths::config_file("island_shape.txt")
     }
 
     fn load_saved_shape() -> IslandShape {
@@ -379,14 +412,7 @@ impl IslandState {
     }
 
     fn get_resting_lyrics_path() -> std::path::PathBuf {
-        let app_data = std::env::var("APPDATA").unwrap_or_default();
-        if !app_data.is_empty() {
-            let p = std::path::PathBuf::from(app_data).join("NotDynamicIsland");
-            let _ = std::fs::create_dir_all(&p);
-            p.join("resting_lyrics.txt")
-        } else {
-            std::path::PathBuf::from("resting_lyrics.txt")
-        }
+        crate::platform::paths::config_file("resting_lyrics.txt")
     }
 
     fn load_saved_resting_lyrics() -> bool {
@@ -399,7 +425,11 @@ impl IslandState {
         if !self.show_resting_lyrics {
             self.reset_resting_lyrics();
         }
-        let val = if self.show_resting_lyrics { "on" } else { "off" };
+        let val = if self.show_resting_lyrics {
+            "on"
+        } else {
+            "off"
+        };
         let _ = std::fs::write(Self::get_resting_lyrics_path(), val);
     }
 
@@ -419,7 +449,11 @@ impl IslandState {
             }
             self.active_call.is_active = true;
             self.active_call.is_video = is_video;
-            self.active_call.app_name = if app_name.is_empty() { "Call".to_string() } else { app_name };
+            self.active_call.app_name = if app_name.is_empty() {
+                "Call".to_string()
+            } else {
+                app_name
+            };
             if !self.media_info.is_playing
                 && (self.mode == IslandMode::Resting || self.mode == IslandMode::Closed)
             {
@@ -460,7 +494,6 @@ impl IslandState {
         let clamped = pos_secs.max(0.0);
         self.playback_anchor_pos = clamped;
         self.playback_anchor_time = Instant::now();
-        self.media_progress_accum = 0.0;
         self.negative_drift_streak = 0;
         self.media_info.position_f64 = clamped;
         self.media_info.position_secs = clamped.floor() as u32;
@@ -504,69 +537,19 @@ impl IslandState {
         self.navigate_page_clamped(forward);
     }
 
-    /// User requirement: Clamped navigation so gesture/scrollwheel stops at the ends ("mentok")
+    /// Clamped page navigation so scroll/gestures stop at the first and last pages.
     pub fn navigate_page_clamped(&mut self, forward: bool) {
         self.todo.cancel_input();
         self.calendar.cancel_input();
         self.cancel_weather_city_input();
-        let target = match self.active_page {
-            ExpandedPage::Music => {
-                if forward {
-                    ExpandedPage::Weather
-                } else {
-                    ExpandedPage::Music
-                }
-            }
-            ExpandedPage::Weather => {
-                if forward {
-                    ExpandedPage::Shelf
-                } else {
-                    ExpandedPage::Music
-                }
-            }
-            ExpandedPage::Shelf => {
-                if forward {
-                    ExpandedPage::Calendar
-                } else {
-                    ExpandedPage::Weather
-                }
-            }
-            ExpandedPage::Calendar => {
-                if forward {
-                    ExpandedPage::ToDo
-                } else {
-                    ExpandedPage::Shelf
-                }
-            }
-            ExpandedPage::ToDo => {
-                if forward {
-                    ExpandedPage::Tools
-                } else {
-                    ExpandedPage::Calendar
-                }
-            }
-            ExpandedPage::Tools => {
-                if forward {
-                    ExpandedPage::Timer
-                } else {
-                    ExpandedPage::ToDo
-                }
-            }
-            ExpandedPage::Timer => {
-                if forward {
-                    ExpandedPage::Assistant
-                } else {
-                    ExpandedPage::Tools
-                }
-            }
-            ExpandedPage::Assistant => {
-                if forward {
-                    ExpandedPage::Assistant // mentok kanan
-                } else {
-                    ExpandedPage::Timer
-                }
-            }
+        self.assistant.is_input_active = false;
+        let idx = self.active_page.to_index();
+        let next_idx = if forward {
+            (idx + 1).min(ExpandedPage::Assistant.to_index())
+        } else {
+            idx.saturating_sub(1)
         };
+        let target = ExpandedPage::from_index(next_idx);
         if target != self.active_page {
             self.select_page(target);
         }
@@ -576,6 +559,7 @@ impl IslandState {
         self.todo.cancel_input();
         self.calendar.cancel_input();
         self.cancel_weather_city_input();
+        self.assistant.is_input_active = false;
         self.active_page = page;
         self.mode = IslandMode::Expanded(page);
         self.dock_pos.set_target(page.to_index() as f32);
@@ -585,12 +569,14 @@ impl IslandState {
         match self.mode {
             IslandMode::Lyrics => {
                 self.mode = IslandMode::Expanded(ExpandedPage::Music);
-                self.dock_pos.set_target(ExpandedPage::Music.to_index() as f32);
+                self.dock_pos
+                    .set_target(ExpandedPage::Music.to_index() as f32);
             }
             _ => {
                 self.active_page = ExpandedPage::Music;
                 self.mode = IslandMode::Lyrics;
-                self.dock_pos.set_target(ExpandedPage::Music.to_index() as f32);
+                self.dock_pos
+                    .set_target(ExpandedPage::Music.to_index() as f32);
             }
         }
     }
@@ -619,18 +605,38 @@ impl IslandState {
     }
 
     pub fn show_banner(&mut self, app_name: String, title: String, message: String) {
-        self.show_notification(NotificationKind::Banner { app_name, title, message }, 4000);
+        self.show_notification(
+            NotificationKind::Banner {
+                app_name,
+                title,
+                message,
+            },
+            4000,
+        );
     }
 
     pub fn set_headphones(&mut self, name: String, battery: u32, connected: bool) {
-        self.show_notification(NotificationKind::Headphones { name, battery, connected }, 3400);
+        self.show_notification(
+            NotificationKind::Headphones {
+                name,
+                battery,
+                connected,
+            },
+            3400,
+        );
     }
 
     pub fn set_volume(&mut self, level: u32, muted: bool) {
         let clamped = level.min(100);
         self.volume_level = clamped as f32;
         self.is_muted = muted;
-        self.show_notification(NotificationKind::Volume { level: clamped, muted }, 2400);
+        self.show_notification(
+            NotificationKind::Volume {
+                level: clamped,
+                muted,
+            },
+            2400,
+        );
     }
 
     pub fn sync_volume_silent(&mut self, level: u32, muted: bool) -> bool {
@@ -650,7 +656,13 @@ impl IslandState {
 
     #[allow(dead_code)]
     pub fn show_privacy_alert(&mut self, is_camera: bool, app_name: String) {
-        self.show_notification(NotificationKind::PrivacyAlert { is_camera, app_name }, 3200);
+        self.show_notification(
+            NotificationKind::PrivacyAlert {
+                is_camera,
+                app_name,
+            },
+            3200,
+        );
     }
 
     #[allow(dead_code)]
@@ -663,7 +675,12 @@ impl IslandState {
         self.show_notification(NotificationKind::ColorPicked { hex, rgb }, 3500);
     }
 
-    pub fn show_clipboard_pulse(&mut self, preview: String, item_count: usize, kind: ClipboardKind) {
+    pub fn show_clipboard_pulse(
+        &mut self,
+        preview: String,
+        item_count: usize,
+        kind: ClipboardKind,
+    ) {
         self.show_notification(
             NotificationKind::ClipboardCopied {
                 preview,
@@ -691,9 +708,6 @@ impl IslandState {
             self.sub_notif_spring.snap_to(0.0);
             self.sub_notif_spring.set_target(1.0);
         } else {
-            if !matches!(self.mode, IslandMode::Notification(_)) {
-                self.previous_mode = self.mode.clone();
-            }
             self.mode = IslandMode::Notification(notif);
             self.timeout_at = Some(Instant::now() + std::time::Duration::from_millis(duration_ms));
         }
@@ -717,7 +731,10 @@ impl IslandState {
             }
             UpdateCardState::Downloading { percent, .. } => {
                 let t = (*percent as f32 / 100.0).clamp(0.0, 1.0);
-                if matches!(self.mode, IslandMode::Update(UpdateCardState::Downloading { .. })) {
+                if matches!(
+                    self.mode,
+                    IslandMode::Update(UpdateCardState::Downloading { .. })
+                ) {
                     self.update_progress_spring.set_target(t);
                 } else {
                     self.update_progress_spring.snap_to(t);
@@ -729,9 +746,6 @@ impl IslandState {
             UpdateCardState::Failed { .. } => {}
         }
 
-        if !matches!(self.mode, IslandMode::Update(_) | IslandMode::Notification(_)) {
-            self.previous_mode = self.mode.clone();
-        }
         self.mode = IslandMode::Update(card);
     }
 
@@ -767,7 +781,8 @@ impl IslandState {
         let has_media_now = info.has_media;
 
         let new_key = format!("{}\x1f{}", info.title, info.artist);
-        let track_changed = new_key != self.playback_clock_track_key || (!had_media && has_media_now);
+        let track_changed =
+            new_key != self.playback_clock_track_key || (!had_media && has_media_now);
         let reported_pos = if info.position_f64 > 0.0 {
             info.position_f64
         } else {
@@ -784,7 +799,6 @@ impl IslandState {
             self.playback_clock_track_key = new_key;
             self.playback_anchor_pos = reported_pos.max(0.0);
             self.playback_anchor_time = Instant::now();
-            self.media_progress_accum = 0.0;
             self.negative_drift_streak = 0;
             self.lyrics_manual_scroll = 0.0;
             self.lyrics_manual_until = None;
@@ -797,7 +811,6 @@ impl IslandState {
                 cur_est.max(0.0)
             };
             self.playback_anchor_time = Instant::now();
-            self.media_progress_accum = 0.0;
             self.negative_drift_streak = 0;
         } else if !was_playing {
             // Resumed from pause: accept authoritative player timestamp symmetrically on meaningful diff
@@ -808,7 +821,6 @@ impl IslandState {
                 cur_est.max(0.0)
             };
             self.playback_anchor_time = Instant::now();
-            self.media_progress_accum = 0.0;
             self.negative_drift_streak = 0;
         } else {
             // Continuously playing same track: ignore single-sample polling jitter while correcting
@@ -818,25 +830,21 @@ impl IslandState {
                 // Genuine user seek (forward jump or rewind >= ~2s)
                 self.playback_anchor_pos = reported_pos.max(0.0);
                 self.playback_anchor_time = Instant::now();
-                self.media_progress_accum = 0.0;
                 self.negative_drift_streak = 0;
             } else if drift > 0.45 {
                 // Gently catch up forward without skipping large chunks
                 self.playback_anchor_pos = (cur_est + drift * 0.4).max(0.0);
                 self.playback_anchor_time = Instant::now();
-                self.media_progress_accum = 0.0;
                 self.negative_drift_streak = 0;
             } else if drift <= -0.95 {
                 // Player timeline lags significantly behind our estimate -> pull back immediately
                 self.playback_anchor_pos = reported_pos.max(0.0);
                 self.playback_anchor_time = Instant::now();
-                self.media_progress_accum = 0.0;
                 self.negative_drift_streak = 0;
             } else if drift < -0.35 {
                 if self.negative_drift_streak >= 1 {
                     self.playback_anchor_pos = (cur_est + drift * 0.65).max(0.0);
                     self.playback_anchor_time = Instant::now();
-                    self.media_progress_accum = 0.0;
                     self.negative_drift_streak = 0;
                 } else {
                     self.negative_drift_streak = 1;
@@ -887,12 +895,46 @@ impl IslandState {
         }
 
         // Decay Shelf drop-accepted flash rim pulse smoothly after peaking
-        if self.shelf_drop_flash_spring.target > 0.5 && self.shelf_drop_flash_spring.current >= 0.85 {
+        if self.shelf_drop_flash_spring.target > 0.5 && self.shelf_drop_flash_spring.current >= 0.85
+        {
             self.shelf_drop_flash_spring.set_target(0.0);
             woke = true;
         }
 
-        // While user is actively typing, dragging slider, dragging files over/out of Shelf, or island is pinned open by hotkey, pause unhover collapse
+        // 0. Always check under-island sub-notification timeout even when typing or pinned open
+        if let Some(sub) = &mut self.sub_notification {
+            if now >= sub.timeout_at && !sub.is_dismissing {
+                sub.is_dismissing = true;
+                self.sub_notif_spring.set_target(0.0);
+                woke = true;
+            }
+        }
+        if let Some(sub) = &self.sub_notification {
+            if sub.is_dismissing
+                && self.sub_notif_spring.current <= 0.02
+                && self.sub_notif_spring.velocity.abs() < 0.05
+            {
+                self.sub_notification = None;
+                woke = true;
+            }
+        }
+
+        // 1. Check transient notification timeout
+        if let Some(deadline) = self.timeout_at {
+            if now >= deadline {
+                self.timeout_at = None;
+                if self.is_hovered {
+                    self.mode = IslandMode::Expanded(self.active_page);
+                } else if self.media_info.is_playing {
+                    self.mode = IslandMode::Closed;
+                } else {
+                    self.mode = IslandMode::Resting;
+                }
+                return true;
+            }
+        }
+
+        // Pause unhover collapse while user is actively typing, dragging, or pinned open
         if self.todo.is_input_active
             || self.calendar.is_input_active
             || self.weather_city_input_active
@@ -906,38 +948,7 @@ impl IslandState {
             return woke;
         }
 
-        // 0. Check under-island sub-notification timeout
-        if let Some(sub) = &mut self.sub_notification {
-            if now >= sub.timeout_at && !sub.is_dismissing {
-                sub.is_dismissing = true;
-                self.sub_notif_spring.set_target(0.0);
-                woke = true;
-            }
-        }
-        if let Some(sub) = &self.sub_notification {
-            if sub.is_dismissing && self.sub_notif_spring.current <= 0.02 && self.sub_notif_spring.velocity.abs() < 0.05 {
-                self.sub_notification = None;
-                woke = true;
-            }
-        }
-
-        // 1. Check transient notification timeout
-        if let Some(deadline) = self.timeout_at {
-            if now >= deadline {
-                self.timeout_at = None;
-                // Return to appropriate background state
-                if self.is_hovered {
-                    self.mode = IslandMode::Expanded(self.active_page);
-                } else if self.media_info.is_playing {
-                    self.mode = IslandMode::Closed;
-                } else {
-                    self.mode = IslandMode::Resting;
-                }
-                return true;
-            }
-        }
-
-        // 2. Check unhover collapse deadline (never auto-collapse in Video mode so user can watch without interruption!)
+        // 2. Check unhover collapse deadline
         if let Some(deadline) = self.unhover_deadline {
             if !self.is_hovered && now >= deadline {
                 self.unhover_deadline = None;
@@ -1000,7 +1011,12 @@ pub(crate) fn parse_resting_lyrics_pref(content: Option<&str>) -> bool {
 
 /// Computes target pill width for live resting lyrics with hysteresis so small line-length
 /// differences do not constantly resize the notch, while never truncating lines that can fit.
-pub fn compute_resting_lyric_width(current_w: f32, text_w: f32, max_pill_w: f32, can_shrink: bool) -> f32 {
+pub fn compute_resting_lyric_width(
+    current_w: f32,
+    text_w: f32,
+    max_pill_w: f32,
+    can_shrink: bool,
+) -> f32 {
     let base_w = 256.0_f32;
     let clamped_max = max_pill_w.max(base_w);
     // Inner text budget in layout.rs is (pill_w - 76px); reserve 88px (12px breathing pad) when growing.
@@ -1009,9 +1025,10 @@ pub fn compute_resting_lyric_width(current_w: f32, text_w: f32, max_pill_w: f32,
 
     // Never truncate a line that can fit by growing: expand immediately whenever text_w exceeds
     // the comfortable inner text budget (cur - 78.0), while keeping shrink hysteresis calm.
-    if (text_w > cur - 78.0 && desired > cur) || desired > cur + 14.0 {
-        desired
-    } else if can_shrink && (cur - desired) > 44.0 {
+    if (text_w > cur - 78.0 && desired > cur)
+        || desired > cur + 14.0
+        || (can_shrink && (cur - desired) > 44.0)
+    {
         desired
     } else {
         cur
@@ -1027,16 +1044,31 @@ mod tests {
         assert_eq!(parse_saved_shape(None), IslandShape::FloatingPill);
         assert_eq!(parse_saved_shape(Some("")), IslandShape::FloatingPill);
         assert_eq!(parse_saved_shape(Some("pill")), IslandShape::FloatingPill);
-        assert_eq!(parse_saved_shape(Some("floating")), IslandShape::FloatingPill);
+        assert_eq!(
+            parse_saved_shape(Some("floating")),
+            IslandShape::FloatingPill
+        );
         assert_eq!(parse_saved_shape(Some("notch")), IslandShape::TopNotch);
         assert_eq!(parse_saved_shape(Some("TOP")), IslandShape::TopNotch);
 
         assert_eq!(parse_saved_glass_theme(None), GlassTheme::FrostedLight);
         assert_eq!(parse_saved_glass_theme(Some("")), GlassTheme::FrostedLight);
-        assert_eq!(parse_saved_glass_theme(Some("frosted")), GlassTheme::FrostedLight);
-        assert_eq!(parse_saved_glass_theme(Some("light")), GlassTheme::FrostedLight);
-        assert_eq!(parse_saved_glass_theme(Some("dark")), GlassTheme::DarkObsidian);
-        assert_eq!(parse_saved_glass_theme(Some("Obsidian")), GlassTheme::DarkObsidian);
+        assert_eq!(
+            parse_saved_glass_theme(Some("frosted")),
+            GlassTheme::FrostedLight
+        );
+        assert_eq!(
+            parse_saved_glass_theme(Some("light")),
+            GlassTheme::FrostedLight
+        );
+        assert_eq!(
+            parse_saved_glass_theme(Some("dark")),
+            GlassTheme::DarkObsidian
+        );
+        assert_eq!(
+            parse_saved_glass_theme(Some("Obsidian")),
+            GlassTheme::DarkObsidian
+        );
 
         assert!(parse_resting_lyrics_pref(None));
         assert!(parse_resting_lyrics_pref(Some("on")));
@@ -1046,7 +1078,10 @@ mod tests {
     #[test]
     fn test_resting_lyric_width_hysteresis() {
         // Line fitting comfortably inside 256px (inner budget 180px) stays at 256px (no jitter)
-        assert_eq!(compute_resting_lyric_width(256.0, 172.0, 580.0, true), 256.0);
+        assert_eq!(
+            compute_resting_lyric_width(256.0, 172.0, 580.0, true),
+            256.0
+        );
         // Line slightly overflowing inner budget (184px vs 180px) grows immediately instead of truncating
         let slightly_wide = compute_resting_lyric_width(256.0, 184.0, 580.0, true);
         assert!((slightly_wide - 272.0).abs() < 0.01);
@@ -1227,7 +1262,13 @@ mod tests {
         assert_eq!(s.update_progress_spring.current, 0.0);
 
         // Incoming notification must float as sub-pill without replacing the Update Card
-        s.show_notification(NotificationKind::Volume { level: 60, muted: false }, 2000);
+        s.show_notification(
+            NotificationKind::Volume {
+                level: 60,
+                muted: false,
+            },
+            2000,
+        );
         assert!(matches!(
             s.mode,
             IslandMode::Update(UpdateCardState::Available { .. })

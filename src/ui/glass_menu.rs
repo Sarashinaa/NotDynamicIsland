@@ -2,36 +2,34 @@
 //! Non-blocking DirectComposition HostBackdropBlur popup menus with nested submenus,
 //! ITU-R BT.601 background-adaptive contrast, keyboard navigation, and 0% idle overhead.
 
+use std::cell::RefCell;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
-use std::sync::{Arc, Mutex};
 
-use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
-};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT,
+    TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT,
     VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    DefWindowProcW, GetClientRect, LoadCursorW, PostMessageW, SetCursor, HTCLIENT, HTTRANSPARENT,
-    IDC_ARROW, WM_ACTIVATE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONUP,
-    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR,
+    DefWindowProcW, GetClientRect, HTCLIENT, HTTRANSPARENT, IDC_ARROW, LoadCursorW, PostMessageW,
+    SetCursor, WM_ACTIVATE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE,
+    WM_MOUSEMOVE, WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR,
 };
+use windows::core::w;
 
 use crate::render::{
-    draw_circle, draw_floating_pill_liquid_glass_gpu_overlay,
-    draw_floating_pill_liquid_glass_with_backdrop, draw_rounded_rect, draw_rounded_rect_stroke,
-    draw_soft_shadow, BackdropBlur, Color, PixelBuffer, TextRenderer,
+    BackdropBlur, Color, PixelBuffer, TextRenderer, draw_circle, draw_rounded_rect,
+    draw_rounded_rect_stroke,
 };
-use crate::system::display::get_scale_for_point;
 use crate::system::display::UiScalePref;
+use crate::system::display::get_scale_for_point;
 use crate::system::dock::DockItem;
+use crate::ui::glass_surface::{draw_glass_pill, query_monitor_rect};
 use crate::window::{BackdropClipShape, GpuSharedContext, GpuWindowMode, Win32LayeredWindow};
 
-pub const WM_APP_GLASS_MENU_COMMAND: u32 = 0x8026;
-pub const WM_APP_GLASS_MENU_DISMISS: u32 = 0x8027;
+pub const WM_APP_GLASS_MENU_COMMAND: u32 = crate::platform::messages::WM_APP_GLASS_MENU_COMMAND;
+pub const WM_APP_GLASS_MENU_DISMISS: u32 = crate::platform::messages::WM_APP_GLASS_MENU_DISMISS;
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const MA_NOACTIVATE: isize = 3;
@@ -47,6 +45,7 @@ const MAX_CARD_W: f32 = 310.0;
 const MONITOR_MARGIN: i32 = 8;
 
 #[derive(Clone, Debug)]
+#[allow(clippy::large_enum_variant)]
 pub enum GlassMenuOrigin {
     Island,
     Dock { clicked_item: Option<DockItem> },
@@ -112,7 +111,9 @@ struct GlassMenuSession {
     command_dispatched: bool,
 }
 
-static GLASS_MENU: Mutex<Option<GlassMenuSession>> = Mutex::new(None);
+thread_local! {
+    static GLASS_MENU: RefCell<Option<GlassMenuSession>> = const { RefCell::new(None) };
+}
 static GLASS_MENU_OPENING: AtomicBool = AtomicBool::new(false);
 static GLASS_MENU_ROOT_HWND: AtomicIsize = AtomicIsize::new(0);
 static GLASS_MENU_SUB_HWND: AtomicIsize = AtomicIsize::new(0);
@@ -130,7 +131,7 @@ pub fn close_active_menu() {
     GLASS_MENU_ROOT_HWND.store(0, Ordering::Release);
     GLASS_MENU_SUB_HWND.store(0, Ordering::Release);
     GLASS_MENU_ISLAND_HWND.store(0, Ordering::Release);
-    let session = GLASS_MENU.lock().ok().and_then(|mut g| g.take());
+    let session = GLASS_MENU.with(|cell| cell.try_borrow_mut().ok().and_then(|mut g| g.take()));
     drop(session);
 }
 
@@ -138,7 +139,7 @@ pub fn take_origin_and_close() -> Option<GlassMenuOrigin> {
     GLASS_MENU_ROOT_HWND.store(0, Ordering::Release);
     GLASS_MENU_SUB_HWND.store(0, Ordering::Release);
     GLASS_MENU_ISLAND_HWND.store(0, Ordering::Release);
-    let session = GLASS_MENU.lock().ok().and_then(|mut g| g.take());
+    let session = GLASS_MENU.with(|cell| cell.try_borrow_mut().ok().and_then(|mut g| g.take()));
     session.map(|s| s.origin)
 }
 
@@ -269,27 +270,6 @@ pub fn place_submenu(
     (x, y)
 }
 
-fn query_monitor_rect(pt: POINT) -> RECT {
-    unsafe {
-        let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
-        if !hmon.is_invalid() {
-            let mut mi = MONITORINFO {
-                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-                ..Default::default()
-            };
-            if GetMonitorInfoW(hmon, &mut mi).as_bool() {
-                return mi.rcMonitor;
-            }
-        }
-    }
-    RECT {
-        left: 0,
-        top: 0,
-        right: 1920,
-        bottom: 1080,
-    }
-}
-
 /// Renders an analytical anti-aliased 2-segment polyline (`p0 -> p1 -> p2`) with zero corner double-blend.
 fn draw_aa_polyline_2(
     buf: &mut PixelBuffer,
@@ -355,40 +335,21 @@ fn render_panel(
 
     panel.pixel_buffer.clear();
 
-    if has_gpu {
-        draw_floating_pill_liquid_glass_gpu_overlay(
-            &mut panel.pixel_buffer,
-            pad,
-            pad,
-            card_w,
-            card_h,
-            CARD_RADIUS,
-            1.0,
-            theme_progress,
-        );
-    } else {
-        draw_soft_shadow(
-            &mut panel.pixel_buffer,
-            pad,
-            pad + 2.0,
-            card_w,
-            card_h,
-            CARD_RADIUS,
-            8.0,
-            0.30,
-        );
-        draw_floating_pill_liquid_glass_with_backdrop(
-            &mut panel.pixel_buffer,
-            pad,
-            pad,
-            card_w,
-            card_h,
-            CARD_RADIUS,
-            1.0,
-            theme_progress,
-            &panel.backdrop,
-        );
-    }
+    draw_glass_pill(
+        &mut panel.pixel_buffer,
+        pad,
+        pad,
+        card_w,
+        card_h,
+        CARD_RADIUS,
+        1.0,
+        theme_progress,
+        2.0,
+        8.0,
+        0.30,
+        has_gpu,
+        &panel.backdrop,
+    );
 
     let bg_bright = panel.bg_lum > 135.0;
     let is_light_theme = theme_progress < 0.5;
@@ -577,13 +538,9 @@ fn render_panel(
             pad_phys + (card_w * s).round() as i32,
             pad_phys + (card_h * s).round() as i32,
         ));
-        panel.window.update_gpu_backdrop_shapes_with_rgn(
-            clip,
-            None,
-            clip,
-            false,
-            Some(card_rgn),
-        );
+        panel
+            .window
+            .update_gpu_backdrop_shapes_with_rgn(clip, None, clip, false, Some(card_rgn));
     }
     panel
         .window
@@ -620,7 +577,6 @@ fn create_menu_panel(
         backdrop.capture_luminance_only(win_x, win_y);
     } else {
         backdrop.capture(win_x, win_y);
-        backdrop.apply_optical_blur((8.0 * s).round().max(1.0) as usize);
     }
     let pad = MENU_SHADOW_PAD as f32;
     let bg_lum = backdrop.get_region_luminance(pad, pad, layout.card_w, layout.card_h);
@@ -742,46 +698,51 @@ pub fn open_context_menu_with_pref(
     GLASS_MENU_SUB_HWND.store(0, Ordering::Release);
     GLASS_MENU_ROOT_SCALE_X100.store((s * 100.0).round() as u32, Ordering::Release);
 
-    if let Ok(mut guard) = GLASS_MENU.lock() {
-        *guard = Some(GlassMenuSession {
-            origin,
-            theme_progress,
-            scale_pref,
-            shared_gpu,
-            text_renderer,
-            root,
-            sub: None,
-            command_dispatched: false,
-        });
-    } else {
+    let stored = GLASS_MENU.with(|cell| {
+        if let Ok(mut guard) = cell.try_borrow_mut() {
+            *guard = Some(GlassMenuSession {
+                origin,
+                theme_progress,
+                scale_pref,
+                shared_gpu,
+                text_renderer,
+                root,
+                sub: None,
+                command_dispatched: false,
+            });
+            true
+        } else {
+            false
+        }
+    });
+    if !stored {
         GLASS_MENU_ROOT_HWND.store(0, Ordering::Release);
         GLASS_MENU_ISLAND_HWND.store(0, Ordering::Release);
         GLASS_MENU_OPENING.store(false, Ordering::Release);
-        drop(root);
         return false;
     }
 
-    // Activate strictly outside locks so WM_ACTIVATE / WM_SETFOCUS never re-enter GLASS_MENU
-    crate::window::show_hwnd_popup(root_hwnd, root_win_x, root_win_y, root_win_w, root_win_h, true);
+    // Activate strictly outside borrows so WM_ACTIVATE / WM_SETFOCUS never re-enter GLASS_MENU
+    crate::window::show_hwnd_popup(
+        root_hwnd, root_win_x, root_win_y, root_win_w, root_win_h, true,
+    );
     GLASS_MENU_OPENING.store(false, Ordering::Release);
     true
 }
 
 fn open_or_switch_submenu(parent_row_idx: usize) {
-    let prep = if let Ok(guard) = GLASS_MENU.lock() {
-        let Some(sess) = guard.as_ref() else {
-            return;
+    let prep = GLASS_MENU.with(|cell| {
+        let Ok(guard) = cell.try_borrow() else {
+            return None;
         };
+        let sess = guard.as_ref()?;
         if sess.sub.as_ref().map(|(idx, _)| *idx) == Some(parent_row_idx) {
-            return;
+            return None;
         }
-        let Some(GlassMenuItem::Submenu { items, .. }) = sess.root.items.get(parent_row_idx)
-        else {
-            return;
+        let Some(GlassMenuItem::Submenu { items, .. }) = sess.root.items.get(parent_row_idx) else {
+            return None;
         };
-        let Some(row_rect) = sess.root.layout.rows.get(parent_row_idx) else {
-            return;
-        };
+        let row_rect = sess.root.layout.rows.get(parent_row_idx)?;
         let sub_items = items.clone();
         let sub_layout = compute_panel_layout(&sub_items, &sess.text_renderer);
         let root_s = sess.root.scale;
@@ -810,9 +771,7 @@ fn open_or_switch_submenu(parent_row_idx: usize) {
             sess.shared_gpu.clone(),
             Arc::clone(&sess.text_renderer),
         ))
-    } else {
-        None
-    };
+    });
 
     let Some((sub_items, sub_layout, sub_s, sub_x, sub_y, theme_progress, shared_gpu, tr)) = prep
     else {
@@ -839,35 +798,36 @@ fn open_or_switch_submenu(parent_row_idx: usize) {
     let sub_win_y = new_sub.window.win_y;
     let sub_win_w = new_sub.window.width as i32;
     let sub_win_h = new_sub.window.height as i32;
-    let old_sub = if let Ok(mut guard) = GLASS_MENU.lock() {
+    let (installed, old_sub) = GLASS_MENU.with(|cell| {
+        let Ok(mut guard) = cell.try_borrow_mut() else {
+            return (false, Some(new_sub));
+        };
         let Some(sess) = guard.as_mut() else {
             GLASS_MENU_SUB_HWND.store(0, Ordering::Release);
-            drop(guard);
-            drop(new_sub);
-            return;
+            return (false, Some(new_sub));
         };
         if sess.root.hovered_index != Some(parent_row_idx) {
             // Cursor moved away while submenu was preparing
-            drop(guard);
-            drop(new_sub);
-            return;
+            return (false, Some(new_sub));
         }
         GLASS_MENU_SUB_HWND.store(new_sub_raw, Ordering::Release);
         GLASS_MENU_SUB_SCALE_X100.store((sub_s * 100.0).round() as u32, Ordering::Release);
-        let old = sess.sub.replace((parent_row_idx, new_sub));
+        let old = sess.sub.replace((parent_row_idx, new_sub)).map(|(_, p)| p);
         render_panel(
             &mut sess.root,
             sess.theme_progress,
             &sess.text_renderer,
             Some(parent_row_idx),
         );
-        old
-    } else {
-        drop(new_sub);
-        return;
-    };
+        (true, old)
+    });
 
-    // Show new submenu (no-activate so root remains active) and drop old submenu strictly outside locks
+    if !installed {
+        drop(old_sub);
+        return;
+    }
+
+    // Show new submenu (no-activate so root remains active) and drop old submenu strictly outside borrows
     if GLASS_MENU_SUB_HWND.load(Ordering::Acquire) == new_sub_raw {
         crate::window::show_hwnd_popup(
             new_sub_hwnd,
@@ -883,19 +843,25 @@ fn open_or_switch_submenu(parent_row_idx: usize) {
 
 fn close_submenu() {
     GLASS_MENU_SUB_HWND.store(0, Ordering::Release);
-    let old_sub = if let Ok(mut guard) = GLASS_MENU.lock() {
+    let old_sub = GLASS_MENU.with(|cell| {
+        let Ok(mut guard) = cell.try_borrow_mut() else {
+            return None;
+        };
         if let Some(sess) = guard.as_mut() {
             let old = sess.sub.take();
             if old.is_some() {
-                render_panel(&mut sess.root, sess.theme_progress, &sess.text_renderer, None);
+                render_panel(
+                    &mut sess.root,
+                    sess.theme_progress,
+                    &sess.text_renderer,
+                    None,
+                );
             }
             old
         } else {
             None
         }
-    } else {
-        None
-    };
+    });
     drop(old_sub);
 }
 
@@ -1015,7 +981,7 @@ unsafe extern "system" fn glass_menu_window_proc(
         WM_ACTIVATE => {
             let active_state = (wparam.0 & 0xFFFF) as u32;
             if active_state == 0 && is_root && !GLASS_MENU_OPENING.load(Ordering::Acquire) {
-                let next_raw = lparam.0 as isize;
+                let next_raw = lparam.0;
                 if next_raw == 0 || (next_raw != sub_raw && next_raw != root_raw) {
                     post_dismiss_to_island();
                 }
@@ -1030,56 +996,56 @@ unsafe extern "system" fn glass_menu_window_proc(
             let mut open_sub_row: Option<usize> = None;
             let mut close_sub_now = false;
 
-            if let Ok(mut guard) = GLASS_MENU.lock() {
-                if let Some(sess) = guard.as_mut() {
-                    let theme_progress = sess.theme_progress;
-                    let tr = Arc::clone(&sess.text_renderer);
-                    if is_root {
-                        let lx = raw_lx / sess.root.scale;
-                        let ly = raw_ly / sess.root.scale;
-                        if !sess.root.tracking_mouse {
-                            sess.root.tracking_mouse = true;
-                            need_track = true;
-                        }
-                        let new_hover = hit_test_row(&sess.root.layout, lx, ly);
-                        if sess.root.hovered_index != new_hover {
-                            sess.root.hovered_index = new_hover;
-                            match new_hover.and_then(|idx| sess.root.items.get(idx)) {
-                                Some(GlassMenuItem::Submenu { .. }) => {
-                                    open_sub_row = new_hover;
-                                }
-                                Some(GlassMenuItem::Action { .. }) => {
-                                    if sess.sub.is_some() {
-                                        close_sub_now = true;
-                                    }
-                                }
-                                _ => {}
-                            }
-                            let parent_row = if close_sub_now {
-                                None
-                            } else {
-                                sess.sub.as_ref().map(|(i, _)| *i).or(open_sub_row)
-                            };
-                            render_panel(&mut sess.root, theme_progress, &tr, parent_row);
-                        }
-                    } else if is_sub {
-                        if let Some((parent_row, ref mut sub_panel)) = sess.sub {
-                            let lx = raw_lx / sub_panel.scale;
-                            let ly = raw_ly / sub_panel.scale;
-                            if !sub_panel.tracking_mouse {
-                                sub_panel.tracking_mouse = true;
+            GLASS_MENU.with(|cell| {
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    if let Some(sess) = guard.as_mut() {
+                        let theme_progress = sess.theme_progress;
+                        let tr = Arc::clone(&sess.text_renderer);
+                        if is_root {
+                            let lx = raw_lx / sess.root.scale;
+                            let ly = raw_ly / sess.root.scale;
+                            if !sess.root.tracking_mouse {
+                                sess.root.tracking_mouse = true;
                                 need_track = true;
                             }
-                            let new_hover = hit_test_row(&sub_panel.layout, lx, ly);
-                            if sub_panel.hovered_index != new_hover {
-                                sub_panel.hovered_index = new_hover;
-                                render_panel(sub_panel, theme_progress, &tr, None);
-                                let _ = parent_row;
+                            let new_hover = hit_test_row(&sess.root.layout, lx, ly);
+                            if sess.root.hovered_index != new_hover {
+                                sess.root.hovered_index = new_hover;
+                                match new_hover.and_then(|idx| sess.root.items.get(idx)) {
+                                    Some(GlassMenuItem::Submenu { .. }) => {
+                                        open_sub_row = new_hover;
+                                    }
+                                    Some(GlassMenuItem::Action { .. }) if sess.sub.is_some() => {
+                                        close_sub_now = true;
+                                    }
+                                    _ => {}
+                                }
+                                let parent_row = if close_sub_now {
+                                    None
+                                } else {
+                                    sess.sub.as_ref().map(|(i, _)| *i).or(open_sub_row)
+                                };
+                                render_panel(&mut sess.root, theme_progress, &tr, parent_row);
+                            }
+                        } else if is_sub {
+                            if let Some((parent_row, ref mut sub_panel)) = sess.sub {
+                                let lx = raw_lx / sub_panel.scale;
+                                let ly = raw_ly / sub_panel.scale;
+                                if !sub_panel.tracking_mouse {
+                                    sub_panel.tracking_mouse = true;
+                                    need_track = true;
+                                }
+                                let new_hover = hit_test_row(&sub_panel.layout, lx, ly);
+                                if sub_panel.hovered_index != new_hover {
+                                    sub_panel.hovered_index = new_hover;
+                                    render_panel(sub_panel, theme_progress, &tr, None);
+                                    let _ = parent_row;
+                                }
                             }
                         }
                     }
                 }
-            }
+            });
 
             if need_track {
                 let mut tme = TRACKMOUSEEVENT {
@@ -1101,28 +1067,30 @@ unsafe extern "system" fn glass_menu_window_proc(
         }
 
         WM_MOUSELEAVE => {
-            if let Ok(mut guard) = GLASS_MENU.lock() {
-                if let Some(sess) = guard.as_mut() {
-                    let theme_progress = sess.theme_progress;
-                    let tr = Arc::clone(&sess.text_renderer);
-                    if is_root {
-                        sess.root.tracking_mouse = false;
-                        // Preserve root highlight while submenu is open so moving cursor into submenu works seamlessly
-                        if sess.sub.is_none() && sess.root.hovered_index.is_some() {
-                            sess.root.hovered_index = None;
-                            render_panel(&mut sess.root, theme_progress, &tr, None);
-                        }
-                    } else if is_sub {
-                        if let Some((_, ref mut sub_panel)) = sess.sub {
-                            sub_panel.tracking_mouse = false;
-                            if sub_panel.hovered_index.is_some() {
-                                sub_panel.hovered_index = None;
-                                render_panel(sub_panel, theme_progress, &tr, None);
+            GLASS_MENU.with(|cell| {
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    if let Some(sess) = guard.as_mut() {
+                        let theme_progress = sess.theme_progress;
+                        let tr = Arc::clone(&sess.text_renderer);
+                        if is_root {
+                            sess.root.tracking_mouse = false;
+                            // Preserve root highlight while submenu is open so moving cursor into submenu works seamlessly
+                            if sess.sub.is_none() && sess.root.hovered_index.is_some() {
+                                sess.root.hovered_index = None;
+                                render_panel(&mut sess.root, theme_progress, &tr, None);
+                            }
+                        } else if is_sub {
+                            if let Some((_, ref mut sub_panel)) = sess.sub {
+                                sub_panel.tracking_mouse = false;
+                                if sub_panel.hovered_index.is_some() {
+                                    sub_panel.hovered_index = None;
+                                    render_panel(sub_panel, theme_progress, &tr, None);
+                                }
                             }
                         }
                     }
                 }
-            }
+            });
             LRESULT(0)
         }
 
@@ -1132,36 +1100,38 @@ unsafe extern "system" fn glass_menu_window_proc(
             let mut cmd_to_post: Option<u32> = None;
             let mut sub_row_to_open: Option<usize> = None;
 
-            if let Ok(mut guard) = GLASS_MENU.lock() {
-                if let Some(sess) = guard.as_mut() {
-                    if !sess.command_dispatched {
-                        let panel_opt = if is_sub {
-                            sess.sub.as_mut().map(|(_, p)| p)
-                        } else if is_root {
-                            Some(&mut sess.root)
-                        } else {
-                            None
-                        };
-                        if let Some(panel) = panel_opt {
-                            let lx = raw_lx / panel.scale;
-                            let ly = raw_ly / panel.scale;
-                            if let Some(idx) = hit_test_row(&panel.layout, lx, ly) {
-                                match panel.items.get(idx) {
-                                    Some(GlassMenuItem::Action { id, .. }) => {
-                                        sess.command_dispatched = true;
-                                        cmd_to_post = Some(*id);
+            GLASS_MENU.with(|cell| {
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    if let Some(sess) = guard.as_mut() {
+                        if !sess.command_dispatched {
+                            let panel_opt = if is_sub {
+                                sess.sub.as_mut().map(|(_, p)| p)
+                            } else if is_root {
+                                Some(&mut sess.root)
+                            } else {
+                                None
+                            };
+                            if let Some(panel) = panel_opt {
+                                let lx = raw_lx / panel.scale;
+                                let ly = raw_ly / panel.scale;
+                                if let Some(idx) = hit_test_row(&panel.layout, lx, ly) {
+                                    match panel.items.get(idx) {
+                                        Some(GlassMenuItem::Action { id, .. }) => {
+                                            sess.command_dispatched = true;
+                                            cmd_to_post = Some(*id);
+                                        }
+                                        Some(GlassMenuItem::Submenu { .. }) if is_root => {
+                                            panel.hovered_index = Some(idx);
+                                            sub_row_to_open = Some(idx);
+                                        }
+                                        _ => {}
                                     }
-                                    Some(GlassMenuItem::Submenu { .. }) if is_root => {
-                                        panel.hovered_index = Some(idx);
-                                        sub_row_to_open = Some(idx);
-                                    }
-                                    _ => {}
                                 }
                             }
                         }
                     }
                 }
-            }
+            });
 
             if let Some(id) = cmd_to_post {
                 post_command_to_island(id);
@@ -1183,69 +1153,77 @@ unsafe extern "system" fn glass_menu_window_proc(
             let mut close_sub_now = false;
             let mut select_first_sub = false;
 
-            if let Ok(mut guard) = GLASS_MENU.lock() {
-                if let Some(sess) = guard.as_mut() {
-                    let theme_progress = sess.theme_progress;
-                    let tr = Arc::clone(&sess.text_renderer);
-                    if vk == VK_DOWN.0 || vk == VK_UP.0 {
-                        let delta = if vk == VK_DOWN.0 { 1 } else { -1 };
-                        if let Some((_, ref mut sub_panel)) = sess.sub {
-                            let next =
-                                step_menu_focus(&sub_panel.items, sub_panel.hovered_index, delta);
-                            if sub_panel.hovered_index != next {
-                                sub_panel.hovered_index = next;
-                                render_panel(sub_panel, theme_progress, &tr, None);
-                            }
-                        } else {
-                            let next =
-                                step_menu_focus(&sess.root.items, sess.root.hovered_index, delta);
-                            if sess.root.hovered_index != next {
-                                sess.root.hovered_index = next;
-                                render_panel(&mut sess.root, theme_progress, &tr, None);
-                            }
-                        }
-                    } else if vk == VK_RIGHT.0 {
-                        if sess.sub.is_none() {
-                            if let Some(idx) = sess.root.hovered_index {
-                                if matches!(
-                                    sess.root.items.get(idx),
-                                    Some(GlassMenuItem::Submenu { .. })
-                                ) {
-                                    open_sub_row = Some(idx);
-                                    select_first_sub = true;
+            GLASS_MENU.with(|cell| {
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    if let Some(sess) = guard.as_mut() {
+                        let theme_progress = sess.theme_progress;
+                        let tr = Arc::clone(&sess.text_renderer);
+                        if vk == VK_DOWN.0 || vk == VK_UP.0 {
+                            let delta = if vk == VK_DOWN.0 { 1 } else { -1 };
+                            if let Some((_, ref mut sub_panel)) = sess.sub {
+                                let next = step_menu_focus(
+                                    &sub_panel.items,
+                                    sub_panel.hovered_index,
+                                    delta,
+                                );
+                                if sub_panel.hovered_index != next {
+                                    sub_panel.hovered_index = next;
+                                    render_panel(sub_panel, theme_progress, &tr, None);
+                                }
+                            } else {
+                                let next = step_menu_focus(
+                                    &sess.root.items,
+                                    sess.root.hovered_index,
+                                    delta,
+                                );
+                                if sess.root.hovered_index != next {
+                                    sess.root.hovered_index = next;
+                                    render_panel(&mut sess.root, theme_progress, &tr, None);
                                 }
                             }
-                        }
-                    } else if vk == VK_LEFT.0 {
-                        if sess.sub.is_some() {
-                            close_sub_now = true;
-                        }
-                    } else if vk == VK_RETURN.0 && !sess.command_dispatched {
-                        if let Some((_, ref sub_panel)) = sess.sub {
-                            if let Some(idx) = sub_panel.hovered_index {
-                                if let Some(GlassMenuItem::Action { id, .. }) =
-                                    sub_panel.items.get(idx)
-                                {
-                                    sess.command_dispatched = true;
-                                    cmd_to_post = Some(*id);
+                        } else if vk == VK_RIGHT.0 {
+                            if sess.sub.is_none() {
+                                if let Some(idx) = sess.root.hovered_index {
+                                    if matches!(
+                                        sess.root.items.get(idx),
+                                        Some(GlassMenuItem::Submenu { .. })
+                                    ) {
+                                        open_sub_row = Some(idx);
+                                        select_first_sub = true;
+                                    }
                                 }
                             }
-                        } else if let Some(idx) = sess.root.hovered_index {
-                            match sess.root.items.get(idx) {
-                                Some(GlassMenuItem::Action { id, .. }) => {
-                                    sess.command_dispatched = true;
-                                    cmd_to_post = Some(*id);
+                        } else if vk == VK_LEFT.0 {
+                            if sess.sub.is_some() {
+                                close_sub_now = true;
+                            }
+                        } else if vk == VK_RETURN.0 && !sess.command_dispatched {
+                            if let Some((_, ref sub_panel)) = sess.sub {
+                                if let Some(idx) = sub_panel.hovered_index {
+                                    if let Some(GlassMenuItem::Action { id, .. }) =
+                                        sub_panel.items.get(idx)
+                                    {
+                                        sess.command_dispatched = true;
+                                        cmd_to_post = Some(*id);
+                                    }
                                 }
-                                Some(GlassMenuItem::Submenu { .. }) => {
-                                    open_sub_row = Some(idx);
-                                    select_first_sub = true;
+                            } else if let Some(idx) = sess.root.hovered_index {
+                                match sess.root.items.get(idx) {
+                                    Some(GlassMenuItem::Action { id, .. }) => {
+                                        sess.command_dispatched = true;
+                                        cmd_to_post = Some(*id);
+                                    }
+                                    Some(GlassMenuItem::Submenu { .. }) => {
+                                        open_sub_row = Some(idx);
+                                        select_first_sub = true;
+                                    }
+                                    _ => {}
                                 }
-                                _ => {}
                             }
                         }
                     }
                 }
-            }
+            });
 
             if let Some(id) = cmd_to_post {
                 post_command_to_island(id);
@@ -1254,19 +1232,21 @@ unsafe extern "system" fn glass_menu_window_proc(
             } else if let Some(row_idx) = open_sub_row {
                 open_or_switch_submenu(row_idx);
                 if select_first_sub {
-                    if let Ok(mut guard) = GLASS_MENU.lock() {
-                        if let Some(sess) = guard.as_mut() {
-                            let theme_progress = sess.theme_progress;
-                            let tr = Arc::clone(&sess.text_renderer);
-                            if let Some((_, ref mut sub_panel)) = sess.sub {
-                                let first = step_menu_focus(&sub_panel.items, None, 1);
-                                if sub_panel.hovered_index != first {
-                                    sub_panel.hovered_index = first;
-                                    render_panel(sub_panel, theme_progress, &tr, None);
+                    GLASS_MENU.with(|cell| {
+                        if let Ok(mut guard) = cell.try_borrow_mut() {
+                            if let Some(sess) = guard.as_mut() {
+                                let theme_progress = sess.theme_progress;
+                                let tr = Arc::clone(&sess.text_renderer);
+                                if let Some((_, ref mut sub_panel)) = sess.sub {
+                                    let first = step_menu_focus(&sub_panel.items, None, 1);
+                                    if sub_panel.hovered_index != first {
+                                        sub_panel.hovered_index = first;
+                                        render_panel(sub_panel, theme_progress, &tr, None);
+                                    }
                                 }
                             }
                         }
-                    }
+                    });
                 }
             }
             LRESULT(0)
@@ -1320,10 +1300,7 @@ mod tests {
             right: 2120,
             bottom: 300,
         };
-        assert_eq!(
-            place_root_menu(2110, 290, 220, 320, tiny_mon),
-            (1928, 8)
-        );
+        assert_eq!(place_root_menu(2110, 290, 220, 320, tiny_mon), (1928, 8));
 
         // 5. Submenu opens right when room exists, flips left near right edge, clamps bottom
         assert_eq!(
@@ -1367,7 +1344,10 @@ mod tests {
         assert!(!lay.rows[2].is_separator);
 
         let pad = MENU_SHADOW_PAD as f32;
-        assert_eq!(hit_test_row(&lay, pad + 30.0, pad + CARD_PAD_Y + 10.0), Some(0));
+        assert_eq!(
+            hit_test_row(&lay, pad + 30.0, pad + CARD_PAD_Y + 10.0),
+            Some(0)
+        );
         // Separator row must never hit
         assert_eq!(
             hit_test_row(&lay, pad + 30.0, pad + CARD_PAD_Y + ROW_H + 4.0),

@@ -5,13 +5,15 @@
 use std::time::Instant;
 
 use crate::physics::Spring;
+use crate::render::primitives::draw_aa_segment;
 use crate::render::{
-    draw_circle, draw_floating_pill_liquid_glass_gpu_overlay,
-    draw_floating_pill_liquid_glass_with_backdrop, draw_rounded_rect, draw_rounded_rect_stroke,
-    draw_soft_shadow, rounded_rect_sdf, BackdropBlur, Color, PixelBuffer, TextRenderer,
+    BackdropBlur, Color, PixelBuffer, TextRenderer, draw_circle, draw_rounded_rect,
+    draw_rounded_rect_stroke,
 };
 use crate::system::NetworkConnectionKind;
-use crate::window::{compute_gpu_dirty_rect_for_canvas_scaled, BackdropClipShape};
+use crate::ui::Rect;
+use crate::ui::glass_surface::{BarRenderOutput, draw_glass_pill};
+use crate::window::{BackdropClipShape, compute_gpu_dirty_rect_for_canvas_scaled};
 
 pub const TRAY_CANVAS_W: usize = 360;
 pub const TRAY_CANVAS_H: usize = 84;
@@ -64,30 +66,15 @@ impl Default for TrayTelemetry {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct ZoneRect {
-    pub x: f32,
-    pub y: f32,
-    pub w: f32,
-    pub h: f32,
-}
-
-impl ZoneRect {
-    #[inline]
-    pub fn contains(&self, px: f32, py: f32) -> bool {
-        px >= self.x && px <= self.x + self.w && py >= self.y && py <= self.y + self.h
-    }
-}
-
 #[derive(Clone, Debug)]
 pub struct TrayLayoutSnapshot {
     pub bar_x: f32,
     pub bar_y: f32,
     pub bar_w: f32,
     pub bar_h: f32,
-    pub hidden_rect: ZoneRect,
-    pub control_rect: ZoneRect,
-    pub notif_rect: ZoneRect,
+    pub hidden_rect: Rect,
+    pub control_rect: Rect,
+    pub notif_rect: Rect,
     pub sep1_x: f32,
     pub sep2_x: f32,
     pub clock_right_x: f32,
@@ -97,13 +84,7 @@ pub struct TrayLayoutSnapshot {
     pub battery_text: String,
 }
 
-pub struct TrayRenderOutput {
-    pub main_clip: Option<(BackdropClipShape, f32)>,
-    pub target_clip: Option<(BackdropClipShape, f32)>,
-    pub hit_rgn: Option<(i32, i32, i32, i32)>,
-    pub dirty_rect: Option<(u32, u32, u32, u32)>,
-    pub is_animating_geom: bool,
-}
+pub type TrayRenderOutput = BarRenderOutput;
 
 pub fn format_tray_clock(
     hour: u16,
@@ -204,19 +185,19 @@ pub fn compute_tray_layout_for_width(
         bar_y,
         bar_w,
         bar_h: BAR_H,
-        hidden_rect: ZoneRect {
+        hidden_rect: Rect {
             x: z1_x,
             y: cap_y,
             w: z1_w,
             h: CAPSULE_H,
         },
-        control_rect: ZoneRect {
+        control_rect: Rect {
             x: z2_x,
             y: cap_y,
             w: z2_w,
             h: CAPSULE_H,
         },
-        notif_rect: ZoneRect {
+        notif_rect: Rect {
             x: z3_x,
             y: cap_y,
             w: z3_effective_w,
@@ -469,7 +450,12 @@ impl TrayUiState {
         false
     }
 
-    pub fn update_pointer_move(&mut self, local_x: f32, local_y: f32, smart_autohide: bool) -> bool {
+    pub fn update_pointer_move(
+        &mut self,
+        local_x: f32,
+        local_y: f32,
+        smart_autohide: bool,
+    ) -> bool {
         let reveal = self.reveal_spring.current;
         let cw = self.logical_w.max(120.0);
         if self.auto_hidden && reveal <= 0.25 {
@@ -477,9 +463,8 @@ impl TrayUiState {
                 && local_x <= cw
                 && local_y >= (TRAY_CANVAS_H as f32 - 12.0);
             if in_peek {
-                let changed = !self.pointer_inside
-                    || !self.peek_active
-                    || self.hide_grace_deadline.is_some();
+                let changed =
+                    !self.pointer_inside || !self.peek_active || self.hide_grace_deadline.is_some();
                 self.pointer_inside = true;
                 self.peek_active = true;
                 self.hide_grace_deadline = None;
@@ -607,10 +592,10 @@ impl TrayUiState {
             } else {
                 None
             };
-            let dirty = self
-                .prev_clear_rect
-                .take()
-                .or(Some((0, 0, buf.width as u32, buf.height as u32)));
+            let dirty =
+                self.prev_clear_rect
+                    .take()
+                    .or(Some((0, 0, buf.width as u32, buf.height as u32)));
             return TrayRenderOutput {
                 main_clip: None,
                 target_clip: None,
@@ -649,7 +634,8 @@ impl TrayUiState {
                 if show_in_screenshots {
                     // Sample strip immediately above the Tray canvas so WDA_NONE never reads its own glass
                     let strip_off = (24.0 * s).round() as i32;
-                    self.backdrop_blur.capture_luminance_only(win_x, win_y - strip_off);
+                    self.backdrop_blur
+                        .capture_luminance_only(win_x, win_y - strip_off);
                     self.last_bg_luminance = self
                         .backdrop_blur
                         .get_region_luminance(bar_x, 0.0, bar_w, 24.0);
@@ -664,7 +650,6 @@ impl TrayUiState {
                 }
             } else {
                 self.backdrop_blur.capture(win_x, win_y);
-                self.backdrop_blur.apply_optical_blur((9.0 * s).round().max(1.0) as usize);
                 self.last_bg_luminance = self.backdrop_blur.get_region_luminance(
                     bar_x,
                     bar_y.min(TRAY_CANVAS_H as f32 - 2.0),
@@ -677,40 +662,21 @@ impl TrayUiState {
 
         let dark_fg = self.last_bg_luminance > 135.0;
 
-        if !has_gpu_backdrop {
-            draw_soft_shadow(
-                buf,
-                bar_x,
-                bar_y,
-                bar_w,
-                bar_h,
-                BAR_RADIUS,
-                14.0,
-                0.30 * reveal,
-            );
-            draw_floating_pill_liquid_glass_with_backdrop(
-                buf,
-                bar_x,
-                bar_y,
-                bar_w,
-                bar_h,
-                BAR_RADIUS,
-                reveal,
-                theme_progress,
-                &self.backdrop_blur,
-            );
-        } else {
-            draw_floating_pill_liquid_glass_gpu_overlay(
-                buf,
-                bar_x,
-                bar_y,
-                bar_w,
-                bar_h,
-                BAR_RADIUS,
-                reveal,
-                theme_progress,
-            );
-        }
+        draw_glass_pill(
+            buf,
+            bar_x,
+            bar_y,
+            bar_w,
+            bar_h,
+            BAR_RADIUS,
+            reveal,
+            theme_progress,
+            0.0,
+            14.0,
+            0.30,
+            has_gpu_backdrop,
+            &self.backdrop_blur,
+        );
 
         let (fg_primary, fg_secondary, sep_col, hover_bg, press_bg) = if dark_fg {
             (
@@ -854,13 +820,8 @@ impl TrayUiState {
             },
             reveal,
         ));
-        let mut cur_dirty = compute_gpu_dirty_rect_for_canvas_scaled(
-            main_clip,
-            None,
-            buf.width,
-            buf.height,
-            s,
-        );
+        let mut cur_dirty =
+            compute_gpu_dirty_rect_for_canvas_scaled(main_clip, None, buf.width, buf.height, s);
         if let Some(ref mut d) = cur_dirty {
             d.3 = buf.height as u32;
         }
@@ -900,64 +861,6 @@ impl TrayUiState {
             dirty_rect: upload_dirty,
             is_animating_geom: is_kinetic,
         }
-    }
-}
-
-/// Analytical anti-aliased line segment SDF with smooth 1px feather.
-fn draw_aa_segment(
-    buf: &mut PixelBuffer,
-    x0: f32,
-    y0: f32,
-    x1: f32,
-    y1: f32,
-    half_w: f32,
-    color: Color,
-) {
-    if color.a <= 0.001 {
-        return;
-    }
-    let s = buf.scale;
-    let x0 = x0 * s;
-    let y0 = y0 * s;
-    let x1 = x1 * s;
-    let y1 = y1 * s;
-    let half_w = half_w * s;
-    let pad = half_w + 1.5;
-    let min_x = x0.min(x1).sub_clamped(pad, 0.0) as usize;
-    let max_x = (x0.max(x1) + pad).ceil().min(buf.width as f32) as usize;
-    let min_y = y0.min(y1).sub_clamped(pad, 0.0) as usize;
-    let max_y = (y0.max(y1) + pad).ceil().min(buf.height as f32) as usize;
-
-    let vx = x1 - x0;
-    let vy = y1 - y0;
-    let v_len_sq = (vx * vx + vy * vy).max(1e-6);
-
-    for py in min_y..max_y {
-        let pyf = py as f32 + 0.5;
-        for px in min_x..max_x {
-            let pxf = px as f32 + 0.5;
-            let wx = pxf - x0;
-            let wy = pyf - y0;
-            let t = ((wx * vx + wy * vy) / v_len_sq).clamp(0.0, 1.0);
-            let dx = wx - vx * t;
-            let dy = wy - vy * t;
-            let dist = dx.hypot(dy) - half_w;
-            if dist < 0.75 {
-                let cov = (0.75 - dist).clamp(0.0, 1.0);
-                buf.blend_pixel(px, py, color.r, color.g, color.b, color.a * cov);
-            }
-        }
-    }
-}
-
-trait FloorClamped {
-    fn sub_clamped(self, sub: f32, min_val: f32) -> f32;
-}
-
-impl FloorClamped for f32 {
-    #[inline]
-    fn sub_clamped(self, sub: f32, min_val: f32) -> f32 {
-        (self - sub).floor().max(min_val)
     }
 }
 
@@ -1296,9 +1199,6 @@ fn draw_tray_bell_icon(
         draw_circle(buf, cx + 4.3, cy - 4.2, 3.3, ring);
         draw_circle(buf, cx + 4.3, cy - 4.2, 2.3, badge);
     }
-
-    // Touch rounded_rect_sdf import explicitly so there are zero unused-import warnings
-    let _ = rounded_rect_sdf(cx, cy, cx, cy, 2.0, 2.0, 1.0);
 }
 
 #[cfg(test)]
@@ -1350,7 +1250,9 @@ mod tests {
                 18.0,
             );
             assert!(lay.bar_x >= 6.0);
-            assert!(lay.bar_x + lay.bar_w <= TRAY_CANVAS_W as f32 - TRAY_RIGHT_MARGIN_PX as f32 + 0.1);
+            assert!(
+                lay.bar_x + lay.bar_w <= TRAY_CANVAS_W as f32 - TRAY_RIGHT_MARGIN_PX as f32 + 0.1
+            );
             assert!(lay.hidden_rect.x + lay.hidden_rect.w < lay.sep1_x);
             assert!(lay.sep1_x < lay.control_rect.x);
             assert!(lay.control_rect.x + lay.control_rect.w < lay.sep2_x);
@@ -1458,8 +1360,13 @@ mod tests {
             1.0,
             true,
         );
-        let (l, t, r, b) = out.hit_rgn.expect("hit_rgn must be active during early reveal");
-        assert!(b > t, "hit_rgn height must stay positive: top={t}, bottom={b}");
+        let (l, t, r, b) = out
+            .hit_rgn
+            .expect("hit_rgn must be active during early reveal");
+        assert!(
+            b > t,
+            "hit_rgn height must stay positive: top={t}, bottom={b}"
+        );
         assert_eq!(r, TRAY_CANVAS_W as i32);
         assert_eq!(b, TRAY_CANVAS_H as i32);
         assert!(l <= TRAY_CANVAS_W as i32 - PEEK_STRIP_W);
@@ -1561,7 +1468,12 @@ mod tests {
             use_24h: false,
             has_hidden_icons: true,
         };
-        let mut ui = TrayUiState::new_scaled(true, (TRAY_CANVAS_W as f32 * 1.5) as usize, (TRAY_CANVAS_H as f32 * 1.5) as usize, 1.5);
+        let mut ui = TrayUiState::new_scaled(
+            true,
+            (TRAY_CANVAS_W as f32 * 1.5) as usize,
+            (TRAY_CANVAS_H as f32 * 1.5) as usize,
+            1.5,
+        );
         let mut buf = PixelBuffer::new_scaled(TRAY_CANVAS_W, TRAY_CANVAS_H, 1.5);
         ui.render_frame(
             &mut buf,
@@ -1576,9 +1488,14 @@ mod tests {
             1.0,
             false,
         );
-        let lay = ui.last_layout.as_ref().expect("layout snapshot stored").clone();
+        let lay = ui
+            .last_layout
+            .as_ref()
+            .expect("layout snapshot stored")
+            .clone();
         let (ax, ay) = ui.hidden_chevron_anchor_screen(1000, 900, 1.5);
-        let expected_x = 1000 + ((lay.hidden_rect.x + lay.hidden_rect.w * 0.5) * 1.5).round() as i32;
+        let expected_x =
+            1000 + ((lay.hidden_rect.x + lay.hidden_rect.w * 0.5) * 1.5).round() as i32;
         let expected_y = 900 + (lay.bar_y * 1.5).round() as i32;
         assert_eq!(ax, expected_x);
         assert_eq!(ay, expected_y);

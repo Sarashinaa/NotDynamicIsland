@@ -318,13 +318,12 @@ impl TextInput {
             return;
         }
 
-        let chars: Vec<char> = self.text.chars().collect();
         let mut prev_w = 0.0;
         let mut found_idx = total_chars;
 
-        for (i, _) in chars.iter().enumerate() {
-            let prefix: String = chars[..=i].iter().collect();
-            let (w, _) = tr.measure_text(&prefix, size, is_bold);
+        for (i, (byte_idx, ch)) in self.text.char_indices().enumerate() {
+            let prefix = &self.text[..byte_idx + ch.len_utf8()];
+            let (w, _) = tr.measure_text(prefix, size, is_bold);
             let midpoint = (prev_w + w) * 0.5;
             if relative_x < midpoint {
                 found_idx = i;
@@ -380,6 +379,7 @@ impl TextInput {
     }
 
     /// Renders text input: selection rectangle, clipped text, and blinking caret.
+    #[allow(clippy::too_many_arguments)]
     pub fn render(
         &self,
         buf: &mut PixelBuffer,
@@ -407,10 +407,12 @@ impl TextInput {
         let scroll_offset = if total_w <= visible_w {
             0.0
         } else {
-            self.scroll_offset.clamp(0.0, (total_w - visible_w + 24.0).max(0.0))
+            self.scroll_offset
+                .clamp(0.0, (total_w - visible_w + 24.0).max(0.0))
         };
 
-        let is_dark_ink = (0.299 * color.r as f32 + 0.587 * color.g as f32 + 0.114 * color.b as f32) < 128.0;
+        let is_dark_ink =
+            (0.299 * color.r as f32 + 0.587 * color.g as f32 + 0.114 * color.b as f32) < 128.0;
         let placeholder_color = if is_dark_ink {
             Color::rgba(71, 85, 105, 0.82 * opacity)
         } else {
@@ -453,16 +455,21 @@ impl TextInput {
             return;
         }
 
-        let chars: Vec<char> = self.text.chars().collect();
-        let total = chars.len();
+        let byte_at_char = |char_idx: usize| -> usize {
+            self.text
+                .char_indices()
+                .nth(char_idx)
+                .map(|(idx, _)| idx)
+                .unwrap_or(self.text.len())
+        };
 
         // 1. Draw Selection Highlight if active
         if let Some((sel_start, sel_end)) = self.selection() {
-            let start_prefix: String = chars[..sel_start.min(total)].iter().collect();
-            let end_prefix: String = chars[..sel_end.min(total)].iter().collect();
+            let start_prefix = &self.text[..byte_at_char(sel_start)];
+            let end_prefix = &self.text[..byte_at_char(sel_end)];
 
-            let (w_start, _) = tr.measure_text(&start_prefix, size, is_bold);
-            let (w_end, _) = tr.measure_text(&end_prefix, size, is_bold);
+            let (w_start, _) = tr.measure_text(start_prefix, size, is_bold);
+            let (w_end, _) = tr.measure_text(end_prefix, size, is_bold);
 
             let raw_x1 = text_start_x - scroll_offset + w_start;
             let raw_x2 = text_start_x - scroll_offset + w_end;
@@ -488,22 +495,13 @@ impl TextInput {
         // 2. Draw Clipped Text
         let render_x = text_start_x - scroll_offset;
         tr.draw_text_clipped(
-            buf,
-            &self.text,
-            render_x,
-            baseline_y,
-            size,
-            color,
-            is_bold,
-            clip_min_x,
-            clip_max_x,
+            buf, &self.text, render_x, baseline_y, size, color, is_bold, clip_min_x, clip_max_x,
         );
 
         // 3. Draw Blinking Caret
         if is_focused && (anim_time * 2.5).fract() < 0.5 {
-            let cur = self.cursor.min(total);
-            let cur_prefix: String = chars[..cur].iter().collect();
-            let (caret_w, _) = tr.measure_text(&cur_prefix, size, is_bold);
+            let cur_prefix = &self.text[..byte_at_char(self.cursor)];
+            let (caret_w, _) = tr.measure_text(cur_prefix, size, is_bold);
             let caret_f = render_x + caret_w;
 
             if caret_f >= clip_min_x - 1.0 && caret_f <= clip_max_x + 1.0 {
@@ -645,7 +643,8 @@ mod tests {
         assert_eq!(input.scroll_offset, 0.0);
 
         // Type long string exceeding visible_w character by character
-        let long_str = "Ini adalah contoh prompt chat AI yang sangat panjang dan melebihi batas lebar input";
+        let long_str =
+            "Ini adalah contoh prompt chat AI yang sangat panjang dan melebihi batas lebar input";
         input.clear();
         for ch in long_str.chars() {
             input.insert_char(ch);
@@ -659,7 +658,9 @@ mod tests {
             assert!(
                 caret_screen_x >= 0.0 && caret_screen_x <= visible_w + 0.5,
                 "Caret screen x ({}) must stay inside visible_w ({}) at cursor {}",
-                caret_screen_x, visible_w, input.cursor
+                caret_screen_x,
+                visible_w,
+                input.cursor
             );
         }
         assert!(input.scroll_offset > 0.0);
