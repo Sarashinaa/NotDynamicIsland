@@ -9,14 +9,14 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use windows::core::{implement, w, HRESULT, PCWSTR, Result};
 use windows::Win32::Foundation::{
-    CloseHandle, GlobalFree, BOOL, DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS,
-    DV_E_FORMATETC, E_INVALIDARG, E_NOTIMPL, HANDLE, HGLOBAL, HWND, LPARAM, POINTL, S_FALSE, WPARAM,
+    BOOL, CloseHandle, DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS,
+    DV_E_FORMATETC, E_INVALIDARG, E_NOTIMPL, GlobalFree, HANDLE, HGLOBAL, HWND, LPARAM, POINTL,
+    S_FALSE, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{
-    CreateCompatibleDC, DeleteDC, DeleteObject, GetDIBits, GetObjectW, SelectObject, BITMAP,
-    BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HDC,
+    BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC,
+    DeleteObject, GetDIBits, GetObjectW, HDC, SelectObject,
 };
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_ContainerFormatPng, GUID_WICPixelFormat24bppBGR,
@@ -25,31 +25,31 @@ use windows::Win32::Graphics::Imaging::{
     WICBitmapInterpolationModeFant, WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnDemand,
 };
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, ReadDirectoryChangesW, FILE_FLAG_BACKUP_SEMANTICS, FILE_LIST_DIRECTORY,
-    FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_INFORMATION,
-    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_LIST_DIRECTORY, FILE_NOTIFY_CHANGE_FILE_NAME,
+    FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_INFORMATION, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, OPEN_EXISTING, ReadDirectoryChangesW,
 };
 use windows::Win32::System::Com::{
-    CoInitializeEx, CoTaskMemFree, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, DVASPECT_CONTENT,
-    IAdviseSink, IDataObject, IEnumFORMATETC, IEnumSTATDATA, FORMATETC, STGMEDIUM, STGMEDIUM_0,
-    TYMED_HGLOBAL,
+    CLSCTX_INPROC_SERVER, CoTaskMemFree, DVASPECT_CONTENT, FORMATETC, IAdviseSink, IDataObject,
+    IEnumFORMATETC, IEnumSTATDATA, STGMEDIUM, STGMEDIUM_0, TYMED_HGLOBAL,
 };
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
 };
-use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GHND};
+use windows::Win32::System::Memory::{GHND, GlobalAlloc, GlobalLock, GlobalUnlock};
 use windows::Win32::System::Ole::{
-    DoDragDrop, IDropSource, IDropTarget, IDropTarget_Impl, ReleaseStgMedium, DROPEFFECT,
-    DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE,
+    DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE, DoDragDrop, IDropSource,
+    IDropTarget, IDropTarget_Impl, ReleaseStgMedium,
 };
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::UI::Shell::{
-    FOLDERID_Screenshots, SHGetFileInfoW, SHGetKnownFolderPath, KNOWN_FOLDER_FLAG, SHFILEINFOW,
-    SHGFI_ICON, SHGFI_LARGEICON,
+    FOLDERID_Screenshots, KNOWN_FOLDER_FLAG, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON,
+    SHGetFileInfoW, SHGetKnownFolderPath,
 };
 use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, PostMessageW};
+use windows::core::{HRESULT, PCWSTR, Result, implement, w};
 
-pub const WM_APP_SHELF_ITEM_READY: u32 = 0x8017;
+pub const WM_APP_SHELF_ITEM_READY: u32 = crate::platform::messages::WM_APP_SHELF_ITEM_READY;
 const DATA_S_SAMEFORMATETC: HRESULT = HRESULT(0x00040130);
 
 static CF_TEXT_PLAIN: std::sync::OnceLock<u16> = std::sync::OnceLock::new();
@@ -57,15 +57,12 @@ static CF_TEXT_PLAIN_UTF8: std::sync::OnceLock<u16> = std::sync::OnceLock::new()
 static CF_PNG: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
 
 pub fn get_cf_text_plain() -> u16 {
-    *CF_TEXT_PLAIN.get_or_init(|| unsafe {
-        RegisterClipboardFormatW(w!("text/plain")) as u16
-    })
+    *CF_TEXT_PLAIN.get_or_init(|| unsafe { RegisterClipboardFormatW(w!("text/plain")) as u16 })
 }
 
 pub fn get_cf_text_plain_utf8() -> u16 {
-    *CF_TEXT_PLAIN_UTF8.get_or_init(|| unsafe {
-        RegisterClipboardFormatW(w!("text/plain;charset=utf-8")) as u16
-    })
+    *CF_TEXT_PLAIN_UTF8
+        .get_or_init(|| unsafe { RegisterClipboardFormatW(w!("text/plain;charset=utf-8")) as u16 })
 }
 
 pub fn get_cf_png() -> u32 {
@@ -104,11 +101,7 @@ unsafe fn read_ole_utf16_bounded(hglobal: windows::Win32::Foundation::HGLOBAL) -
         .trim()
         .to_string();
     let _ = unsafe { windows::Win32::System::Memory::GlobalUnlock(hglobal) };
-    if text.is_empty() {
-        None
-    } else {
-        Some(text)
-    }
+    if text.is_empty() { None } else { Some(text) }
 }
 
 unsafe fn read_ole_bytes_bounded(hglobal: windows::Win32::Foundation::HGLOBAL) -> Option<String> {
@@ -129,11 +122,7 @@ unsafe fn read_ole_bytes_bounded(hglobal: windows::Win32::Foundation::HGLOBAL) -
         .trim()
         .to_string();
     let _ = unsafe { windows::Win32::System::Memory::GlobalUnlock(hglobal) };
-    if text.is_empty() {
-        None
-    } else {
-        Some(text)
-    }
+    if text.is_empty() { None } else { Some(text) }
 }
 
 unsafe fn read_ole_raw_bytes_bounded(
@@ -239,188 +228,54 @@ impl windows::Win32::System::Com::IDataObject_Impl for ShelfDataObject_Impl {
                 if fmt != 15 {
                     return Err(windows::core::Error::from_hresult(DV_E_FORMATETC));
                 }
-
-                let wide_path: Vec<u16> = path
-                    .as_os_str()
-                    .encode_wide()
-                    .chain(std::iter::once(0))
-                    .chain(std::iter::once(0))
-                    .collect();
-
-                let dropfiles_size = std::mem::size_of::<windows::Win32::UI::Shell::DROPFILES>();
-                let total_size = dropfiles_size + wide_path.len() * 2;
-
-                unsafe {
-                    let h_global = windows::Win32::System::Memory::GlobalAlloc(
-                        windows::Win32::System::Memory::GHND,
-                        total_size,
-                    )?;
-                    let ptr = windows::Win32::System::Memory::GlobalLock(h_global) as *mut u8;
-                    if ptr.is_null() {
-                        return Err(windows::core::Error::from_hresult(E_NOTIMPL));
-                    }
-
-                    let df = ptr as *mut windows::Win32::UI::Shell::DROPFILES;
-                    (*df).pFiles = dropfiles_size as u32;
-                    (*df).fWide = BOOL(1);
-
-                    let files_ptr = ptr.add(dropfiles_size) as *mut u16;
-                    std::ptr::copy_nonoverlapping(wide_path.as_ptr(), files_ptr, wide_path.len());
-
-                    let _ = windows::Win32::System::Memory::GlobalUnlock(h_global);
-
-                    Ok(STGMEDIUM {
-                        tymed: TYMED_HGLOBAL.0 as u32,
-                        u: STGMEDIUM_0 {
-                            hGlobal: windows::Win32::Foundation::HGLOBAL(h_global.0),
-                        },
-                        pUnkForRelease: std::mem::ManuallyDrop::new(None),
-                    })
-                }
+                let h_global = unsafe { build_hdrop_hglobal(path) }
+                    .ok_or_else(|| windows::core::Error::from_hresult(E_NOTIMPL))?;
+                Ok(STGMEDIUM {
+                    tymed: TYMED_HGLOBAL.0 as u32,
+                    u: STGMEDIUM_0 { hGlobal: h_global },
+                    pUnkForRelease: std::mem::ManuallyDrop::new(None),
+                })
             }
             ShelfItemKind::Text(text) => {
-                // fmt 13 is CF_UNICODETEXT
-                if fmt == 13 {
-                    let wide_text: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
-                    let total_size = wide_text.len() * 2;
-                    unsafe {
-                        let h_global = windows::Win32::System::Memory::GlobalAlloc(
-                            windows::Win32::System::Memory::GHND,
-                            total_size,
-                        )?;
-                        let ptr = windows::Win32::System::Memory::GlobalLock(h_global) as *mut u16;
-                        if ptr.is_null() {
-                            return Err(windows::core::Error::from_hresult(E_NOTIMPL));
-                        }
-                        std::ptr::copy_nonoverlapping(wide_text.as_ptr(), ptr, wide_text.len());
-                        let _ = windows::Win32::System::Memory::GlobalUnlock(h_global);
-
-                        Ok(STGMEDIUM {
-                            tymed: TYMED_HGLOBAL.0 as u32,
-                            u: STGMEDIUM_0 {
-                                hGlobal: windows::Win32::Foundation::HGLOBAL(h_global.0),
-                            },
-                            pUnkForRelease: std::mem::ManuallyDrop::new(None),
-                        })
-                    }
+                let h_global = if fmt == 13 {
+                    // CF_UNICODETEXT
+                    let wide = crate::platform::win32::to_wide_null(text);
+                    let byte_len = wide.len() * std::mem::size_of::<u16>();
+                    let bytes =
+                        unsafe { std::slice::from_raw_parts(wide.as_ptr() as *const u8, byte_len) };
+                    unsafe { alloc_hglobal_bytes(bytes) }
                 } else if fmt == 1 || fmt == 7 {
-                    // fmt 1 is CF_TEXT, fmt 7 is CF_OEMTEXT
+                    // CF_TEXT / CF_OEMTEXT
                     let mut ansi_bytes: Vec<u8> = text.as_bytes().to_vec();
                     ansi_bytes.push(0);
-                    unsafe {
-                        let h_global = windows::Win32::System::Memory::GlobalAlloc(
-                            windows::Win32::System::Memory::GHND,
-                            ansi_bytes.len(),
-                        )?;
-                        let ptr = windows::Win32::System::Memory::GlobalLock(h_global) as *mut u8;
-                        if ptr.is_null() {
-                            return Err(windows::core::Error::from_hresult(E_NOTIMPL));
-                        }
-                        std::ptr::copy_nonoverlapping(ansi_bytes.as_ptr(), ptr, ansi_bytes.len());
-                        let _ = windows::Win32::System::Memory::GlobalUnlock(h_global);
-
-                        Ok(STGMEDIUM {
-                            tymed: TYMED_HGLOBAL.0 as u32,
-                            u: STGMEDIUM_0 {
-                                hGlobal: windows::Win32::Foundation::HGLOBAL(h_global.0),
-                            },
-                            pUnkForRelease: std::mem::ManuallyDrop::new(None),
-                        })
-                    }
+                    unsafe { alloc_hglobal_bytes(&ansi_bytes) }
                 } else if fmt == 16 {
-                    // fmt 16 is CF_LOCALE
-                    unsafe {
-                        let h_global = windows::Win32::System::Memory::GlobalAlloc(
-                            windows::Win32::System::Memory::GHND,
-                            4,
-                        )?;
-                        let ptr = windows::Win32::System::Memory::GlobalLock(h_global) as *mut u32;
-                        if !ptr.is_null() {
-                            *ptr = 0x0400; // LOCALE_USER_DEFAULT
-                            let _ = windows::Win32::System::Memory::GlobalUnlock(h_global);
-                            Ok(STGMEDIUM {
-                                tymed: TYMED_HGLOBAL.0 as u32,
-                                u: STGMEDIUM_0 {
-                                    hGlobal: windows::Win32::Foundation::HGLOBAL(h_global.0),
-                                },
-                                pUnkForRelease: std::mem::ManuallyDrop::new(None),
-                            })
-                        } else {
-                            Err(windows::core::Error::from_hresult(E_NOTIMPL))
-                        }
-                    }
+                    // CF_LOCALE (LOCALE_USER_DEFAULT)
+                    unsafe { alloc_hglobal_bytes(&0x0400u32.to_ne_bytes()) }
                 } else if fmt == 15 {
-                    // CF_HDROP: Allows dropping text card into File Explorer, Desktop, or file drop zones!
-                    // Cache temp path per drag so repeated DragOver probes do not rewrite disk every frame.
+                    // CF_HDROP: allows dropping text cards into Explorer or file drop zones
                     let temp_path_opt = self
                         .temp_text_path
                         .get_or_init(|| Some(get_or_create_temp_text_file(text)));
                     let Some(temp_path) = temp_path_opt else {
                         return Err(windows::core::Error::from_hresult(E_NOTIMPL));
                     };
-                    let wide_path: Vec<u16> = temp_path
-                        .as_os_str()
-                        .encode_wide()
-                        .chain(std::iter::once(0))
-                        .chain(std::iter::once(0))
-                        .collect();
-
-                    let dropfiles_size = std::mem::size_of::<windows::Win32::UI::Shell::DROPFILES>();
-                    let total_size = dropfiles_size + wide_path.len() * 2;
-
-                    unsafe {
-                        let h_global = windows::Win32::System::Memory::GlobalAlloc(
-                            windows::Win32::System::Memory::GHND,
-                            total_size,
-                        )?;
-                        let ptr = windows::Win32::System::Memory::GlobalLock(h_global) as *mut u8;
-                        if ptr.is_null() {
-                            return Err(windows::core::Error::from_hresult(E_NOTIMPL));
-                        }
-
-                        let df = ptr as *mut windows::Win32::UI::Shell::DROPFILES;
-                        (*df).pFiles = dropfiles_size as u32;
-                        (*df).fWide = BOOL(1);
-
-                        let files_ptr = ptr.add(dropfiles_size) as *mut u16;
-                        std::ptr::copy_nonoverlapping(wide_path.as_ptr(), files_ptr, wide_path.len());
-
-                        let _ = windows::Win32::System::Memory::GlobalUnlock(h_global);
-
-                        Ok(STGMEDIUM {
-                            tymed: TYMED_HGLOBAL.0 as u32,
-                            u: STGMEDIUM_0 {
-                                hGlobal: windows::Win32::Foundation::HGLOBAL(h_global.0),
-                            },
-                            pUnkForRelease: std::mem::ManuallyDrop::new(None),
-                        })
-                    }
+                    unsafe { build_hdrop_hglobal(temp_path) }
                 } else if fmt == get_cf_text_plain() || fmt == get_cf_text_plain_utf8() {
                     let mut utf8_bytes = text.as_bytes().to_vec();
                     utf8_bytes.push(0);
-                    unsafe {
-                        let h_global = windows::Win32::System::Memory::GlobalAlloc(
-                            windows::Win32::System::Memory::GHND,
-                            utf8_bytes.len(),
-                        )?;
-                        let ptr = windows::Win32::System::Memory::GlobalLock(h_global) as *mut u8;
-                        if ptr.is_null() {
-                            return Err(windows::core::Error::from_hresult(E_NOTIMPL));
-                        }
-                        std::ptr::copy_nonoverlapping(utf8_bytes.as_ptr(), ptr, utf8_bytes.len());
-                        let _ = windows::Win32::System::Memory::GlobalUnlock(h_global);
-
-                        Ok(STGMEDIUM {
-                            tymed: TYMED_HGLOBAL.0 as u32,
-                            u: STGMEDIUM_0 {
-                                hGlobal: windows::Win32::Foundation::HGLOBAL(h_global.0),
-                            },
-                            pUnkForRelease: std::mem::ManuallyDrop::new(None),
-                        })
-                    }
+                    unsafe { alloc_hglobal_bytes(&utf8_bytes) }
                 } else {
-                    Err(windows::core::Error::from_hresult(DV_E_FORMATETC))
-                }
+                    return Err(windows::core::Error::from_hresult(DV_E_FORMATETC));
+                };
+
+                let h_global =
+                    h_global.ok_or_else(|| windows::core::Error::from_hresult(E_NOTIMPL))?;
+                Ok(STGMEDIUM {
+                    tymed: TYMED_HGLOBAL.0 as u32,
+                    u: STGMEDIUM_0 { hGlobal: h_global },
+                    pUnkForRelease: std::mem::ManuallyDrop::new(None),
+                })
             }
         }
     }
@@ -446,7 +301,14 @@ impl windows::Win32::System::Com::IDataObject_Impl for ShelfDataObject_Impl {
                 }
             }
             ShelfItemKind::Text(_) => {
-                if fmt == 13 || fmt == 1 || fmt == 7 || fmt == 16 || fmt == 15 || fmt == get_cf_text_plain() || fmt == get_cf_text_plain_utf8() {
+                if fmt == 13
+                    || fmt == 1
+                    || fmt == 7
+                    || fmt == 16
+                    || fmt == 15
+                    || fmt == get_cf_text_plain()
+                    || fmt == get_cf_text_plain_utf8()
+                {
                     HRESULT(0) // S_OK
                 } else {
                     DV_E_FORMATETC
@@ -484,7 +346,15 @@ impl windows::Win32::System::Com::IDataObject_Impl for ShelfDataObject_Impl {
         if dwdirection == 1 {
             let formats = match &self.kind {
                 ShelfItemKind::File(_) => vec![15u16],
-                ShelfItemKind::Text(_) => vec![13u16, 1u16, get_cf_text_plain(), get_cf_text_plain_utf8(), 15u16, 16u16, 7u16],
+                ShelfItemKind::Text(_) => vec![
+                    13u16,
+                    1u16,
+                    get_cf_text_plain(),
+                    get_cf_text_plain_utf8(),
+                    15u16,
+                    16u16,
+                    7u16,
+                ],
             };
             Ok(ShelfEnumFormatEtc {
                 formats,
@@ -532,7 +402,7 @@ impl windows::Win32::System::Com::IEnumFORMATETC_Impl for ShelfEnumFormatEtc_Imp
                 *rgelt.add(fetched as usize) = FORMATETC {
                     cfFormat: self.formats[idx],
                     ptd: std::ptr::null_mut(),
-                    dwAspect: DVASPECT_CONTENT.0 as u32,
+                    dwAspect: DVASPECT_CONTENT.0,
                     lindex: -1,
                     tymed: TYMED_HGLOBAL.0 as u32,
                 };
@@ -546,11 +416,7 @@ impl windows::Win32::System::Com::IEnumFORMATETC_Impl for ShelfEnumFormatEtc_Imp
                 *pceltfetched = fetched;
             }
         }
-        if fetched == celt {
-            HRESULT(0)
-        } else {
-            S_FALSE
-        }
+        if fetched == celt { HRESULT(0) } else { S_FALSE }
     }
 
     fn Skip(&self, celt: u32) -> Result<()> {
@@ -666,22 +532,7 @@ impl IDropTarget_Impl for IslandDropTarget_Impl {
             };
         }
         if can_accept {
-            if let Ok(mut lock) = crate::APP.try_lock() {
-                if let Some(app) = lock.as_mut() {
-                    app.island_state.is_external_drag_over = true;
-                    app.island_state.unhover_deadline = None;
-                    app.island_state.shelf_drop_hover_spring.set_target(1.0);
-                    if !matches!(
-                        app.island_state.mode,
-                        crate::ui::state::IslandMode::Expanded(crate::ui::state::ExpandedPage::Shelf)
-                    ) {
-                        app.island_state
-                            .select_page(crate::ui::state::ExpandedPage::Shelf);
-                    }
-                    app.dirty_frame = true;
-                    crate::wake_animation(self.hwnd, app);
-                }
-            }
+            crate::app::shelf_bridge::on_drag_enter(self.hwnd);
         }
         Ok(())
     }
@@ -703,36 +554,13 @@ impl IDropTarget_Impl for IslandDropTarget_Impl {
             }
         }
         if can_accept {
-            if let Ok(mut lock) = crate::APP.try_lock() {
-                if let Some(app) = lock.as_mut() {
-                    if !app.island_state.is_external_drag_over {
-                        app.island_state.is_external_drag_over = true;
-                        app.island_state.unhover_deadline = None;
-                        app.island_state.shelf_drop_hover_spring.set_target(1.0);
-                        app.island_state
-                            .select_page(crate::ui::state::ExpandedPage::Shelf);
-                        app.dirty_frame = true;
-                        crate::wake_animation(self.hwnd, app);
-                    }
-                }
-            }
+            crate::app::shelf_bridge::on_drag_over(self.hwnd);
         }
         Ok(())
     }
 
     fn DragLeave(&self) -> Result<()> {
-        if let Ok(mut lock) = crate::APP.try_lock() {
-            if let Some(app) = lock.as_mut() {
-                app.island_state.is_external_drag_over = false;
-                app.island_state.shelf_drop_hover_spring.set_target(0.0);
-                if !app.island_state.is_hovered && !app.island_state.is_pinned_open {
-                    app.island_state.unhover_deadline =
-                        Some(Instant::now() + Duration::from_millis(450));
-                }
-                app.dirty_frame = true;
-                crate::wake_animation(self.hwnd, app);
-            }
-        }
+        crate::app::shelf_bridge::on_drag_leave(self.hwnd);
         Ok(())
     }
 
@@ -758,11 +586,11 @@ impl IDropTarget_Impl for IslandDropTarget_Impl {
         let mut added_text_banner: Option<String> = None;
 
         if let Some(data) = pdataobj {
-            // 1. Try CF_HDROP (Files) — extract paths & build ShelfItems strictly outside APP.lock()
+            // 1. Try CF_HDROP (Files): extract paths & build ShelfItems strictly outside APP lock
             let fmt_hdrop = FORMATETC {
                 cfFormat: 15,
                 ptd: std::ptr::null_mut(),
-                dwAspect: DVASPECT_CONTENT.0 as u32,
+                dwAspect: DVASPECT_CONTENT.0,
                 lindex: -1,
                 tymed: TYMED_HGLOBAL.0 as u32,
             };
@@ -771,10 +599,14 @@ impl IDropTarget_Impl for IslandDropTarget_Impl {
                 let hglobal = unsafe { stg.u.hGlobal };
                 if stg.tymed == TYMED_HGLOBAL.0 as u32 && !hglobal.is_invalid() {
                     let hdrop = windows::Win32::UI::Shell::HDROP(hglobal.0);
-                    let count = unsafe { windows::Win32::UI::Shell::DragQueryFileW(hdrop, 0xFFFFFFFF, None) };
+                    let count = unsafe {
+                        windows::Win32::UI::Shell::DragQueryFileW(hdrop, 0xFFFFFFFF, None)
+                    };
                     for i in 0..count {
                         let mut buf = vec![0u16; 1024];
-                        let len = unsafe { windows::Win32::UI::Shell::DragQueryFileW(hdrop, i, Some(&mut buf)) };
+                        let len = unsafe {
+                            windows::Win32::UI::Shell::DragQueryFileW(hdrop, i, Some(&mut buf))
+                        };
                         if len > 0 {
                             let path_str = String::from_utf16_lossy(&buf[..len as usize]);
                             files.push(PathBuf::from(path_str));
@@ -797,7 +629,7 @@ impl IDropTarget_Impl for IslandDropTarget_Impl {
                     let fmt_img = FORMATETC {
                         cfFormat: cf_id,
                         ptd: std::ptr::null_mut(),
-                        dwAspect: DVASPECT_CONTENT.0 as u32,
+                        dwAspect: DVASPECT_CONTENT.0,
                         lindex: -1,
                         tymed: TYMED_HGLOBAL.0 as u32,
                     };
@@ -825,12 +657,14 @@ impl IDropTarget_Impl for IslandDropTarget_Impl {
                 let fmt_text = FORMATETC {
                     cfFormat: 13,
                     ptd: std::ptr::null_mut(),
-                    dwAspect: DVASPECT_CONTENT.0 as u32,
+                    dwAspect: DVASPECT_CONTENT.0,
                     lindex: -1,
                     tymed: TYMED_HGLOBAL.0 as u32,
                 };
                 if let Ok(stg) = unsafe { data.GetData(&fmt_text) } {
-                    let text_opt = if stg.tymed == TYMED_HGLOBAL.0 as u32 && unsafe { !stg.u.hGlobal.is_invalid() } {
+                    let text_opt = if stg.tymed == TYMED_HGLOBAL.0 as u32
+                        && unsafe { !stg.u.hGlobal.is_invalid() }
+                    {
                         unsafe { read_ole_utf16_bounded(stg.u.hGlobal) }
                     } else {
                         None
@@ -850,12 +684,14 @@ impl IDropTarget_Impl for IslandDropTarget_Impl {
                     let fmt_plain = FORMATETC {
                         cfFormat: plain_fmt,
                         ptd: std::ptr::null_mut(),
-                        dwAspect: DVASPECT_CONTENT.0 as u32,
+                        dwAspect: DVASPECT_CONTENT.0,
                         lindex: -1,
                         tymed: TYMED_HGLOBAL.0 as u32,
                     };
                     if let Ok(stg) = unsafe { data.GetData(&fmt_plain) } {
-                        let text_opt = if stg.tymed == TYMED_HGLOBAL.0 as u32 && unsafe { !stg.u.hGlobal.is_invalid() } {
+                        let text_opt = if stg.tymed == TYMED_HGLOBAL.0 as u32
+                            && unsafe { !stg.u.hGlobal.is_invalid() }
+                        {
                             unsafe { read_ole_bytes_bounded(stg.u.hGlobal) }
                         } else {
                             None
@@ -876,12 +712,14 @@ impl IDropTarget_Impl for IslandDropTarget_Impl {
                 let fmt_ansi = FORMATETC {
                     cfFormat: 1,
                     ptd: std::ptr::null_mut(),
-                    dwAspect: DVASPECT_CONTENT.0 as u32,
+                    dwAspect: DVASPECT_CONTENT.0,
                     lindex: -1,
                     tymed: TYMED_HGLOBAL.0 as u32,
                 };
                 if let Ok(stg) = unsafe { data.GetData(&fmt_ansi) } {
-                    let text_opt = if stg.tymed == TYMED_HGLOBAL.0 as u32 && unsafe { !stg.u.hGlobal.is_invalid() } {
+                    let text_opt = if stg.tymed == TYMED_HGLOBAL.0 as u32
+                        && unsafe { !stg.u.hGlobal.is_invalid() }
+                    {
                         unsafe { read_ole_bytes_bounded(stg.u.hGlobal) }
                     } else {
                         None
@@ -897,37 +735,7 @@ impl IDropTarget_Impl for IslandDropTarget_Impl {
         }
 
         let dropped = !prepared_items.is_empty();
-        if let Ok(mut lock) = crate::APP.lock() {
-            if let Some(app) = lock.as_mut() {
-                app.island_state.is_external_drag_over = false;
-                app.island_state.shelf_drop_hover_spring.set_target(0.0);
-                if dropped {
-                    for item in prepared_items {
-                        app.island_state.shelf.add(item);
-                    }
-                    app.island_state.shelf_drop_flash_spring.snap_to(1.0);
-                    app.island_state.shelf_drop_flash_spring.set_target(0.0);
-                    app.island_state
-                        .select_page(crate::ui::state::ExpandedPage::Shelf);
-                    if let Some(item_name) = added_text_banner {
-                        app.island_state.show_banner(
-                            "Shelf".to_string(),
-                            "Teks Ditambahkan".to_string(),
-                            item_name,
-                        );
-                    }
-                    if !app.island_state.is_hovered && !app.island_state.is_pinned_open {
-                        app.island_state.unhover_deadline =
-                            Some(Instant::now() + Duration::from_millis(2200));
-                    }
-                } else if !app.island_state.is_hovered && !app.island_state.is_pinned_open {
-                    app.island_state.unhover_deadline =
-                        Some(Instant::now() + Duration::from_millis(450));
-                }
-                app.dirty_frame = true;
-                crate::wake_animation(self.hwnd, app);
-            }
-        }
+        crate::app::shelf_bridge::on_drop_items(self.hwnd, prepared_items, added_text_banner);
 
         unsafe {
             *pdweffect = if dropped {
@@ -1079,12 +887,12 @@ fn create_text_icon() -> (Vec<u32>, usize, usize) {
     let mut pixels = vec![0u32; w * h];
 
     // Colors: BGRA format
-    let doc_bg = 0xFF2A364F;       // Dark slate-indigo paper
-    let doc_border = 0xFF60A5FA;   // Soft sky blue border
-    let fold_color = 0xFF38BDF8;   // Top-right folded corner accent
-    let line_white = 0xFFE2E8F0;   // Bright header line
-    let line_dim = 0xFF94A3B8;     // Secondary text line
-    let line_sky = 0xFF38BDF8;     // Sky blue third text line
+    let doc_bg = 0xFF2A364F; // Dark slate-indigo paper
+    let doc_border = 0xFF60A5FA; // Soft sky blue border
+    let fold_color = 0xFF38BDF8; // Top-right folded corner accent
+    let line_white = 0xFFE2E8F0; // Bright header line
+    let line_dim = 0xFF94A3B8; // Secondary text line
+    let line_sky = 0xFF38BDF8; // Sky blue third text line
 
     // Document boundaries: x: 6..26, y: 3..29
     for y in 3..29 {
@@ -1153,7 +961,11 @@ fn format_file_size(bytes: u64) -> String {
 }
 
 fn extract_icon_and_destroy(path: &Path) -> (Vec<u32>, usize, usize) {
-    let wide_path: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let wide_path: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
 
     unsafe {
         let mut sfi = SHFILEINFOW::default();
@@ -1177,22 +989,26 @@ fn extract_icon_and_destroy(path: &Path) -> (Vec<u32>, usize, usize) {
 
         let hdc = CreateCompatibleDC(HDC::default());
         let mut bm = BITMAP::default();
-        GetObjectW(
+        let got_obj = GetObjectW(
             icon_info.hbmColor,
             std::mem::size_of::<BITMAP>() as i32,
             Some(&mut bm as *mut _ as *mut _),
         );
 
-        let w = bm.bmWidth as usize;
-        let h = bm.bmHeight as usize;
-        let mut pixels = vec![0u32; w * h];
+        let w = bm.bmWidth.max(0) as usize;
+        let h = bm.bmHeight.unsigned_abs() as usize;
+        let mut pixels = if got_obj != 0 && w > 0 && h > 0 && w <= 512 && h <= 512 {
+            vec![0u32; w * h]
+        } else {
+            Vec::new()
+        };
 
-        if w > 0 && h > 0 {
+        if !pixels.is_empty() {
             let mut bmi = BITMAPINFO {
                 bmiHeader: BITMAPINFOHEADER {
                     biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: bm.bmWidth,
-                    biHeight: -bm.bmHeight, // top-down
+                    biWidth: w as i32,
+                    biHeight: -(h as i32), // top-down
                     biPlanes: 1,
                     biBitCount: 32,
                     biCompression: BI_RGB.0,
@@ -1206,7 +1022,7 @@ fn extract_icon_and_destroy(path: &Path) -> (Vec<u32>, usize, usize) {
                 hdc,
                 icon_info.hbmColor,
                 0,
-                bm.bmHeight as u32,
+                h as u32,
                 Some(pixels.as_mut_ptr() as *mut _),
                 &mut bmi,
                 DIB_RGB_COLORS,
@@ -1383,11 +1199,14 @@ pub fn copy_file_to_clipboard_hdrop(path: &Path) -> bool {
 
 /// Decodes an image file via WIC into a bottom-up 24bpp `CF_DIB` payload for legacy desktop apps.
 fn build_dib_bytes_from_image_bytes(img_bytes: &[u8]) -> Option<Vec<u8>> {
+    let _com = crate::platform::com::ComGuard::init_mta();
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        let factory: IWICImagingFactory =
-            windows::Win32::System::Com::CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)
-                .ok()?;
+        let factory: IWICImagingFactory = windows::Win32::System::Com::CoCreateInstance(
+            &CLSID_WICImagingFactory,
+            None,
+            CLSCTX_INPROC_SERVER,
+        )
+        .ok()?;
         let stream = factory.CreateStream().ok()?;
         stream.InitializeFromMemory(img_bytes).ok()?;
         let decoder = factory
@@ -1563,7 +1382,9 @@ pub fn dib_to_bmp_bytes(dib: &[u8]) -> Option<Vec<u8>> {
         bi_clr_used.saturating_mul(4)
     };
 
-    let bf_off_bits = 14u32.saturating_add(bi_size).saturating_add(color_table_bytes);
+    let bf_off_bits = 14u32
+        .saturating_add(bi_size)
+        .saturating_add(color_table_bytes);
     let file_size = 14usize.saturating_add(dib.len()).min(u32::MAX as usize) as u32;
 
     let mut bmp = Vec::with_capacity(14 + dib.len());
@@ -1578,11 +1399,14 @@ pub fn dib_to_bmp_bytes(dib: &[u8]) -> Option<Vec<u8>> {
 
 /// Encodes a BMP byte stream into a PNG file on disk using WIC (converting to 24bppBGR to avoid zero-alpha GDI artifacts).
 pub fn encode_bmp_bytes_to_png_file_wic(bmp_bytes: &[u8], out_path: &Path) -> Option<(u32, u32)> {
+    let _com = crate::platform::com::ComGuard::init_mta();
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        let factory: IWICImagingFactory =
-            windows::Win32::System::Com::CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)
-                .ok()?;
+        let factory: IWICImagingFactory = windows::Win32::System::Com::CoCreateInstance(
+            &CLSID_WICImagingFactory,
+            None,
+            CLSCTX_INPROC_SERVER,
+        )
+        .ok()?;
 
         let in_stream = factory.CreateStream().ok()?;
         in_stream.InitializeFromMemory(bmp_bytes).ok()?;
@@ -1635,7 +1459,9 @@ pub fn encode_bmp_bytes_to_png_file_wic(bmp_bytes: &[u8], out_path: &Path) -> Op
         frame_encode.SetSize(w, h).ok()?;
         let mut fmt = GUID_WICPixelFormat24bppBGR;
         frame_encode.SetPixelFormat(&mut fmt).ok()?;
-        frame_encode.WriteSource(&converter, std::ptr::null()).ok()?;
+        frame_encode
+            .WriteSource(&converter, std::ptr::null())
+            .ok()?;
         frame_encode.Commit().ok()?;
         encoder.Commit().ok()?;
 
@@ -1649,11 +1475,14 @@ pub fn create_image_thumbnail_from_bytes(
     max_w: usize,
     max_h: usize,
 ) -> Option<(Vec<u32>, usize, usize, u32, u32)> {
+    let _com = crate::platform::com::ComGuard::init_mta();
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        let factory: IWICImagingFactory =
-            windows::Win32::System::Com::CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)
-                .ok()?;
+        let factory: IWICImagingFactory = windows::Win32::System::Com::CoCreateInstance(
+            &CLSID_WICImagingFactory,
+            None,
+            CLSCTX_INPROC_SERVER,
+        )
+        .ok()?;
 
         let stream = factory.CreateStream().ok()?;
         stream.InitializeFromMemory(img_bytes).ok()?;
@@ -1766,10 +1595,7 @@ pub fn create_image_thumbnail_from_path(
 
 /// Directory storing temporary PNG captures promoted from clipboard screenshots.
 pub fn shelf_captures_dir() -> PathBuf {
-    let base = std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
-    let dir = base.join("NotDynamicIsland").join("ShelfCaptures");
+    let dir = crate::platform::paths::local_app_data_dir().join("ShelfCaptures");
     let _ = fs::create_dir_all(&dir);
     dir
 }
@@ -1780,16 +1606,25 @@ pub fn is_temp_shelf_capture(path: &Path) -> bool {
 
 fn generate_screenshot_path(dir: &Path) -> PathBuf {
     let st = unsafe { GetLocalTime() };
-    let base_name = format!("Screenshot_{:02}{:02}{:02}.png", st.wHour, st.wMinute, st.wSecond);
+    let base_name = format!(
+        "Screenshot_{:02}{:02}{:02}.png",
+        st.wHour, st.wMinute, st.wSecond
+    );
     let candidate = dir.join(&base_name);
     if !candidate.exists() {
         return candidate;
     }
     for n in 0..100u32 {
         let suffix = if n == 0 {
-            format!("Screenshot_{:02}{:02}{:02}_{:03}.png", st.wHour, st.wMinute, st.wSecond, st.wMilliseconds)
+            format!(
+                "Screenshot_{:02}{:02}{:02}_{:03}.png",
+                st.wHour, st.wMinute, st.wSecond, st.wMilliseconds
+            )
         } else {
-            format!("Screenshot_{:02}{:02}{:02}_{:03}_{}.png", st.wHour, st.wMinute, st.wSecond, st.wMilliseconds, n)
+            format!(
+                "Screenshot_{:02}{:02}{:02}_{:03}_{}.png",
+                st.wHour, st.wMinute, st.wSecond, st.wMilliseconds, n
+            )
         };
         let p = dir.join(suffix);
         if !p.exists() {
@@ -1822,7 +1657,7 @@ fn prune_old_shelf_captures(dir: &Path, keep_max: usize) {
     if files.len() <= keep_max {
         return;
     }
-    files.sort_by(|a, b| b.0.cmp(&a.0));
+    files.sort_by_key(|a| std::cmp::Reverse(a.0));
     for (_, old_path) in files.into_iter().skip(keep_max) {
         let _ = fs::remove_file(old_path);
     }
@@ -1942,7 +1777,8 @@ pub fn enqueue_shelf_image_file(hwnd: HWND, path: PathBuf, upgrade_recent_temp: 
     std::thread::Builder::new()
         .name("ShelfFileThumb".to_string())
         .spawn(move || {
-            let Some((px, w, h, orig_w, orig_h)) = create_image_thumbnail_from_path(&path, 96, 64) else {
+            let Some((px, w, h, orig_w, orig_h)) = create_image_thumbnail_from_path(&path, 96, 64)
+            else {
                 return;
             };
             let file_len = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
@@ -1963,7 +1799,11 @@ pub fn enqueue_shelf_image_file(hwnd: HWND, path: PathBuf, upgrade_recent_temp: 
 /// Resolves the user's Windows Screenshots folder dynamically without hardcoded paths.
 pub fn resolve_screenshots_folder() -> Option<PathBuf> {
     unsafe {
-        if let Ok(pwstr) = SHGetKnownFolderPath(&FOLDERID_Screenshots, KNOWN_FOLDER_FLAG(0), HANDLE::default()) {
+        if let Ok(pwstr) = SHGetKnownFolderPath(
+            &FOLDERID_Screenshots,
+            KNOWN_FOLDER_FLAG(0),
+            HANDLE::default(),
+        ) {
             let mut len = 0usize;
             while *pwstr.0.add(len) != 0 {
                 len += 1;
@@ -2067,9 +1907,11 @@ impl ScreenshotWatcher {
                     let mut offset = 0usize;
 
                     while offset + std::mem::size_of::<FILE_NOTIFY_INFORMATION>() <= byte_limit {
-                        let info = unsafe { &*(raw_ptr.add(offset) as *const FILE_NOTIFY_INFORMATION) };
+                        let info =
+                            unsafe { &*(raw_ptr.add(offset) as *const FILE_NOTIFY_INFORMATION) };
                         let name_bytes = info.FileNameLength as usize;
-                        let name_offset = offset + 12;
+                        let name_offset =
+                            offset + std::mem::offset_of!(FILE_NOTIFY_INFORMATION, FileName);
                         if name_bytes > 0 && name_offset + name_bytes <= byte_limit {
                             let utf16_slice = unsafe {
                                 std::slice::from_raw_parts(
@@ -2089,7 +1931,9 @@ impl ScreenshotWatcher {
                                     let now_ms = epoch_ms();
                                     let is_dup = last_seen
                                         .as_ref()
-                                        .map(|(p, t)| p == &full_path && now_ms.saturating_sub(*t) < 2500)
+                                        .map(|(p, t)| {
+                                            p == &full_path && now_ms.saturating_sub(*t) < 2500
+                                        })
                                         .unwrap_or(false);
 
                                     if !is_dup {
@@ -2098,7 +1942,9 @@ impl ScreenshotWatcher {
                                         // Wait briefly on watcher thread until Windows finishes flushing the file
                                         let mut ready = false;
                                         for _ in 0..6 {
-                                            if fs::metadata(&full_path).map(|m| m.len() > 0).unwrap_or(false)
+                                            if fs::metadata(&full_path)
+                                                .map(|m| m.len() > 0)
+                                                .unwrap_or(false)
                                                 && fs::File::open(&full_path).is_ok()
                                             {
                                                 ready = true;
@@ -2108,8 +1954,10 @@ impl ScreenshotWatcher {
                                         }
 
                                         if ready {
-                                            let last_clip_ms = LAST_CLIPBOARD_SCREENSHOT_MS.load(Ordering::Relaxed);
-                                            let upgrade_recent_temp = epoch_ms().saturating_sub(last_clip_ms) <= 4500;
+                                            let last_clip_ms = LAST_CLIPBOARD_SCREENSHOT_MS
+                                                .load(Ordering::Relaxed);
+                                            let upgrade_recent_temp =
+                                                epoch_ms().saturating_sub(last_clip_ms) <= 4500;
                                             enqueue_shelf_image_file(
                                                 HWND(hwnd_val as *mut _),
                                                 full_path,
@@ -2142,49 +1990,15 @@ impl Drop for ScreenshotWatcher {
     }
 }
 
-/// Copies text to the Windows Clipboard in CF_UNICODETEXT format
-/// Allows instant paste (Ctrl+V) into WhatsApp, Discord, Browser, or any input box!
+/// Copies text to the Windows Clipboard in CF_UNICODETEXT format.
+/// Sets `IS_INTERNAL_CLIPBOARD_COPY` while writing so internal copies never loop back into Shelf.
 pub fn copy_text_to_clipboard(text: &str) -> bool {
-    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
-    let total_size = wide.len() * 2;
-
-    unsafe {
-        let h_global = windows::Win32::System::Memory::GlobalAlloc(
-            windows::Win32::System::Memory::GHND,
-            total_size,
-        );
-        if let Ok(h_global) = h_global {
-            let ptr = windows::Win32::System::Memory::GlobalLock(h_global) as *mut u16;
-            if !ptr.is_null() {
-                std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
-                let _ = windows::Win32::System::Memory::GlobalUnlock(h_global);
-
-                IS_INTERNAL_CLIPBOARD_COPY.store(true, Ordering::SeqCst);
-                if windows::Win32::System::DataExchange::OpenClipboard(
-                    windows::Win32::Foundation::HWND::default(),
-                )
-                .is_ok()
-                {
-                    let _ = windows::Win32::System::DataExchange::EmptyClipboard();
-                    // CF_UNICODETEXT format is 13
-                    let ok = windows::Win32::System::DataExchange::SetClipboardData(
-                        13,
-                        windows::Win32::Foundation::HANDLE(h_global.0),
-                    )
-                    .is_ok();
-                    let _ = windows::Win32::System::DataExchange::CloseClipboard();
-                    if ok {
-                        return true;
-                    }
-                    IS_INTERNAL_CLIPBOARD_COPY.store(false, Ordering::SeqCst);
-                } else {
-                    IS_INTERNAL_CLIPBOARD_COPY.store(false, Ordering::SeqCst);
-                }
-            }
-            let _ = windows::Win32::Foundation::GlobalFree(h_global);
-        }
+    IS_INTERNAL_CLIPBOARD_COPY.store(true, Ordering::SeqCst);
+    let ok = crate::platform::win32::copy_text_to_clipboard(text);
+    if !ok {
+        IS_INTERNAL_CLIPBOARD_COPY.store(false, Ordering::SeqCst);
     }
-    false
+    ok
 }
 
 #[cfg(test)]
@@ -2197,7 +2011,10 @@ mod tests {
         let item = ShelfItem::from_text(text.to_string());
         assert_eq!(item.kind, ShelfItemKind::Text(text.to_string()));
         assert!(item.name.contains("Halo ini testing"));
-        assert_eq!(item.size_formatted, format!("{} chars", text.chars().count()));
+        assert_eq!(
+            item.size_formatted,
+            format!("{} chars", text.chars().count())
+        );
         assert_eq!(item.icon_width, 32);
         assert_eq!(item.icon_height, 32);
         assert_eq!(item.icon_pixels.len(), 32 * 32);
@@ -2236,7 +2053,7 @@ mod tests {
         let fmt = FORMATETC {
             cfFormat: 13,
             ptd: std::ptr::null_mut(),
-            dwAspect: DVASPECT_CONTENT.0 as u32,
+            dwAspect: DVASPECT_CONTENT.0,
             lindex: -1,
             tymed: TYMED_HGLOBAL.0 as u32,
         };
@@ -2261,7 +2078,7 @@ mod tests {
         let fmt_plain = FORMATETC {
             cfFormat: get_cf_text_plain(),
             ptd: std::ptr::null_mut(),
-            dwAspect: DVASPECT_CONTENT.0 as u32,
+            dwAspect: DVASPECT_CONTENT.0,
             lindex: -1,
             tymed: TYMED_HGLOBAL.0 as u32,
         };
@@ -2286,7 +2103,7 @@ mod tests {
         let fmt_hdrop = FORMATETC {
             cfFormat: 15,
             ptd: std::ptr::null_mut(),
-            dwAspect: DVASPECT_CONTENT.0 as u32,
+            dwAspect: DVASPECT_CONTENT.0,
             lindex: -1,
             tymed: TYMED_HGLOBAL.0 as u32,
         };
@@ -2323,7 +2140,10 @@ mod tests {
         };
         let mut dib = Vec::with_capacity(40 + (w * h * 4) as usize);
         let bih_bytes = unsafe {
-            std::slice::from_raw_parts(&bih as *const _ as *const u8, std::mem::size_of::<BITMAPINFOHEADER>())
+            std::slice::from_raw_parts(
+                &bih as *const _ as *const u8,
+                std::mem::size_of::<BITMAPINFOHEADER>(),
+            )
         };
         dib.extend_from_slice(bih_bytes);
         for _ in 0..(w * h) {
@@ -2360,12 +2180,20 @@ mod tests {
     fn test_shelf_upgrade_recent_temp_capture() {
         let mut shelf = FileShelf::new();
         let temp_path = shelf_captures_dir().join("Screenshot_TestTemp_120000.png");
-        let temp_item = ShelfItem::from_image_with_thumb(temp_path.clone(), (vec![0xFFFFFFFF; 16 * 16], 16, 16), 1024);
+        let temp_item = ShelfItem::from_image_with_thumb(
+            temp_path.clone(),
+            (vec![0xFFFFFFFF; 16 * 16], 16, 16),
+            1024,
+        );
         shelf.add(temp_item);
         assert_eq!(shelf.items.len(), 1);
 
         let final_path = std::env::temp_dir().join("Screenshot_TestFinal.png");
-        let final_item = ShelfItem::from_image_with_thumb(final_path.clone(), (vec![0xFF00FF00; 16 * 16], 16, 16), 2048);
+        let final_item = ShelfItem::from_image_with_thumb(
+            final_path.clone(),
+            (vec![0xFF00FF00; 16 * 16], 16, 16),
+            2048,
+        );
         let replaced = shelf.upgrade_recent_temp_capture(final_item);
 
         assert_eq!(replaced, Some(temp_path));
