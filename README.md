@@ -1,174 +1,138 @@
 <div align="center">
 
-# NotDynamicIsland 🏝️
+# NotDynamicIsland
 
-**A featherweight, native Dynamic Island, Dock & System Tray companion for Windows 10 & 11, crafted in pure Rust.**
-
-[![XERJ Corpus Hub contributor](https://hub.xerj.org/contributors/Sarashinaa/badge.svg)](https://hub.xerj.org/contributors/Sarashinaa)
+**Native Dynamic Island, Liquid Glass Dock, and System Tray for Windows 10 and 11, written in pure Rust.**
 
 [![Release](https://img.shields.io/github/v/release/Sarashinaa/NotDynamicIsland?color=0A84FF&label=Release&style=flat-square)](https://github.com/Sarashinaa/NotDynamicIsland/releases/latest)
 [![Rust](https://img.shields.io/badge/Rust-2024_Edition-DEA584?style=flat-square&logo=rust)](https://www.rust-lang.org/)
 [![Platform](https://img.shields.io/badge/Platform-Windows_10_%7C_11-0078D4?style=flat-square&logo=windows)](https://microsoft.com/windows)
-[![Memory](https://img.shields.io/badge/RAM_Usage-%3C_10_MB_Idle-brightgreen?style=flat-square)]()
 [![Binary Size](https://img.shields.io/badge/Binary_Size-%3C_1.5_MB-blueviolet?style=flat-square)]()
-[![Lifetime Views](https://img.shields.io/endpoint?url=https%3A%2F%2Fsarashinaa.github.io%2Frepo-analytics%2Fbadges%2FNotDynamicIsland-views.json&style=flat-square)](https://sarashinaa.github.io/repo-analytics/?repo=NotDynamicIsland)
 [![License](https://img.shields.io/badge/License-MIT-lightgrey?style=flat-square)](LICENSE)
-
-<br />
+[![XERJ Corpus Hub contributor](https://hub.xerj.org/contributors/Sarashinaa/badge.svg)](https://hub.xerj.org/contributors/Sarashinaa)
 
 <p align="center">
-  <a href="#-overview">Overview</a> •
-  <a href="#-key-features">Key Features</a> •
-  <a href="#-performance--resource-profile">Performance</a> •
-  <a href="#-getting-started">Getting Started</a> •
-  <a href="#-shortcuts--controls">Controls</a> •
-  <a href="#-building-from-source">Build</a>
+  <a href="#overview">Overview</a> |
+  <a href="#features">Features</a> |
+  <a href="#performance">Performance</a> |
+  <a href="#getting-started">Getting Started</a> |
+  <a href="#architecture">Architecture</a> |
+  <a href="#building-from-source">Build</a>
 </p>
 
-<br />
-
-<a href="https://sarashinaa.github.io/repo-analytics/?repo=NotDynamicIsland" title="Open interactive lifetime traffic & release downloads dashboard">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://sarashinaa.github.io/repo-analytics/cards/NotDynamicIsland-dark.svg" />
-    <source media="(prefers-color-scheme: light)" srcset="https://sarashinaa.github.io/repo-analytics/cards/NotDynamicIsland-light.svg" />
-    <img alt="NotDynamicIsland Lifetime Traffic & Growth" src="https://sarashinaa.github.io/repo-analytics/cards/NotDynamicIsland-dark.svg" width="820" />
-  </picture>
-</a>
-
----
+![NotDynamicIsland Preview](assets/social-preview.png)
 
 </div>
 
-<br />
-
-## ✦ Overview
-
-**NotDynamicIsland** brings a cohesive, context-aware Dynamic Island, modular Liquid Glass Dock, and detached System Tray Island to Windows 10 & 11 with uncompromising engineering discipline. Built in pure Rust with **zero web runtimes** (no Electron, no WebView2, no Chromium), it pairs native **`Windows.UI.Composition` (DirectComposition)** GPU backdrop blur with a bespoke Signed Distance Field (SDF) UI rasterizer and damped spring physics.
-
-The result is a responsive desktop environment companion running natively at **60–240Hz+** during motion while dropping to **0.0% idle CPU**, keeping working-set RAM **under 10 MB** at rest, and compiling into a single **~1.1 MB** standalone executable.
-
-<br />
-
 ---
 
-## ✦ Key Features
+## Overview
 
-### 💎 GPU Liquid Glass, Multi-Monitor & High-Refresh Kinetics
-- **Native DirectComposition GPU Blur**: Hardware-accelerated `HostBackdropBlur` + `D2D1GaussianBlur` via `Windows.UI.Composition`, fed by a fixed reusable `D3D11_USAGE_STAGING` dirty-rect texture (`SetMaximumFrameLatency(1)`) for zero staging pool growth—plus an automatic GDI optical-blur fallback on legacy systems.
-- **Dual Optical Materials & Shape Modes**: Toggle between **Top Notch** and **Floating Pill**, and switch smoothly between **Dark Obsidian** and **Crystal-Clear Light** Liquid Glass.
-- **Background-Adaptive Contrast**: Samples real-time ITU-R BT.601 background luminance (`> 135.0` vs `<= 135.0`) independently across the notch, dock, tray, and floating sub-pills so typography and icons stay legible on any window or wallpaper.
-- **60–240Hz+ Frame Pacing & Zero Idle Tax**: Dynamically adapts to the active monitor refresh rate (`MonitorFromWindow`) using high-resolution waitable timers (`CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`) during animation, and halts ticks cleanly at rest for **0.0% idle CPU**.
-- **Per-Monitor V2 DPI Scaling**: Crisp native scaling across mixed-DPI, 1080p, 2K, and 4K multi-monitor setups (`Auto` / manual scale preferences & Follow-Cursor targeting).
-- **On-Demand GDI Glyph Fallback**: Keeps only Segoe UI resident (`~1.8 MB`) and rasterizes Japanese, Korean, Chinese, and symbol glyphs lazily via Win32 `GetGlyphOutlineW` without bloating process memory.
+NotDynamicIsland puts a context-aware Dynamic Island, an optional bottom Dock, and a detached System Tray capsule on Windows 10 and 11. It compiles to a single portable executable (`~1.3 MB`, CI-enforced under `1.5 MB`) with no Electron, no WebView2, and no external runtime dependencies.
 
-<br />
+Rendering combines native `Windows.UI.Composition` (DirectComposition) GPU backdrop blur with a custom SDF UI rasterizer and damped spring physics. When idle, the message loop sleeps in `MsgWaitForMultipleObjectsEx` / `WaitMessage` for `0.0%` CPU and zero frame uploads.
 
-### 🎵 Media Controller & Live Synced Lyrics
-- **Universal Session Tracking**: Integrates with Windows Global System Media Transport Controls (GSMTC) for Spotify, Apple Music, YouTube Music, Tidal, Foobar2000, and browsers.
-- **Live Resting Notch Lyrics**: Displays synchronized lyrics directly inside the closed pill while music plays, with width hysteresis to prevent distracting pill jitter plus YouTube/Spotify title cleaning for accurate LRCLIB matches.
-- **Edge-Faded Full Lyrics Card & Romanization (`RO`)**: Smooth scroll animation, clickable timeline/lyrics seek, and transliteration support for Japanese and Korean tracks.
-- **Interactive Scrubbing**: Precision progress bar with draggable thumb knob and ±5 second seek buttons (`↺ 5` / `↻ 5`).
+## Features
 
-<br />
+### Liquid Glass, Multi-Monitor, and High Refresh Rate
+- **DirectComposition GPU Backdrop Blur**: Hardware-accelerated `HostBackdropBlur` + `D2D1GaussianBlur` fed by a reusable dirty-rect staging texture (`SetMaximumFrameLatency(1)`), with automatic GDI optical-blur fallback on systems where host backdrop is unavailable or restricted by Energy Saver.
+- **Materials and Shapes**: Switch between **Top Notch** and **Floating Pill**, and between **Dark Obsidian** and **Frosted Light**.
+- **Background-Adaptive Contrast**: Samples ITU-R BT.601 luminance (`> 135.0` vs `<= 135.0`) independently for the notch, dock, tray, and floating sub-pills so text and icons remain legible on any wallpaper or window.
+- **Display-Matched Frame Pacing**: Reads the refresh rate of the monitor hosting the island (`MonitorFromWindow`) and paces active springs with `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`. Resting live audio waves cap at `30Hz`, System Tray caps at `60Hz`, and Dock hover magnification runs at native monitor refresh rate on GPU backdrop (capped at `60Hz` on GDI fallback).
+- **Per-Monitor V2 DPI Scaling**: Supports mixed-DPI 1080p, 1440p, and 4K displays, with Follow Cursor and per-monitor targeting.
+- **Lazy Glyph Fallback**: Keeps only Segoe UI resident and rasterizes CJK, Hangul, and symbol glyphs on demand via Win32 `GetGlyphOutlineW`.
 
-### 🪟 Modular Liquid Glass Dock & System Tray Island
-- **Liquid Glass Dock**: Toggleable bottom Dock with cosine-bell hover magnification, drag-to-reorder pinned apps, running indicator dots, launch bounce, and **256px area-averaged icon supersampling** (`64px` mipmaps) for razor-sharp diagonal edges.
-- **Multi-Window Hover Switcher**: Non-activating (`MA_NOACTIVATE`) Liquid Glass card listing open windows/profiles on multi-window apps with active/minimized status dots, direct focus switching, and window close buttons.
-- **Detached System Tray Island**: Compact bottom-right capsule housing Hidden Icons overflow (`^`) with multi-monitor secondary taskbar suppression, Network/Volume/Battery indicators, Clock/Date, Notification badge, and Fluent-styled Liquid Glass context menus.
+### Media Controls and Synced Lyrics
+- **GSMTC Integration**: Tracks Spotify, Apple Music, YouTube Music, Tidal, Foobar2000, and browser media sessions.
+- **Resting Notch Lyrics**: Shows synchronized lyrics directly in the closed pill with width hysteresis to reduce horizontal jitter.
+- **Full Lyrics Card and Romanization**: Smooth edge-faded scroll, clickable lyric lines for seeking, draggable progress scrubber, +/-5s seek buttons, and `RO` romanization for Japanese and Korean tracks.
 
-<br />
+### Modular Dock and System Tray Island
+- **Liquid Glass Dock**: Optional bottom dock with cosine-bell hover magnification, drag-to-reorder pins, running indicator dots, launch bounce, and 256px area-averaged icon supersampling.
+- **Multi-Window Hover Switcher**: Non-activating (`MA_NOACTIVATE`) card for apps with multiple open windows or browser profiles, supporting direct focus switching and window closing.
+- **System Tray Island**: Detached bottom-right capsule with hidden-icon overflow (`^`) and Touch Keyboard fallback, network/volume/battery indicators, dynamic Windows 11-style battery colors, clock/date, and notification badge.
 
-### 🗂️ Productivity Deck & Hardware OSDs
-- **Animated Drop Shelf**: Drag up to 5 files, images, or text snippets onto the notch to auto-open an animated drop landing zone; drag items seamlessly back out into browsers, chat apps, or Explorer via native OLE `DoDragDrop` without stutter.
-- **Live Weather**: Hybrid geolocation pipeline (pinned city, Windows Geolocation, and HTTPS multi-provider fallback) with temperature, condition, high/low, humidity, and wind speed.
-- **To-Do List, Calendar & Pomodoro Timer**: Native text input engine with Word/Notepad shortcuts, private HTTPS Google Calendar iCal sync (`%APPDATA%\NotDynamicIsland\calendar_sync.txt`), and Pomodoro / Stopwatch presets.
-- **Quick Tools & Groq AI Assistant**: Screen Snip (`Win+Shift+S` with markup toast click), Screen Eyedropper, Mic Mute toggle, and Groq-powered AI assistant with natural-language app/music launching.
-- **Native Hardware OSDs**: Event-driven WASAPI volume HUD, Battery ring, Display Brightness HUD, and Microphone/Camera privacy dot indicators rendered as non-intrusive floating sub-pills.
+### Productivity Deck and System HUDs
+- **Animated Drop Shelf**: Drag up to 5 files, images, or text snippets onto the notch and drag them back out into Explorer, browsers, or chat apps via native OLE `DoDragDrop`.
+- **Weather**: Tiered location lookup (manual pinned city with non-destructive geocoding, Windows native geolocation, and HTTPS IP fallback) with current conditions, high/low, humidity, and wind speed.
+- **To-Do, Calendar, and Timer**: Unified `TextInput` widget with standard Windows shortcuts, HTTPS-only Google Calendar iCal sync (`%APPDATA%\NotDynamicIsland\calendar_sync.txt`), Pomodoro presets, and stopwatch.
+- **Quick Tools and AI Assistant**: Screen snip (`Win+Shift+S` with markup toast click), screen eyedropper, microphone mute toggle, and optional Groq-powered assistant (`%USERPROFILE%\.groq\api_key` or `%APPDATA%\NotDynamicIsland\groq_key.txt`).
+- **Event-Driven OSDs**: WASAPI volume HUD, per-app media volume control, battery/charging ring, brightness HUD, and microphone/camera privacy dots rendered as floating sub-pills.
+- **Built-in Updater**: In-island Liquid Glass update card with SHA-256 verification and atomic binary swap with rollback.
 
-<br />
+## Performance
 
----
-
-## ✦ Performance & Resource Profile
-
-Engineered for users who want flagship glassmorphism without sacrificing system memory or battery life.
-
-| Metric | NotDynamicIsland (Pure Rust) | Typical Electron Widget | Native WinUI 3 App |
+| Metric | NotDynamicIsland | Typical Electron Widget | Native WinUI 3 App |
 | :--- | :---: | :---: | :---: |
-| **Idle / Closed Playback RAM** | **~5 – 10 MB** *(active expanded ~10 – 16 MB)* | ~150 – 350 MB | ~60 – 120 MB |
-| **Idle CPU Usage** | **0.0%** *(Event-driven `MsgWaitForMultipleObjectsEx`)* | 0.8% – 3.5% | 0.2% – 1.0% |
-| **Release Binary Footprint** | **~1.1 MB** *(< 1.5 MB CI-enforced standalone .exe)* | ~120 MB+ | ~45 MB+ |
-| **Backdrop Engine** | **Native DirectComposition GPU** *(+ GDI fallback)* | Chromium compositor | WinUI Visuals |
-| **Cold Launch Time** | **< 50 ms** | 1,800 – 3,500 ms | 600 – 1,200 ms |
-| **External Runtimes** | **None** *(Pure Win32 + OS APIs)* | Node.js + Chromium | .NET + Windows App SDK |
+| **Idle Working Set RAM** | **~12-20 MB** *(GPU)* / **< 10 MB** *(GDI fallback)* | ~150-350 MB | ~60-120 MB |
+| **Idle CPU Usage** | **0.0%** *(event-driven Win32 loop)* | 0.8%-3.5% | 0.2%-1.0% |
+| **Release Binary Size** | **~1.3 MB** *(CI limit: `< 1.5 MB`)* | ~120 MB+ | ~45 MB+ |
+| **Backdrop Engine** | **DirectComposition GPU** *(+ GDI fallback)* | Chromium compositor | WinUI Visuals |
+| **External Runtimes** | **None** *(pure Win32 + OS APIs)* | Node.js + Chromium | .NET + Windows App SDK |
 
-<br />
-
----
-
-## ✦ Shortcuts & Controls
+## Controls
 
 | Action | Interaction |
 | :--- | :--- |
-| **Expand / Collapse Island** | Hover over the notch (auto-expands Shelf when dragging files over it) |
-| **Toggle Light / Dark Glass** | Click the kinetic Sun / Moon switch on the expanded panel |
-| **Cycle Functional Pages** | Click top navbar tabs, `<` / `>` buttons, or scroll horizontally |
-| **Open Full Synced Lyrics** | Click the lyrics icon `💬` on the music card (or `RO` for Romanization) |
-| **Stage or Extract Shelf Items** | Drag files/text/images over the notch to drop; drag cards out into any target app |
-| **Multi-Window Switcher** | Hover over any multi-window Dock app icon to switch or close individual windows |
-| **Context Menu & Dock Toggle** | Right-click the Notch, Dock, or Tray Island for settings, Display targeting, DPI scaling & Exit |
+| **Expand / Collapse Island** | Hover over the notch (dragging files over it opens Shelf automatically) |
+| **Switch Glass Theme** | Click the sun/moon switch in the expanded panel |
+| **Navigate Pages** | Click top navbar tabs, `<` / `>` buttons, or scroll horizontally |
+| **Open Synced Lyrics** | Click the lyrics icon on the music card (or `RO` for romanization) |
+| **Use Drop Shelf** | Drag files/text/images onto the notch; drag cards out to any app |
+| **Multi-Window Switcher** | Hover over a running Dock icon with multiple windows |
+| **Settings & Dock Toggle** | Right-click the Notch, Dock, or Tray for display, DPI, theme, startup, update, and exit options |
 
-<br />
+## Getting Started
 
----
+1. Download **`NotDynamicIsland-windows-x64.zip`** (or standalone `not_dynamic_island.exe`) from [Latest Releases](https://github.com/Sarashinaa/NotDynamicIsland/releases/latest).
+2. Extract and run `not_dynamic_island.exe`. The notch anchors to the top of your active monitor.
+3. Optional: enable **Start with Windows** (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run`) directly from the right-click context menu.
 
-## ✦ Getting Started
+### Configuration and Privacy
 
-### Ready-to-Run (No Installation Required)
+All user files are stored outside the repository under `%APPDATA%\NotDynamicIsland\` (or `%LOCALAPPDATA%\NotDynamicIsland\` for temporary shelf captures and caches):
+- `tasks.json`, `calendar_sync.txt` (HTTPS only), `weather_location.txt`, `island_shape.txt`, `glass_theme.txt`, `resting_lyrics.txt`, and `dock_config.json`
+- Optional Groq API key: `%USERPROFILE%\.groq\api_key` or `%APPDATA%\NotDynamicIsland\groq_key.txt`
 
-1. Head to the [Latest Releases](https://github.com/Sarashinaa/NotDynamicIsland/releases/latest) page.
-2. Download **`NotDynamicIsland-windows-x64.zip`** (or standalone `not_dynamic_island.exe`).
-3. Extract and double-click `not_dynamic_island.exe`. The notch anchors to the top of your active monitor (switch between Follow Cursor, specific displays, or enable/disable the Dock anytime via right-click menu).
+Clipboard previews respect Windows clipboard privacy markers (`ExcludeClipboardContentFromMonitorProcessing`, `Clipboard Viewer Ignore`, and `CanIncludeInClipboardHistory == 0`).
 
-> [!TIP]
-> **Start on Windows Boot**: Press `Win + R`, type `shell:startup`, and place a shortcut to `not_dynamic_island.exe` inside.
+## Architecture
 
-### User Configuration & Privacy
+```text
+src/
+  main.rs              Thin entrypoint delegating to app::run()
+  app/                 UI-thread RefCell<Option<App>> state, message loop, window procs,
+                       frame pacing, WinEvent hooks, menus, clipboard, and shelf bridge
+  platform/            Shared Win32 helpers: centralized WM_APP IDs, paths, ComGuard,
+                       WinHTTP client, RFC 3986 URL encoding, and bounded JSON scanner
+  physics/             Damped second-order Spring and SpringRect solvers
+  render/              SDF primitives, icons, pixel buffer, backdrop blur/luminance probe,
+                       and fontdue + lazy GDI text renderer
+  window/              Win32 layered window wrapper and DirectComposition GPU compositor
+  ui/                  State machine, TextInput engine, glass surface helpers, Dock/Tray UI,
+                       glass context menu, hover switcher, and modular layout/ cards
+  system/              OS integrations: GSMTC, WASAPI, power, brightness, notifications,
+                       privacy, network, weather, calendar, todo, shelf OLE, updater, and dock/
+```
 
-Personal runtime settings (saved pins, to-do tasks, pinned city, private `calendar_sync.txt`, and optional Groq API key) are stored outside the repository under `%APPDATA%\NotDynamicIsland\` (or `%USERPROFILE%\.groq\api_key`). Google Calendar iCal sync strictly enforces HTTPS links.
-
-<br />
-
----
-
-## ✦ Building from Source
+## Building from Source
 
 ### Prerequisites
 - Windows 10 or 11 (`x86_64`)
-- [Rust Toolchain](https://rustup.rs/) (Stable channel, Rust 2024 Edition)
+- [Rust stable toolchain](https://rustup.rs/) (Rust 2024 Edition, MSRV `1.85`)
 
 ```powershell
-# 1. Clone the repository
 git clone https://github.com/Sarashinaa/NotDynamicIsland.git
 cd NotDynamicIsland
 
-# 2. Run the unit test suite (170 tests covering layouts, parsers, downscalers, DPI, and GPU interop)
+cargo fmt --all -- --check
+cargo clippy --all-targets -- -D warnings
 cargo test
-
-# 3. Build optimized LTO release binary (< 1.5 MB)
 cargo build --release
 ```
 
-The compiled standalone executable will be generated at `target\release\not_dynamic_island.exe`. See [CONTRIBUTING.md](CONTRIBUTING.md) if you plan to submit Pull Requests.
+The standalone release binary is output at `target\release\not_dynamic_island.exe`. See [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request.
 
-<br />
+## License
 
----
-
-## ✦ Architecture & License
-
-- **Language**: 100% Pure Rust (`windows-rs`) with zero heavyweight GUI dependencies.
-- **Compositor**: Native `Windows.UI.Composition` (`HostBackdropBlur` + `D2D1GaussianBlur`) + D3D11 SwapChain dirty-rect staging upload, backed by a CPU SDF UI rasterizer and automatic GDI fallback.
-- **Physics**: Second-order mass-spring-damper animation loop paced at display refresh rates (`60Hz–240Hz+`).
-
-This project is licensed under the [MIT License](LICENSE).
+Licensed under the [MIT License](LICENSE).

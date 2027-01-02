@@ -34,26 +34,26 @@ jobs:
               NotDynamicIsland for Windows
           ==================================================
 
-          Cara Pakai:
-          1. Tinggal double-click file 'not_dynamic_island.exe'.
-          2. Notch Dynamic Island akan langsung muncul di bagian atas layar monitor.
-          3. Fitur Utama:
-             - Native DirectComposition GPU Backdrop Blur (+ GDI fallback)
-             - Media Controller, Live Resting Lyrics & Full Synced Lyrics (RO Romaji)
-             - Modular Liquid Glass Dock, Multi-Window Hover Switcher & System Tray Island
-             - Animated Drop Shelf (Drag-in & OLE Drag-out hingga 5 item)
-             - To-Do List, Calendar (HTTPS iCal Sync), Focus Timer & Stopwatch
-             - Groq AI Assistant, Screen Snip (+ Markup click), Eyedropper & Mic Mute
-             - Per-Monitor V2 DPI Scaling (1080p/2K/4K) & High-Refresh 60-240Hz+
-             - One-Click Auto-Updater (native Liquid Glass card, SHA-256 verification & auto-restart)
-             - Inline Pin Weather City with non-destructive geocoding
-          4. Navigasi:
-             - Scroll / klik tab navbar atas atau panah < / > untuk berpindah halaman.
-             - Drag file atau teks ke atas notch untuk langsung membuka & menjatuhkan ke Shelf.
-             - Klik kanan pada Notch, Dock, atau Tray untuk pengaturan Display, DPI, Tema, Update & Exit.
+          Quick Start:
+          1. Double-click 'not_dynamic_island.exe' (no installer required).
+          2. The Dynamic Island notch appears at the top of your active monitor.
+          3. Key Features:
+             - Native DirectComposition GPU Backdrop Blur (with GDI fallback)
+             - Media Controller, Resting Lyrics, and Synced Lyrics (with RO Romanization)
+             - Toggleable Liquid Glass Dock, Multi-Window Switcher, and System Tray Island
+             - Animated Drop Shelf (drag in and OLE drag out, up to 5 items)
+             - To-Do List, Calendar (HTTPS iCal sync), Focus Timer, and Stopwatch
+             - Optional Groq AI Assistant, Screen Snip, Eyedropper, and Mic Mute
+             - Per-Monitor V2 DPI Scaling (1080p/1440p/4K) and 60-240Hz+ pacing
+             - Built-in Liquid Glass Updater (SHA-256 verification and rollback)
+             - Non-destructive Weather City pinning
+          4. Controls:
+             - Click top navbar tabs, < / >, or scroll horizontally to switch pages.
+             - Drag files, images, or text over the notch to drop into Shelf.
+             - Right-click the Notch, Dock, or Tray for Display, DPI, Theme, Startup, Update, and Exit.
 
-          Tidak butuh install apa pun, portable (< 1.5 MB, < 10 MB idle RAM, 0.0% idle CPU).
-          Pengaturan pribadi (tasks, calendar_sync.txt, dll.) tersimpan di %APPDATA%\NotDynamicIsland\.
+          Portable single executable (< 1.5 MB, ~12-20 MB GPU / < 10 MB GDI idle RAM, 0.0% idle CPU).
+          User data (tasks, calendar_sync.txt, settings) is stored in %APPDATA%\NotDynamicIsland\.
           "@ | Out-File -FilePath dist/README.txt -Encoding utf8
           Compress-Archive -Path dist/* -DestinationPath NotDynamicIsland-windows-x64.zip -Force
 
