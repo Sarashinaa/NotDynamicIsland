@@ -5,7 +5,10 @@ fn main() {
         let mut res = winres::WindowsResource::new();
         res.set_icon("app_icon.ico");
         res.set("ProductName", "NotDynamicIsland");
-        res.set("FileDescription", "NotDynamicIsland - Windows Native Desktop Island");
+        res.set(
+            "FileDescription",
+            "NotDynamicIsland - Windows Native Desktop Island",
+        );
         res.set("LegalCopyright", "Copyright (c) 2026 Sarashinaa");
         res.set_manifest(
             r#"<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0" xmlns:asmv3="urn:schemas-microsoft-com:asm.v3">
