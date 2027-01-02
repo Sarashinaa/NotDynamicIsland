@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use std::sync::{
-    atomic::{AtomicBool, AtomicU64, Ordering},
     Arc, Mutex, RwLock,
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
@@ -9,10 +9,19 @@ use std::time::{Duration, Instant, SystemTime};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
-use crate::system::calendar::fetch_url_native;
+use crate::platform::com::ComGuard;
+use crate::platform::http::{DEFAULT_USER_AGENT, http_get_text};
+use crate::platform::json::extract_object_slice;
+use crate::platform::paths::app_data_dir;
+use crate::platform::url::url_encode;
 
-pub const WM_APP_WEATHER_UPDATED: u32 = 0x8010;
-pub const WM_APP_WEATHER_PIN_RESULT: u32 = 0x8034;
+fn fetch_url_native(url: &str) -> Result<String, String> {
+    const MAX_WEATHER_BYTES: usize = 512 * 1024;
+    http_get_text(url, DEFAULT_USER_AGENT, &[], MAX_WEATHER_BYTES, 10_000)
+}
+
+pub const WM_APP_WEATHER_UPDATED: u32 = crate::platform::messages::WM_APP_WEATHER_UPDATED;
+pub const WM_APP_WEATHER_PIN_RESULT: u32 = crate::platform::messages::WM_APP_WEATHER_PIN_RESULT;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum WeatherPinOutcome {
@@ -145,7 +154,11 @@ impl WeatherInfo {
         if !self.is_loaded {
             "H: --°  L: --°".to_string()
         } else {
-            format!("H: {:.0}°  L: {:.0}°", self.temp_max.round(), self.temp_min.round())
+            format!(
+                "H: {:.0}°  L: {:.0}°",
+                self.temp_max.round(),
+                self.temp_min.round()
+            )
         }
     }
 
@@ -184,30 +197,6 @@ pub struct WeatherManager {
     worker_thread: Arc<RwLock<Option<thread::Thread>>>,
 }
 
-struct ComMtaGuard(bool);
-
-impl ComMtaGuard {
-    fn init() -> Self {
-        let hr = unsafe {
-            windows::Win32::System::Com::CoInitializeEx(
-                None,
-                windows::Win32::System::Com::COINIT_MULTITHREADED,
-            )
-        };
-        Self(hr.is_ok())
-    }
-}
-
-impl Drop for ComMtaGuard {
-    fn drop(&mut self) {
-        if self.0 {
-            unsafe {
-                windows::Win32::System::Com::CoUninitialize();
-            }
-        }
-    }
-}
-
 enum GeocodeOutcome {
     Found(f32, f32, String),
     NotFound,
@@ -242,7 +231,7 @@ impl WeatherManager {
         let worker_handle = thread::Builder::new()
             .name("WeatherWorker".to_string())
             .spawn(move || {
-                let _com_guard = ComMtaGuard::init();
+                let _com_guard = ComGuard::init_mta();
                 let hwnd = HWND(hwnd_val as *mut _);
                 if let Ok(mut g) = worker_thread_clone.write() {
                     *g = Some(thread::current());
@@ -606,12 +595,7 @@ impl Drop for WeatherManager {
 }
 
 fn get_app_data_dir() -> PathBuf {
-    let app_data = std::env::var("APPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("."));
-    let island_dir = app_data.join("NotDynamicIsland");
-    let _ = std::fs::create_dir_all(&island_dir);
-    island_dir
+    app_data_dir()
 }
 
 fn get_cache_file_path() -> Option<PathBuf> {
@@ -918,16 +902,52 @@ fn load_cache_from_path(path: &std::path::Path) -> Option<(f32, f32, String, Wea
                         city = val.to_string();
                     }
                 }
-                "lat" => if let Ok(val) = v.trim().parse() { lat = Some(val); },
-                "lon" => if let Ok(val) = v.trim().parse() { lon = Some(val); },
-                "temperature" => if let Ok(val) = v.trim().parse() { temperature = val; },
-                "apparent_temperature" => if let Ok(val) = v.trim().parse() { apparent_temperature = val; },
-                "weather_code" => if let Ok(val) = v.trim().parse() { weather_code = val; },
+                "lat" => {
+                    if let Ok(val) = v.trim().parse() {
+                        lat = Some(val);
+                    }
+                }
+                "lon" => {
+                    if let Ok(val) = v.trim().parse() {
+                        lon = Some(val);
+                    }
+                }
+                "temperature" => {
+                    if let Ok(val) = v.trim().parse() {
+                        temperature = val;
+                    }
+                }
+                "apparent_temperature" => {
+                    if let Ok(val) = v.trim().parse() {
+                        apparent_temperature = val;
+                    }
+                }
+                "weather_code" => {
+                    if let Ok(val) = v.trim().parse() {
+                        weather_code = val;
+                    }
+                }
                 "is_day" => is_day = v.trim() == "1",
-                "relative_humidity" => if let Ok(val) = v.trim().parse() { relative_humidity = val; },
-                "wind_speed" => if let Ok(val) = v.trim().parse() { wind_speed = val; },
-                "temp_max" => if let Ok(val) = v.trim().parse() { temp_max = val; },
-                "temp_min" => if let Ok(val) = v.trim().parse() { temp_min = val; },
+                "relative_humidity" => {
+                    if let Ok(val) = v.trim().parse() {
+                        relative_humidity = val;
+                    }
+                }
+                "wind_speed" => {
+                    if let Ok(val) = v.trim().parse() {
+                        wind_speed = val;
+                    }
+                }
+                "temp_max" => {
+                    if let Ok(val) = v.trim().parse() {
+                        temp_max = val;
+                    }
+                }
+                "temp_min" => {
+                    if let Ok(val) = v.trim().parse() {
+                        temp_min = val;
+                    }
+                }
                 _ => {}
             }
         }
@@ -938,16 +958,16 @@ fn load_cache_from_path(path: &std::path::Path) -> Option<(f32, f32, String, Wea
         return None;
     }
 
-    let modified_time = std::fs::metadata(path)
-        .and_then(|m| m.modified())
-        .ok();
+    let modified_time = std::fs::metadata(path).and_then(|m| m.modified()).ok();
     let is_stale = modified_time
         .and_then(|t| SystemTime::now().duration_since(t).ok())
         .map(|d| d > Duration::from_secs(1800))
         .unwrap_or(true);
 
     let last_updated = if is_stale {
-        Instant::now().checked_sub(Duration::from_secs(1801)).unwrap_or_else(Instant::now)
+        Instant::now()
+            .checked_sub(Duration::from_secs(1801))
+            .unwrap_or_else(Instant::now)
     } else {
         Instant::now()
     };
@@ -1022,21 +1042,7 @@ pub fn is_valid_coords(lat: f32, lon: f32) -> bool {
 }
 
 pub fn url_encode_query(s: &str) -> String {
-    const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    let mut out = String::with_capacity(s.len());
-    for b in s.trim().as_bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(*b as char);
-            }
-            _ => {
-                out.push('%');
-                out.push(HEX[(b >> 4) as usize] as char);
-                out.push(HEX[(b & 0x0F) as usize] as char);
-            }
-        }
-    }
-    out
+    url_encode(s)
 }
 
 pub(crate) fn parse_ip_api_json_with_region(
@@ -1067,9 +1073,7 @@ pub fn parse_ip_api_json(json: &str) -> Option<(f32, f32, String)> {
     parse_ip_api_json_with_region(json).map(|(lat, lon, city, _)| (lat, lon, city))
 }
 
-pub(crate) fn parse_ipwho_json_with_meta(
-    json: &str,
-) -> Option<(f32, f32, String, Option<String>)> {
+pub(crate) fn parse_ipwho_json_with_meta(json: &str) -> Option<(f32, f32, String, Option<String>)> {
     if extract_json_bool(json, "success") != Some(true) {
         return None;
     }
@@ -1105,8 +1109,7 @@ pub(crate) fn haversine_km(lat1: f32, lon1: f32, lat2: f32, lon2: f32) -> f32 {
     let dlon = (lon2 - lon1).to_radians();
     let rlat1 = lat1.to_radians();
     let rlat2 = lat2.to_radians();
-    let a = (dlat * 0.5).sin().powi(2)
-        + rlat1.cos() * rlat2.cos() * (dlon * 0.5).sin().powi(2);
+    let a = (dlat * 0.5).sin().powi(2) + rlat1.cos() * rlat2.cos() * (dlon * 0.5).sin().powi(2);
     let c = 2.0 * a.clamp(0.0, 1.0).sqrt().atan2((1.0 - a).max(0.0).sqrt());
     EARTH_RADIUS_KM * c
 }
@@ -1124,10 +1127,7 @@ pub(crate) fn select_best_ip_geo(
             Some((lat, lon, city))
         }
         (None, None) => None,
-        (
-            Some((a_lat, a_lon, a_city, a_region)),
-            Some((w_lat, w_lon, w_city, w_capital)),
-        ) => {
+        (Some((a_lat, a_lon, a_city, a_region)), Some((w_lat, w_lon, w_city, w_capital))) => {
             if a_city.eq_ignore_ascii_case(&w_city) {
                 return Some((w_lat, w_lon, w_city));
             }
@@ -1147,10 +1147,8 @@ pub(crate) fn select_best_ip_geo(
             }
 
             if haversine_km(a_lat, a_lon, w_lat, w_lon) <= 35.0 {
-                let api_matches_rev =
-                    api_rev_city.is_some_and(|r| r.eq_ignore_ascii_case(&a_city));
-                let who_matches_rev =
-                    who_rev_city.is_some_and(|r| r.eq_ignore_ascii_case(&w_city));
+                let api_matches_rev = api_rev_city.is_some_and(|r| r.eq_ignore_ascii_case(&a_city));
+                let who_matches_rev = who_rev_city.is_some_and(|r| r.eq_ignore_ascii_case(&w_city));
                 if who_matches_rev && !api_matches_rev {
                     return Some((w_lat, w_lon, w_city));
                 }
@@ -1174,7 +1172,10 @@ pub(crate) fn select_best_ip_geo(
 
 pub fn parse_bigdatacloud_city(json: &str) -> Option<String> {
     for key in ["city", "locality", "principalSubdivision"] {
-        if let Some(val) = extract_json_str(json, key).map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(val) = extract_json_str(json, key)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             return Some(val.to_string());
         }
     }
@@ -1281,24 +1282,25 @@ pub fn extract_first_num_in_array(json: &str, key: &str) -> Option<f32> {
     after_bracket[..end_idx].parse::<f32>().ok()
 }
 
-/// Parses the Open-Meteo response into WeatherInfo without any external crate
+/// Parses the Open-Meteo response into WeatherInfo without any external crate.
+/// Slices cleanly to `"current":{...}` and `"daily":{...}` boundaries so missing keys never bleed.
 pub fn parse_open_meteo_json(json: &str) -> Option<WeatherInfo> {
-    let current_idx = json.find("\"current\":")?;
-    let current_slice = &json[current_idx..];
+    let current_slice = extract_object_slice(json, "current")?;
 
     let temperature = extract_json_num(current_slice, "temperature_2m")?;
-    let apparent_temperature = extract_json_num(current_slice, "apparent_temperature")
-        .unwrap_or(temperature);
+    let apparent_temperature =
+        extract_json_num(current_slice, "apparent_temperature").unwrap_or(temperature);
     let weather_code = extract_json_num(current_slice, "weather_code").unwrap_or(0.0) as u32;
     let is_day = extract_json_num(current_slice, "is_day").unwrap_or(1.0) >= 0.5;
-    let relative_humidity = extract_json_num(current_slice, "relative_humidity_2m").unwrap_or(70.0) as u32;
+    let relative_humidity =
+        extract_json_num(current_slice, "relative_humidity_2m").unwrap_or(70.0) as u32;
     let wind_speed = extract_json_num(current_slice, "wind_speed_10m").unwrap_or(0.0);
 
-    let daily_slice = json.find("\"daily\":").map(|idx| &json[idx..]).unwrap_or(json);
-    let temp_max = extract_first_num_in_array(daily_slice, "temperature_2m_max")
-        .unwrap_or(temperature + 3.0);
-    let temp_min = extract_first_num_in_array(daily_slice, "temperature_2m_min")
-        .unwrap_or(temperature - 3.0);
+    let daily_slice = extract_object_slice(json, "daily").unwrap_or("");
+    let temp_max =
+        extract_first_num_in_array(daily_slice, "temperature_2m_max").unwrap_or(temperature + 3.0);
+    let temp_min =
+        extract_first_num_in_array(daily_slice, "temperature_2m_min").unwrap_or(temperature - 3.0);
 
     Some(WeatherInfo {
         temperature,
@@ -1322,11 +1324,15 @@ mod tests {
 
     #[test]
     fn test_extract_json_primitives() {
-        let json = r#"{"city":"Jakarta","lat":-6.2146,"lon":106.8451,"temperature_2m_max":[33.5,32.1]}"#;
+        let json =
+            r#"{"city":"Jakarta","lat":-6.2146,"lon":106.8451,"temperature_2m_max":[33.5,32.1]}"#;
         assert_eq!(extract_json_str(json, "city"), Some("Jakarta"));
         assert_eq!(extract_json_num(json, "lat"), Some(-6.2146));
         assert_eq!(extract_json_num(json, "lon"), Some(106.8451));
-        assert_eq!(extract_first_num_in_array(json, "temperature_2m_max"), Some(33.5));
+        assert_eq!(
+            extract_first_num_in_array(json, "temperature_2m_max"),
+            Some(33.5)
+        );
     }
 
     #[test]
@@ -1362,7 +1368,7 @@ mod tests {
         assert_eq!(info.temperature, 26.2);
         assert_eq!(info.apparent_temperature, 32.8);
         assert_eq!(info.weather_code, 3);
-        assert_eq!(info.is_day, false);
+        assert!(!info.is_day);
         assert_eq!(info.relative_humidity, 96);
         assert_eq!(info.wind_speed, 2.2);
         assert_eq!(info.temp_max, 33.6);
@@ -1399,20 +1405,20 @@ mod tests {
         assert_eq!(lon, 139.69);
         assert_eq!(cached.temperature, 26.5);
         assert_eq!(cached.weather_code, 3);
-        assert_eq!(cached.is_loaded, true);
-        assert_eq!(cached.is_offline, true);
-        assert_eq!(cached.is_stale(), false);
+        assert!(cached.is_loaded);
+        assert!(cached.is_offline);
+        assert!(!cached.is_stale());
     }
 
     #[test]
     fn test_weather_stale_detection() {
         let mut info = WeatherInfo::default();
-        assert_eq!(info.is_stale(), false);
+        assert!(!info.is_stale());
 
         info.last_updated = Instant::now()
             .checked_sub(Duration::from_secs(1801))
             .unwrap_or_else(Instant::now);
-        assert_eq!(info.is_stale(), true);
+        assert!(info.is_stale());
     }
 
     #[test]
@@ -1450,14 +1456,25 @@ mod tests {
 
     #[test]
     fn test_parse_bigdatacloud_city() {
-        let with_city = r#"{"city":"Zurich","locality":"Altstadt","principalSubdivision":"Zurich Canton"}"#;
-        assert_eq!(parse_bigdatacloud_city(with_city), Some("Zurich".to_string()));
+        let with_city =
+            r#"{"city":"Zurich","locality":"Altstadt","principalSubdivision":"Zurich Canton"}"#;
+        assert_eq!(
+            parse_bigdatacloud_city(with_city),
+            Some("Zurich".to_string())
+        );
 
-        let with_locality = r#"{"city":"","locality":"North Harbor","principalSubdivision":"Bay State"}"#;
-        assert_eq!(parse_bigdatacloud_city(with_locality), Some("North Harbor".to_string()));
+        let with_locality =
+            r#"{"city":"","locality":"North Harbor","principalSubdivision":"Bay State"}"#;
+        assert_eq!(
+            parse_bigdatacloud_city(with_locality),
+            Some("North Harbor".to_string())
+        );
 
         let with_subdiv = r#"{"city":"","locality":"","principalSubdivision":"Midland"}"#;
-        assert_eq!(parse_bigdatacloud_city(with_subdiv), Some("Midland".to_string()));
+        assert_eq!(
+            parse_bigdatacloud_city(with_subdiv),
+            Some("Midland".to_string())
+        );
 
         assert_eq!(parse_bigdatacloud_city(r#"{"city":""}"#), None);
     }
@@ -1480,7 +1497,10 @@ mod tests {
     #[test]
     fn test_url_encode_query() {
         assert_eq!(url_encode_query("New York"), "New%20York");
-        assert_eq!(url_encode_query("  Zurich-North_1.0~ "), "Zurich-North_1.0~");
+        assert_eq!(
+            url_encode_query("  Zurich-North_1.0~ "),
+            "Zurich-North_1.0~"
+        );
         assert_eq!(url_encode_query("São Paulo"), "S%C3%A3o%20Paulo");
     }
 
@@ -1529,14 +1549,18 @@ mod tests {
             Some((47.3769, 8.5417, "Northwood".to_string()))
         );
 
-        let no_address = r#"[{"place_id":3,"lat":"34.693700","lon":"135.502300","name":"Harborview"}]"#;
+        let no_address =
+            r#"[{"place_id":3,"lat":"34.693700","lon":"135.502300","name":"Harborview"}]"#;
         assert_eq!(
             parse_nominatim_search_json(no_address),
             Some((34.6937, 135.5023, "Harborview".to_string()))
         );
 
         assert_eq!(parse_nominatim_search_json("[]"), None);
-        assert_eq!(parse_nominatim_search_json("<html>Rate Limited</html>"), None);
+        assert_eq!(
+            parse_nominatim_search_json("<html>Rate Limited</html>"),
+            None
+        );
     }
 
     #[test]

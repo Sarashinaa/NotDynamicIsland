@@ -1,16 +1,14 @@
 //! Synced Lyrics Fetcher & Synchronizer
 //! Uses LRCLIB (open lyrics database) via WinHTTP API
 
+use crate::platform::http::{DEFAULT_USER_AGENT, http_get_text};
+use crate::platform::json::parse_json_string_at;
+use crate::platform::paths::app_data_dir;
+use crate::platform::url::url_encode;
+use crate::system::romaji::{contains_cjk_or_hangul, fetch_google_romaji_all, offline_romanize};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use windows::core::{w, PCWSTR};
-use windows::Win32::Networking::WinHttp::{
-    WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpReadData,
-    WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetTimeouts,
-    WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_FLAG_SECURE,
-};
-use crate::system::romaji::{contains_cjk_or_hangul, fetch_google_romaji_all, offline_romanize};
 
 #[derive(Clone, Debug, Default)]
 pub struct SyncedLyrics {
@@ -150,9 +148,10 @@ impl LyricsManager {
         }
 
         let track_key = format!("{}||{}", title_clean, artist_clean);
-        let generation;
         {
-            let mut last = self.last_fetched_key.lock().unwrap();
+            let Ok(mut last) = self.last_fetched_key.lock() else {
+                return;
+            };
             if *last == track_key {
                 return; // already fetching/fetched
             }
@@ -164,12 +163,15 @@ impl LyricsManager {
                     ..Default::default()
                 });
             }
-            generation = self.version.fetch_add(1, Ordering::AcqRel) + 1;
+            self.version.fetch_add(1, Ordering::AcqRel);
         }
 
         // 1. Instant Cache Hit: check if lyrics (and romaji) are already cached on disk
         if let Some(cached) = load_lyrics_from_disk(&title_clean, &artist_clean) {
-            if !cached.has_cjk || (!cached.romaji_lines.is_empty() && cached.romaji_lines.len() == cached.lines.len()) {
+            if !cached.has_cjk
+                || (!cached.romaji_lines.is_empty()
+                    && cached.romaji_lines.len() == cached.lines.len())
+            {
                 if let Ok(mut lock) = self.current.lock() {
                     *lock = Arc::new(cached);
                 }
@@ -181,7 +183,6 @@ impl LyricsManager {
         let current_arc = self.current.clone();
         let key_arc = self.last_fetched_key.clone();
         let ver_arc = self.version.clone();
-        let _ = generation;
 
         thread::spawn(move || {
             let mut lyrics = fetch_lrclib_lyrics(&title_clean, &artist_clean);
@@ -190,7 +191,10 @@ impl LyricsManager {
                 return;
             }
 
-            let has_cjk = lyrics.lines.iter().any(|(_, text)| contains_cjk_or_hangul(text));
+            let has_cjk = lyrics
+                .lines
+                .iter()
+                .any(|(_, text)| contains_cjk_or_hangul(text));
             lyrics.has_cjk = has_cjk;
 
             if has_cjk {
@@ -237,10 +241,7 @@ impl LyricsManager {
 }
 
 fn get_cache_file_path(title: &str, artist: &str) -> Option<std::path::PathBuf> {
-    let app_data = std::env::var("APPDATA")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|_| std::path::PathBuf::from("."));
-    let cache_dir = app_data.join("NotDynamicIsland").join("lyrics_cache");
+    let cache_dir = app_data_dir().join("lyrics_cache");
     let _ = std::fs::create_dir_all(&cache_dir);
 
     let clean_artist = artist.trim();
@@ -310,7 +311,10 @@ fn save_lyrics_to_disk(title: &str, artist: &str, lyrics: &SyncedLyrics) {
     };
     let mut content = String::with_capacity(lyrics.lines.len() * 64);
     content.push_str(&format!("TITLE={}\n", title));
-    content.push_str(&format!("HAS_CJK={}\n", if lyrics.has_cjk { "1" } else { "0" }));
+    content.push_str(&format!(
+        "HAS_CJK={}\n",
+        if lyrics.has_cjk { "1" } else { "0" }
+    ));
     for (i, (t, orig)) in lyrics.lines.iter().enumerate() {
         let ro = if i < lyrics.romaji_lines.len() {
             &lyrics.romaji_lines[i].1
@@ -323,73 +327,9 @@ fn save_lyrics_to_disk(title: &str, artist: &str, lyrics: &SyncedLyrics) {
 }
 
 fn http_get_lrclib(path_str: &str) -> Option<String> {
-    let mut path_wide: Vec<u16> = path_str.encode_utf16().chain(std::iter::once(0)).collect();
-    let mut out = None;
-    unsafe {
-        let session = WinHttpOpen(
-            w!("NotDynamicIsland/1.0"),
-            WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
-            None,
-            None,
-            0,
-        );
-        if session.is_null() {
-            return None;
-        }
-        let _ = WinHttpSetTimeouts(session, 5000, 5000, 10000, 10000);
-
-        let connect = WinHttpConnect(session, w!("lrclib.net"), 443, 0);
-        if connect.is_null() {
-            let _ = WinHttpCloseHandle(session);
-            return None;
-        }
-
-        let request = WinHttpOpenRequest(
-            connect,
-            w!("GET"),
-            PCWSTR(path_wide.as_mut_ptr()),
-            None,
-            None,
-            std::ptr::null(),
-            WINHTTP_FLAG_SECURE,
-        );
-
-        if !request.is_null() {
-            let sent = WinHttpSendRequest(request, None, None, 0, 0, 0);
-            if sent.is_ok() {
-                let rec = WinHttpReceiveResponse(request, std::ptr::null_mut());
-                if rec.is_ok() {
-                    const MAX_LYRICS_BYTES: usize = 512 * 1024;
-                    let mut body = Vec::new();
-                    let mut buf = [0u8; 4096];
-                    let mut read_bytes = 0u32;
-                    while WinHttpReadData(
-                        request,
-                        buf.as_mut_ptr() as *mut _,
-                        buf.len() as u32,
-                        &mut read_bytes,
-                    )
-                    .is_ok()
-                        && read_bytes > 0
-                    {
-                        let remaining = MAX_LYRICS_BYTES.saturating_sub(body.len());
-                        if remaining == 0 {
-                            break;
-                        }
-                        let take = (read_bytes as usize).min(remaining);
-                        body.extend_from_slice(&buf[..take]);
-                    }
-                    if let Ok(s) = String::from_utf8(body) {
-                        out = Some(s);
-                    }
-                }
-            }
-            let _ = WinHttpCloseHandle(request);
-        }
-        let _ = WinHttpCloseHandle(connect);
-        let _ = WinHttpCloseHandle(session);
-    }
-    out
+    const MAX_LYRICS_BYTES: usize = 512 * 1024;
+    let url = format!("https://lrclib.net{}", path_str);
+    http_get_text(&url, DEFAULT_USER_AGENT, &[], MAX_LYRICS_BYTES, 10_000).ok()
 }
 
 fn strip_bracketed_noise(input: &str, open: char, close: char) -> String {
@@ -442,7 +382,12 @@ pub(crate) fn clean_lyrics_query(title: &str, artist: &str) -> (String, String) 
         t = t[..idx].to_string();
     }
     let mut t_clean = t.split_whitespace().collect::<Vec<_>>().join(" ");
-    for marker in [" - official", " official mv", " official video", " official audio"] {
+    for marker in [
+        " - official",
+        " official mv",
+        " official video",
+        " official audio",
+    ] {
         if let Some(idx) = t_clean.to_ascii_lowercase().find(marker) {
             t_clean.truncate(idx);
             t_clean = t_clean.trim().to_string();
@@ -489,12 +434,19 @@ fn fetch_lrclib_lyrics(title: &str, artist: &str) -> SyncedLyrics {
     };
 
     let (c_title, c_artist) = clean_lyrics_query(title, artist);
-    let q_title = if c_title.is_empty() { title } else { c_title.as_str() };
+    let q_title = if c_title.is_empty() {
+        title
+    } else {
+        c_title.as_str()
+    };
     let enc_title = url_encode(q_title);
     let enc_artist = url_encode(&c_artist);
 
     if !c_artist.is_empty() {
-        let get_path = format!("/api/get?track_name={}&artist_name={}", enc_title, enc_artist);
+        let get_path = format!(
+            "/api/get?track_name={}&artist_name={}",
+            enc_title, enc_artist
+        );
         if let Some(json_str) = http_get_lrclib(&get_path) {
             result.lines = parse_lrc_json(&json_str);
         }
@@ -522,44 +474,15 @@ fn fetch_lrclib_lyrics(title: &str, artist: &str) -> SyncedLyrics {
     result
 }
 
-fn url_encode(s: &str) -> String {
-    let mut out = String::new();
-    for b in s.bytes() {
-        match b {
-            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(b as char)
-            }
-            b' ' => out.push_str("%20"),
-            _ => out.push_str(&format!("%{:02X}", b)),
-        }
-    }
-    out
-}
-
 fn parse_lrc_json(json: &str) -> Vec<(f32, String)> {
     let mut lines = Vec::new();
     let marker = "\"syncedLyrics\":\"";
     let mut search_pos = 0usize;
     while let Some(rel_idx) = json[search_pos..].find(marker) {
-        let start_idx = search_pos + rel_idx + marker.len();
-        let content = &json[start_idx..];
-        let mut end_idx = content.len();
-        let bytes = content.as_bytes();
-        let mut i = 0usize;
-        while i < bytes.len() {
-            if bytes[i] == b'\\' {
-                i += 2;
-                continue;
-            }
-            if bytes[i] == b'"' {
-                end_idx = i;
-                break;
-            }
-            i += 1;
-        }
-        let lrc_raw = &content[..end_idx];
-
-        let unescaped = lrc_raw.replace("\\n", "\n").replace("\\\"", "\"");
+        let quote_start = search_pos + rel_idx + marker.len() - 1;
+        let Some((unescaped, after_end)) = parse_json_string_at(json, quote_start) else {
+            break;
+        };
         let mut global_offset_secs: f32 = 0.0;
 
         for raw_line in unescaped.lines() {
@@ -602,7 +525,7 @@ fn parse_lrc_json(json: &str) -> Vec<(f32, String)> {
         if !lines.is_empty() {
             break;
         }
-        search_pos = start_idx + end_idx;
+        search_pos = after_end;
         if search_pos >= json.len() {
             break;
         }
@@ -635,20 +558,30 @@ mod tests {
                 (4.2, "君が居た頃の記憶を忘れられたなら".to_string()),
             ],
             romaji_lines: vec![
-                (1.5, "Kimi ni deau mae no jibun o wasureta mitai ni".to_string()),
-                (4.2, "kimi ga ita koro no kioku o wasure raretanara".to_string()),
+                (
+                    1.5,
+                    "Kimi ni deau mae no jibun o wasureta mitai ni".to_string(),
+                ),
+                (
+                    4.2,
+                    "kimi ga ita koro no kioku o wasure raretanara".to_string(),
+                ),
             ],
             has_cjk: true,
         };
 
         save_lyrics_to_disk("Test Song", "Test Artist", &test_lyrics);
-        let loaded = load_lyrics_from_disk("Test Song", "Test Artist").expect("Must load cached lyrics");
+        let loaded =
+            load_lyrics_from_disk("Test Song", "Test Artist").expect("Must load cached lyrics");
 
         assert_eq!(loaded.track_title, "Test Song");
         assert!(loaded.has_cjk);
         assert_eq!(loaded.lines.len(), 2);
         assert_eq!(loaded.romaji_lines.len(), 2);
-        assert_eq!(loaded.romaji_lines[0].1, "Kimi ni deau mae no jibun o wasureta mitai ni");
+        assert_eq!(
+            loaded.romaji_lines[0].1,
+            "Kimi ni deau mae no jibun o wasureta mitai ni"
+        );
 
         // Clean up test cache file
         if let Some(p) = get_cache_file_path("Test Song", "Test Artist") {

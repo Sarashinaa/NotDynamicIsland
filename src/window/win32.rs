@@ -4,34 +4,34 @@ use std::mem::size_of;
 use std::os::windows::ffi::OsStrExt;
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, Ordering};
-use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{
-    BOOL, COLORREF, ERROR_SUCCESS, E_INVALIDARG, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM,
+    BOOL, COLORREF, E_INVALIDARG, ERROR_SUCCESS, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM,
 };
-use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_HOSTBACKDROPBRUSH};
+use windows::Win32::Graphics::Dwm::{DWMWA_USE_HOSTBACKDROPBRUSH, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
-    CreateCompatibleDC, CreateDIBSection, CreateRectRgn, DeleteDC, DeleteObject, SelectObject,
-    SetWindowRgn, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, HBITMAP,
-    HDC,
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, CreateCompatibleDC, CreateDIBSection,
+    CreateRectRgn, DIB_RGB_COLORS, DeleteDC, DeleteObject, HBITMAP, HDC, SelectObject,
+    SetWindowRgn,
 };
-use windows::Win32::System::Ole::{RegisterDragDrop, RevokeDragDrop, IDropTarget};
+use windows::Win32::System::Ole::{IDropTarget, RegisterDragDrop, RevokeDragDrop};
 use windows::Win32::System::Registry::{
-    RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, REG_DWORD,
-    REG_VALUE_TYPE,
+    HKEY, HKEY_CURRENT_USER, KEY_READ, REG_DWORD, REG_VALUE_TYPE, RegCloseKey, RegOpenKeyExW,
+    RegQueryValueExW,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::Shell::DragAcceptFiles;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DestroyWindow, LoadCursorW, LoadIconW, RegisterClassExW,
-    SetForegroundWindow, SetWindowDisplayAffinity, SetWindowPos, ShowWindow, CS_HREDRAW,
-    CS_VREDRAW, HWND_TOPMOST, IDC_ARROW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, SW_SHOW, SW_SHOWNOACTIVATE, ULW_ALPHA, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
-    WINDOW_EX_STYLE, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP,
+    CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DestroyWindow, HWND_TOPMOST, IDC_ARROW, LoadCursorW,
+    LoadIconW, RegisterClassExW, SW_SHOW, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetWindowDisplayAffinity,
+    SetWindowPos, ShowWindow, ULW_ALPHA, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WINDOW_EX_STYLE,
+    WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_POPUP,
 };
+use windows::core::{PCWSTR, w};
 
 use super::gpu_backdrop::{
-    union_dirty_rect, BackdropClipShape, GpuBackdropCompositor, GpuSharedContext,
+    BackdropClipShape, GpuBackdropCompositor, GpuSharedContext, union_dirty_rect,
 };
 
 pub const CANVAS_W: usize = 820;
@@ -267,7 +267,14 @@ unsafe fn apply_gpu_window_rgn(hwnd: HWND, rect: Option<SimpleRect>) {
     }
 }
 
-pub fn show_hwnd_popup(hwnd: HWND, win_x: i32, win_y: i32, width: i32, height: i32, activate: bool) {
+pub fn show_hwnd_popup(
+    hwnd: HWND,
+    win_x: i32,
+    win_y: i32,
+    width: i32,
+    height: i32,
+    activate: bool,
+) {
     unsafe {
         let flags = if activate {
             SWP_NOMOVE | SWP_NOSIZE
@@ -293,6 +300,7 @@ pub struct Win32LayeredWindow {
     pub hwnd: HWND,
     pub hdc_mem: HDC,
     pub hbitmap: HBITMAP,
+    orig_hbitmap: windows::Win32::Graphics::Gdi::HGDIOBJ,
     pub dib_pixels: *mut u32,
     pub win_x: i32,
     pub win_y: i32,
@@ -303,8 +311,6 @@ pub struct Win32LayeredWindow {
     last_rgn_rect: Option<Option<SimpleRect>>,
     has_ole_drop: bool,
 }
-
-unsafe impl Send for Win32LayeredWindow {}
 
 pub type WndProcFn = unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT;
 
@@ -740,41 +746,59 @@ impl Win32LayeredWindow {
                 }
             }
 
-            let (hwnd, hdc_mem, hbitmap, dib_pixels) = if let Some(gpu_hwnd) = gpu_hwnd_opt {
-                (gpu_hwnd, HDC::default(), HBITMAP::default(), null_mut())
-            } else {
-                // 2. Graceful fallback to GDI Layered Window + DIBSection
-                let gdi_hwnd = create_hwnd(WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TOOLWINDOW)?;
-                let hdc_screen = HDC::default();
-                let hdc_mem = CreateCompatibleDC(hdc_screen);
+            let (hwnd, hdc_mem, hbitmap, orig_hbitmap, dib_pixels) =
+                if let Some(gpu_hwnd) = gpu_hwnd_opt {
+                    (
+                        gpu_hwnd,
+                        HDC::default(),
+                        HBITMAP::default(),
+                        windows::Win32::Graphics::Gdi::HGDIOBJ::default(),
+                        null_mut(),
+                    )
+                } else {
+                    // 2. Graceful fallback to GDI Layered Window + DIBSection
+                    let gdi_hwnd = create_hwnd(WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TOOLWINDOW)?;
+                    let hdc_screen = HDC::default();
+                    let hdc_mem = CreateCompatibleDC(hdc_screen);
+                    if hdc_mem.is_invalid() {
+                        let _ = DestroyWindow(gdi_hwnd);
+                        return Err(windows::core::Error::from(E_INVALIDARG));
+                    }
 
-                let bmi = BITMAPINFO {
-                    bmiHeader: BITMAPINFOHEADER {
-                        biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                        biWidth: width as i32,
-                        biHeight: -(height as i32), // top-down DIB
-                        biPlanes: 1,
-                        biBitCount: 32,
-                        biCompression: BI_RGB.0,
+                    let bmi = BITMAPINFO {
+                        bmiHeader: BITMAPINFOHEADER {
+                            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                            biWidth: width as i32,
+                            biHeight: -(height as i32), // top-down DIB
+                            biPlanes: 1,
+                            biBitCount: 32,
+                            biCompression: BI_RGB.0,
+                            ..Default::default()
+                        },
                         ..Default::default()
-                    },
-                    ..Default::default()
+                    };
+
+                    let mut dib_ptr: *mut std::ffi::c_void = null_mut();
+                    let hbitmap = match CreateDIBSection(
+                        hdc_mem,
+                        &bmi,
+                        DIB_RGB_COLORS,
+                        &mut dib_ptr,
+                        windows::Win32::Foundation::HANDLE::default(),
+                        0,
+                    ) {
+                        Ok(h) => h,
+                        Err(e) => {
+                            let _ = DeleteDC(hdc_mem);
+                            let _ = DestroyWindow(gdi_hwnd);
+                            return Err(e);
+                        }
+                    };
+
+                    let orig_hbm = SelectObject(hdc_mem, hbitmap);
+                    gpu_opt = None;
+                    (gdi_hwnd, hdc_mem, hbitmap, orig_hbm, dib_ptr as *mut u32)
                 };
-
-                let mut dib_ptr: *mut std::ffi::c_void = null_mut();
-                let hbitmap = CreateDIBSection(
-                    hdc_mem,
-                    &bmi,
-                    DIB_RGB_COLORS,
-                    &mut dib_ptr,
-                    windows::Win32::Foundation::HANDLE::default(),
-                    0,
-                )?;
-
-                SelectObject(hdc_mem, hbitmap);
-                gpu_opt = None;
-                (gdi_hwnd, hdc_mem, hbitmap, dib_ptr as *mut u32)
-            };
 
             // Allow Drag & Drop of files and text directly to the window
             DragAcceptFiles(hwnd, true);
@@ -810,6 +834,7 @@ impl Win32LayeredWindow {
                 hwnd,
                 hdc_mem,
                 hbitmap,
+                orig_hbitmap,
                 dib_pixels,
                 win_x,
                 win_y,
@@ -838,9 +863,10 @@ impl Win32LayeredWindow {
 
         if let Some(gpu) = self.gpu.as_mut() {
             let blur_sigma = super::gpu_backdrop::GPU_BLUR_STANDARD_DEVIATION * s;
-            let _ = gpu.resize(nw, nh, blur_sigma);
-            self.width = nw;
-            self.height = nh;
+            if gpu.resize(nw, nh, blur_sigma).is_ok() {
+                self.width = nw;
+                self.height = nh;
+            }
             return;
         }
 
@@ -958,6 +984,9 @@ impl Drop for Win32LayeredWindow {
             if self.has_ole_drop {
                 let _ = RevokeDragDrop(self.hwnd);
             }
+            if !self.hdc_mem.is_invalid() && !self.orig_hbitmap.is_invalid() {
+                SelectObject(self.hdc_mem, self.orig_hbitmap);
+            }
             if !self.hbitmap.is_invalid() {
                 let _ = DeleteObject(self.hbitmap);
             }
@@ -1005,8 +1034,14 @@ mod tests {
         assert_eq!(notch_with_sub_rect, Some((274, 0, 546, 96)));
 
         assert_eq!(compute_gpu_dirty_rect(None, None), None);
-        assert!(rect_contains(Some((200, 0, 620, 220)), Some((282, 0, 538, 52))));
-        assert!(!rect_contains(Some((282, 0, 538, 52)), Some((274, 0, 546, 96))));
+        assert!(rect_contains(
+            Some((200, 0, 620, 220)),
+            Some((282, 0, 538, 52))
+        ));
+        assert!(!rect_contains(
+            Some((282, 0, 538, 52)),
+            Some((274, 0, 546, 96))
+        ));
         assert!(rect_contains(None, None));
         assert!(!rect_contains(None, Some((282, 0, 538, 52))));
     }
@@ -1044,5 +1079,3 @@ mod tests {
         assert!(!should_use_gpu_host_backdrop(false, false, true));
     }
 }
-
-

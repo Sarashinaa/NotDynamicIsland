@@ -7,35 +7,33 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use windows::core::{w, Interface, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, S_OK, WPARAM};
 use windows::Win32::Media::Audio::{
-    eCapture, eCommunications, AudioSessionStateActive, IAudioSessionControl2,
-    IAudioSessionManager2, IMMDeviceEnumerator, MMDeviceEnumerator, DEVICE_STATE_ACTIVE,
-    Endpoints::IAudioEndpointVolume,
+    AudioSessionStateActive, DEVICE_STATE_ACTIVE, Endpoints::IAudioEndpointVolume,
+    IAudioSessionControl2, IAudioSessionManager2, IMMDeviceEnumerator, MMDeviceEnumerator,
+    eCapture, eCommunications,
 };
-use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_MULTITHREADED,
-};
+use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
 use windows::Win32::System::Registry::{
-    RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER,
-    KEY_READ, REG_VALUE_TYPE,
+    HKEY, HKEY_CURRENT_USER, KEY_READ, REG_VALUE_TYPE, RegCloseKey, RegEnumKeyExW, RegOpenKeyExW,
+    RegQueryValueExW,
 };
 use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::Win32::System::Threading::{
-    GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
-    PROCESS_QUERY_LIMITED_INFORMATION,
+    GetCurrentProcessId, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    QueryFullProcessImageNameW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible, PostMessageW,
 };
+use windows::core::{Interface, PCWSTR, PWSTR, w};
 
 #[link(name = "psapi")]
 unsafe extern "system" {
     fn EnumProcesses(lpidProcess: *mut u32, cb: u32, lpcbNeeded: *mut u32) -> i32;
 }
 
-pub const WM_APP_PRIVACY_CHANGED: u32 = 0x800A;
+pub const WM_APP_PRIVACY_CHANGED: u32 = crate::platform::messages::WM_APP_PRIVACY_CHANGED;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PrivacyStatus {
@@ -393,7 +391,7 @@ fn check_capability_hardened(sub_key: PCWSTR) -> (bool, String, String) {
         }
 
         // Sort newest-started first so the latest legitimate owner always wins
-        candidates.sort_by(|a, b| b.start_time.cmp(&a.start_time));
+        candidates.sort_by_key(|a| std::cmp::Reverse(a.start_time));
         let running_paths = collect_running_process_paths_lower();
 
         for cand in candidates {
@@ -467,8 +465,15 @@ unsafe fn collect_active_candidates(
 
         let mut h_app = HKEY::default();
         let sub_pcwstr = windows::core::HSTRING::from(&subkey_name);
-        let open_res =
-            unsafe { RegOpenKeyExW(h_parent, PCWSTR(sub_pcwstr.as_ptr()), 0, KEY_READ, &mut h_app) };
+        let open_res = unsafe {
+            RegOpenKeyExW(
+                h_parent,
+                PCWSTR(sub_pcwstr.as_ptr()),
+                0,
+                KEY_READ,
+                &mut h_app,
+            )
+        };
         if open_res.is_ok() {
             let stop_time = unsafe { reg_query_u64(h_app, w!("LastUsedTimeStop")) };
             let start_time = unsafe { reg_query_u64(h_app, w!("LastUsedTimeStart")) }.unwrap_or(0);
@@ -535,7 +540,10 @@ pub(crate) fn classify_browser_call_title(title: &str) -> Option<&'static str> {
         Some("WhatsApp")
     } else if lower.contains("discord") {
         Some("Discord")
-    } else if lower.contains("meet.google") || lower.contains("google meet") || lower.contains("meet - ") {
+    } else if lower.contains("meet.google")
+        || lower.contains("google meet")
+        || lower.contains("meet - ")
+    {
         Some("Google Meet")
     } else if lower.contains("zoom") {
         Some("Zoom")
@@ -580,7 +588,10 @@ pub fn detect_call_app_from_browser(browser_exe_lower: &str) -> Option<String> {
         detected: Option<String>,
     }
 
-    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> windows::Win32::Foundation::BOOL {
+    unsafe extern "system" fn enum_proc(
+        hwnd: HWND,
+        lparam: LPARAM,
+    ) -> windows::Win32::Foundation::BOOL {
         unsafe {
             if !IsWindowVisible(hwnd).as_bool() {
                 return windows::Win32::Foundation::BOOL(1);
@@ -627,8 +638,9 @@ pub fn detect_call_app_from_browser(browser_exe_lower: &str) -> Option<String> {
 }
 
 pub fn query_default_mic_muted() -> Option<bool> {
+    let _com = crate::platform::com::ComGuard::init_mta();
+    // SAFETY: COM apartment initialized by `ComGuard`; all interfaces are RAII-managed.
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         let enumerator: IMMDeviceEnumerator =
             CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
         let device = enumerator
@@ -641,8 +653,9 @@ pub fn query_default_mic_muted() -> Option<bool> {
 }
 
 pub fn set_default_mic_mute(mute: bool) -> bool {
+    let _com = crate::platform::com::ComGuard::init_mta();
+    // SAFETY: COM apartment initialized by `ComGuard`; all interfaces are RAII-managed.
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         if let Ok(enumerator) =
             CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)
         {
@@ -681,10 +694,7 @@ impl PrivacyListener {
     }
 
     pub fn get_status(&self) -> PrivacyStatus {
-        self.latest
-            .lock()
-            .map(|s| s.clone())
-            .unwrap_or_default()
+        self.latest.lock().map(|s| s.clone()).unwrap_or_default()
     }
 
     pub fn start(&mut self, hwnd: HWND) {
@@ -693,12 +703,10 @@ impl PrivacyListener {
         let latest = Arc::clone(&self.latest);
         let hwnd_val = hwnd.0 as usize;
 
-        thread::Builder::new()
+        if thread::Builder::new()
             .name("privacy-monitor".to_string())
             .spawn(move || {
-                unsafe {
-                    let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-                }
+                let _com = crate::platform::com::ComGuard::init_mta();
                 let hwnd = HWND(hwnd_val as *mut _);
                 let mut prev_status = PrivacyStatus::default();
 
@@ -714,17 +722,18 @@ impl PrivacyListener {
                                 | (if cur_status.mic_active { 2 } else { 0 })
                                 | (if cur_status.mic_muted { 4 } else { 0 }),
                         );
+                        // SAFETY: `PostMessageW` is thread-safe.
                         unsafe {
                             let _ = PostMessageW(hwnd, WM_APP_PRIVACY_CHANGED, wparam, LPARAM(0));
                         }
                     }
                     thread::sleep(Duration::from_millis(1000));
                 }
-                unsafe {
-                    windows::Win32::System::Com::CoUninitialize();
-                }
             })
-            .expect("Failed to spawn privacy monitor thread");
+            .is_err()
+        {
+            self.running.store(false, Ordering::SeqCst);
+        }
     }
 
     #[allow(dead_code)]
@@ -746,11 +755,19 @@ mod tests {
         // Valid active entry started after boot with stop == 0
         assert!(is_consent_entry_active(after_boot, 0, boot_ft));
         // Within 60s NTP/skew tolerance at boot
-        assert!(is_consent_entry_active(boot_ft - 10 * 10_000_000, 0, boot_ft));
+        assert!(is_consent_entry_active(
+            boot_ft - 10 * 10_000_000,
+            0,
+            boot_ft
+        ));
         // Crashed/stale entry from before restart with stop == 0
         assert!(!is_consent_entry_active(way_before_boot, 0, boot_ft));
         // Stopped entry or zero start time
-        assert!(!is_consent_entry_active(after_boot, after_boot + 1000, boot_ft));
+        assert!(!is_consent_entry_active(
+            after_boot,
+            after_boot + 1000,
+            boot_ft
+        ));
         assert!(!is_consent_entry_active(0, 0, boot_ft));
     }
 

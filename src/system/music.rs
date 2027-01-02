@@ -3,28 +3,38 @@
 //! optional Edge/Chrome/Brave standalone App mode with single-window reuse)
 //! and Spotify Desktop URI search (`spotify:search:...`), running asynchronously off the UI thread.
 
+use std::collections::VecDeque;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::Duration;
 
-use windows::core::{w, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, BOOL, HWND, LPARAM, WPARAM};
-use windows::Win32::Networking::WinHttp::*;
-use windows::Win32::System::Threading::{
-    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT,
-    PROCESS_QUERY_LIMITED_INFORMATION,
-};
+use windows::Win32::Foundation::{BOOL, HWND, LPARAM, WPARAM};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, EnumWindows, GetClassNameW, GetWindowLongW, GetWindowTextW,
-    GetWindowThreadProcessId, IsWindowVisible, PostMessageW, ASFW_ANY, GWL_STYLE, SW_SHOWNORMAL,
+    ASFW_ANY, AllowSetForegroundWindow, EnumWindows, GWL_STYLE, GetClassNameW, GetWindowLongW,
+    GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible, PostMessageW, SW_SHOWNORMAL,
     WM_CLOSE, WS_CHILD,
 };
+use windows::core::{PCWSTR, w};
 
+use crate::platform::http::{DEFAULT_USER_AGENT, http_get_stream};
+use crate::platform::paths::app_data_dir;
+use crate::platform::url::url_encode;
+use crate::platform::win32::query_process_image_path;
 use crate::system::app_launcher::sanitize_browser_profile;
-use crate::system::weather::url_encode_query;
 
-pub const WM_APP_MUSIC_STATUS: u32 = 0x8019;
+pub const WM_APP_MUSIC_STATUS: u32 = crate::platform::messages::WM_APP_MUSIC_STATUS;
+
+static PENDING_MUSIC_STATUSES: Mutex<VecDeque<MusicStatusPayload>> = Mutex::new(VecDeque::new());
+
+/// Drains queued music status notifications posted by background playback workers.
+pub fn take_pending_music_statuses() -> Vec<MusicStatusPayload> {
+    PENDING_MUSIC_STATUSES
+        .lock()
+        .map(|mut q| q.drain(..).collect())
+        .unwrap_or_default()
+}
 
 #[derive(Clone, Debug)]
 pub struct MusicStatusPayload {
@@ -74,20 +84,15 @@ impl ChromiumBrowser {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum MusicBrowserMode {
+    #[default]
     Default,
     Browser {
         browser: ChromiumBrowser,
         app_mode: bool,
         profile: Option<String>,
     },
-}
-
-impl Default for MusicBrowserMode {
-    fn default() -> Self {
-        Self::Default
-    }
 }
 
 impl MusicBrowserMode {
@@ -177,7 +182,7 @@ impl MusicBrowserMode {
 
     pub fn display_label(&self) -> String {
         match self {
-            Self::Default => "Browser Default".to_string(),
+            Self::Default => "Default Browser".to_string(),
             Self::Browser {
                 browser,
                 app_mode,
@@ -238,27 +243,29 @@ enum VerbKind {
 }
 
 fn strip_ascii_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
-    debug_assert!(prefix.is_ascii());
-    let sb = s.as_bytes();
-    let pb = prefix.as_bytes();
-    if sb.len() >= pb.len() && sb[..pb.len()].eq_ignore_ascii_case(pb) && s.is_char_boundary(pb.len()) {
-        Some(&s[pb.len()..])
-    } else {
-        None
-    }
+    crate::platform::win32::strip_prefix_ascii_ci(s, prefix)
 }
 
-fn strip_ascii_suffix_ci<'a>(s: &'a str, suffix: &str) -> Option<&'a str> {
-    debug_assert!(suffix.is_ascii());
+fn split_once_ascii_ci<'a>(s: &'a str, needle: &str) -> Option<(&'a str, &'a str)> {
+    debug_assert!(needle.is_ascii());
+    let nb = needle.as_bytes();
     let sb = s.as_bytes();
-    let xb = suffix.as_bytes();
-    if sb.len() >= xb.len() {
-        let split = sb.len() - xb.len();
-        if sb[split..].eq_ignore_ascii_case(xb) && s.is_char_boundary(split) {
-            return Some(&s[..split]);
+    if nb.is_empty() || sb.len() < nb.len() {
+        return None;
+    }
+    for i in 0..=(sb.len() - nb.len()) {
+        if s.is_char_boundary(i)
+            && s.is_char_boundary(i + nb.len())
+            && sb[i..i + nb.len()].eq_ignore_ascii_case(nb)
+        {
+            return Some((&s[..i], &s[i + nb.len()..]));
         }
     }
     None
+}
+
+fn strip_ascii_suffix_ci<'a>(s: &'a str, suffix: &str) -> Option<&'a str> {
+    crate::platform::win32::strip_suffix_ascii_ci(s, suffix)
 }
 
 fn strip_trailing_polite_and_punct(mut s: &str) -> &str {
@@ -440,19 +447,8 @@ pub fn extract_play_music_intent(prompt: &str) -> Option<PlayMusicRequest> {
         "dengarkan ",
         "dengar ",
     ];
-    const SEMI_AMBIGUOUS_VERBS: &[&str] = &[
-        "setelkan ",
-        "setelin ",
-        "setel ",
-        "stel ",
-        "nyetel ",
-    ];
-    const NOUN_REQUIRED_VERBS: &[&str] = &[
-        "mainkan ",
-        "mainin ",
-        "nyalain ",
-        "nyalakan ",
-    ];
+    const SEMI_AMBIGUOUS_VERBS: &[&str] = &["setelkan ", "setelin ", "setel ", "stel ", "nyetel "];
+    const NOUN_REQUIRED_VERBS: &[&str] = &["mainkan ", "mainin ", "nyalain ", "nyalakan "];
 
     let (after_verb, verb_kind, matched_play) = UNRESTRICTED_VERBS
         .iter()
@@ -460,14 +456,14 @@ pub fn extract_play_music_intent(prompt: &str) -> Option<PlayMusicRequest> {
             strip_ascii_prefix_ci(cur, v).map(|r| (r, VerbKind::Unrestricted, *v == "play "))
         })
         .or_else(|| {
-            SEMI_AMBIGUOUS_VERBS
-                .iter()
-                .find_map(|v| strip_ascii_prefix_ci(cur, v).map(|r| (r, VerbKind::SemiAmbiguous, false)))
+            SEMI_AMBIGUOUS_VERBS.iter().find_map(|v| {
+                strip_ascii_prefix_ci(cur, v).map(|r| (r, VerbKind::SemiAmbiguous, false))
+            })
         })
         .or_else(|| {
-            NOUN_REQUIRED_VERBS
-                .iter()
-                .find_map(|v| strip_ascii_prefix_ci(cur, v).map(|r| (r, VerbKind::NounRequired, false)))
+            NOUN_REQUIRED_VERBS.iter().find_map(|v| {
+                strip_ascii_prefix_ci(cur, v).map(|r| (r, VerbKind::NounRequired, false))
+            })
         })?;
 
     let mut rem = after_verb.trim_start();
@@ -644,95 +640,36 @@ pub fn search_youtube_first_video_id(query: &str) -> Option<String> {
         return None;
     }
 
-    let encoded = url_encode_query(clean);
-    let path = format!("/results?search_query={}", encoded);
-    let path_w: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
-    let headers_w: Vec<u16> = "Accept-Language: en-US,en;q=0.9\r\n".encode_utf16().collect();
-    let user_agent =
-        w!("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36");
+    let encoded = url_encode(clean);
+    let url = format!("https://www.youtube.com/results?search_query={}", encoded);
+    let headers = [("Accept-Language", "en-US,en;q=0.9")];
+    const MAX_YT_HTML_BYTES: usize = 2 * 1024 * 1024;
+    const TAIL_OVERLAP: usize = 224;
 
-    unsafe {
-        let session = WinHttpOpen(
-            user_agent,
-            WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
-            PCWSTR::null(),
-            PCWSTR::null(),
-            0,
-        );
-        if session.is_null() {
-            return None;
-        }
-        let _ = WinHttpSetTimeouts(session, 5000, 5000, 8000, 8000);
+    let mut window: Vec<u8> = Vec::with_capacity(16 * 1024 + TAIL_OVERLAP);
+    let mut found_id: Option<String> = None;
 
-        let connect = WinHttpConnect(session, w!("www.youtube.com"), 443, 0);
-        if connect.is_null() {
-            let _ = WinHttpCloseHandle(session);
-            return None;
-        }
-
-        let request = WinHttpOpenRequest(
-            connect,
-            w!("GET"),
-            PCWSTR(path_w.as_ptr()),
-            PCWSTR::null(),
-            PCWSTR::null(),
-            std::ptr::null(),
-            WINHTTP_FLAG_SECURE,
-        );
-        if request.is_null() {
-            let _ = WinHttpCloseHandle(connect);
-            let _ = WinHttpCloseHandle(session);
-            return None;
-        }
-
-        let _ = WinHttpSetTimeouts(request, 5000, 5000, 8000, 8000);
-        let _ = WinHttpAddRequestHeaders(
-            request,
-            &headers_w,
-            WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE,
-        );
-
-        let mut found_id: Option<String> = None;
-        if WinHttpSendRequest(request, None, None, 0, 0, 0).is_ok()
-            && WinHttpReceiveResponse(request, std::ptr::null_mut()).is_ok()
-        {
-            const MAX_YT_HTML_BYTES: usize = 2 * 1024 * 1024;
-            const CHUNK_SIZE: usize = 16 * 1024;
-            const TAIL_OVERLAP: usize = 224;
-
-            let mut chunk = [0u8; CHUNK_SIZE];
-            let mut window: Vec<u8> = Vec::with_capacity(CHUNK_SIZE + TAIL_OVERLAP);
-            let mut total_read = 0usize;
-
-            while total_read < MAX_YT_HTML_BYTES {
-                let to_read = CHUNK_SIZE.min(MAX_YT_HTML_BYTES - total_read) as u32;
-                let mut downloaded = 0u32;
-                if WinHttpReadData(request, chunk.as_mut_ptr() as *mut _, to_read, &mut downloaded)
-                    .is_err()
-                    || downloaded == 0
-                {
-                    break;
-                }
-                total_read += downloaded as usize;
-                window.extend_from_slice(&chunk[..downloaded as usize]);
-
-                if let Some(id) = extract_first_youtube_video_id_bytes(&window) {
-                    found_id = Some(id);
-                    break;
-                }
-
-                if window.len() > TAIL_OVERLAP {
-                    let drain_len = window.len() - TAIL_OVERLAP;
-                    window.drain(..drain_len);
-                }
+    let _ = http_get_stream(
+        &url,
+        DEFAULT_USER_AGENT,
+        &headers,
+        (5000, 5000, 8000, 8000),
+        MAX_YT_HTML_BYTES,
+        |chunk| {
+            window.extend_from_slice(chunk);
+            if let Some(id) = extract_first_youtube_video_id_bytes(&window) {
+                found_id = Some(id);
+                return true;
             }
-        }
+            if window.len() > TAIL_OVERLAP {
+                let drain_len = window.len() - TAIL_OVERLAP;
+                window.drain(..drain_len);
+            }
+            false
+        },
+    );
 
-        let _ = WinHttpCloseHandle(request);
-        let _ = WinHttpCloseHandle(connect);
-        let _ = WinHttpCloseHandle(session);
-        found_id
-    }
+    found_id
 }
 
 pub fn build_music_target_url(
@@ -742,12 +679,12 @@ pub fn build_music_target_url(
 ) -> String {
     let valid_id = resolved_video_id.filter(|id| is_valid_youtube_video_id(id));
     match platform {
-        MusicPlatform::Spotify => format!("spotify:search:{}", url_encode_query(query)),
+        MusicPlatform::Spotify => format!("spotify:search:{}", url_encode(query)),
         MusicPlatform::YouTubeMusic => {
             if let Some(id) = valid_id {
                 format!("https://music.youtube.com/watch?v={}", id)
             } else {
-                format!("https://music.youtube.com/search?q={}", url_encode_query(query))
+                format!("https://music.youtube.com/search?q={}", url_encode(query))
             }
         }
         MusicPlatform::YouTube => {
@@ -756,7 +693,7 @@ pub fn build_music_target_url(
             } else {
                 format!(
                     "https://www.youtube.com/results?search_query={}",
-                    url_encode_query(query)
+                    url_encode(query)
                 )
             }
         }
@@ -764,15 +701,7 @@ pub fn build_music_target_url(
 }
 
 fn music_player_config_path() -> Option<PathBuf> {
-    if let Ok(appdata) = std::env::var("APPDATA") {
-        let dir = PathBuf::from(appdata).join("NotDynamicIsland");
-        return Some(dir.join("music_player.txt"));
-    }
-    std::env::var("USERPROFILE").ok().map(|home| {
-        PathBuf::from(home)
-            .join(".not_dynamic_island")
-            .join("music_player.txt")
-    })
+    Some(app_data_dir().join("music_player.txt"))
 }
 
 fn load_music_browser_mode_from(path: &Path) -> MusicBrowserMode {
@@ -849,11 +778,11 @@ pub fn extract_music_player_config_intent(prompt: &str) -> Option<MusicBrowserMo
         return None;
     }
 
-    let lower_body = body.to_lowercase();
-    let (raw_mode, raw_profile) = if let Some(idx) = lower_body.find(" profil ") {
-        (&body[..idx], Some(&body[idx + 8..]))
-    } else if let Some(idx) = lower_body.find(" profile ") {
-        (&body[..idx], Some(&body[idx + 9..]))
+    let (raw_mode, raw_profile) = if let Some((left, right)) = split_once_ascii_ci(body, " profil ")
+    {
+        (left, Some(right))
+    } else if let Some((left, right)) = split_once_ascii_ci(body, " profile ") {
+        (left, Some(right))
     } else {
         (body, None)
     };
@@ -939,23 +868,9 @@ fn find_youtube_standalone_app_windows(browser: ChromiumBrowser) -> Vec<HWND> {
             if pid == 0 {
                 return BOOL(1);
             }
-            if let Ok(proc_handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
-                let mut exe_buf = [0u16; 512];
-                let mut size = exe_buf.len() as u32;
-                let ok = QueryFullProcessImageNameW(
-                    proc_handle,
-                    PROCESS_NAME_FORMAT(0),
-                    PWSTR(exe_buf.as_mut_ptr()),
-                    &mut size,
-                )
-                .is_ok();
-                let _ = CloseHandle(proc_handle);
-                if ok && size > 0 {
-                    let exe_path =
-                        String::from_utf16_lossy(&exe_buf[..size as usize]).to_ascii_lowercase();
-                    if exe_path.ends_with(&ctx.target_suffix) {
-                        ctx.matches.push(hwnd);
-                    }
+            if let Some(exe_path) = query_process_image_path(pid) {
+                if exe_path.to_ascii_lowercase().ends_with(&ctx.target_suffix) {
+                    ctx.matches.push(hwnd);
                 }
             }
         }
@@ -1064,7 +979,8 @@ pub fn play_music_async(req: PlayMusicRequest, notify_hwnd: Option<HWND>) {
             let mode = load_music_browser_mode();
             let (message, is_error) = match req.platform {
                 MusicPlatform::Spotify => {
-                    let target_url = build_music_target_url(&req.query, MusicPlatform::Spotify, None);
+                    let target_url =
+                        build_music_target_url(&req.query, MusicPlatform::Spotify, None);
                     if open_shell_uri(&target_url) {
                         (
                             format!("Opened \"{}\" search in Spotify.", req.query),
@@ -1123,19 +1039,20 @@ pub fn play_music_async(req: PlayMusicRequest, notify_hwnd: Option<HWND>) {
             };
 
             if let Some(raw_hwnd) = notify_raw {
-                let ptr = Box::into_raw(Box::new(MusicStatusPayload { message, is_error }));
-                let posted = unsafe {
-                    PostMessageW(
+                if let Ok(mut q) = PENDING_MUSIC_STATUSES.lock() {
+                    if q.len() >= 16 {
+                        q.pop_front();
+                    }
+                    q.push_back(MusicStatusPayload { message, is_error });
+                }
+                // SAFETY: `PostMessageW` is thread-safe and carries no raw pointers.
+                unsafe {
+                    let _ = PostMessageW(
                         HWND(raw_hwnd as *mut _),
                         WM_APP_MUSIC_STATUS,
                         WPARAM(0),
-                        LPARAM(ptr as isize),
-                    )
-                };
-                if posted.is_err() {
-                    unsafe {
-                        drop(Box::from_raw(ptr));
-                    }
+                        LPARAM(0),
+                    );
                 }
             }
         })
@@ -1304,7 +1221,11 @@ mod tests {
     #[test]
     fn test_build_music_target_url() {
         assert_eq!(
-            build_music_target_url("Sample Track", MusicPlatform::YouTubeMusic, Some("dQw4w9WgXcQ")),
+            build_music_target_url(
+                "Sample Track",
+                MusicPlatform::YouTubeMusic,
+                Some("dQw4w9WgXcQ")
+            ),
             "https://music.youtube.com/watch?v=dQw4w9WgXcQ"
         );
         assert_eq!(
@@ -1313,7 +1234,11 @@ mod tests {
         );
         // Invalid ID falls back to search URL safely
         assert_eq!(
-            build_music_target_url("Sample Track", MusicPlatform::YouTubeMusic, Some("bad&inject=1")),
+            build_music_target_url(
+                "Sample Track",
+                MusicPlatform::YouTubeMusic,
+                Some("bad&inject=1")
+            ),
             "https://music.youtube.com/search?q=Sample%20Track"
         );
         assert_eq!(
@@ -1366,10 +1291,8 @@ mod tests {
         );
         assert_eq!(MusicBrowserMode::parse_config("unknown-browser"), None);
 
-        let cfg_path = std::env::temp_dir().join(format!(
-            "ndi_music_cfg_test_{}.txt",
-            std::process::id()
-        ));
+        let cfg_path =
+            std::env::temp_dir().join(format!("ndi_music_cfg_test_{}.txt", std::process::id()));
         let _ = std::fs::remove_file(&cfg_path);
 
         let edge_mode = MusicBrowserMode::Browser {
@@ -1380,9 +1303,15 @@ mod tests {
         assert!(save_music_browser_mode_to(&cfg_path, &edge_mode));
         assert_eq!(load_music_browser_mode_from(&cfg_path), edge_mode);
 
-        assert!(save_music_browser_mode_to(&cfg_path, &MusicBrowserMode::Default));
+        assert!(save_music_browser_mode_to(
+            &cfg_path,
+            &MusicBrowserMode::Default
+        ));
         assert!(!cfg_path.exists());
-        assert_eq!(load_music_browser_mode_from(&cfg_path), MusicBrowserMode::Default);
+        assert_eq!(
+            load_music_browser_mode_from(&cfg_path),
+            MusicBrowserMode::Default
+        );
     }
 
     #[test]
@@ -1428,15 +1357,25 @@ mod tests {
     #[test]
     fn test_is_youtube_standalone_app_title() {
         assert!(is_youtube_standalone_app_title("Sample Song - YouTube"));
-        assert!(is_youtube_standalone_app_title("Sample Song - YouTube Music"));
+        assert!(is_youtube_standalone_app_title(
+            "Sample Song - YouTube Music"
+        ));
         assert!(is_youtube_standalone_app_title("YouTube"));
         assert!(is_youtube_standalone_app_title("YouTube Music"));
 
         // Must never match regular multi-tab browser windows
-        assert!(!is_youtube_standalone_app_title("Sample Song - YouTube - Personal - Microsoft Edge"));
-        assert!(!is_youtube_standalone_app_title("Sample Song - YouTube - Personal - Microsoft\u{200b} Edge"));
-        assert!(!is_youtube_standalone_app_title("Sample Song - YouTube - Brave"));
-        assert!(!is_youtube_standalone_app_title("Sample Song - YouTube - Google Chrome"));
+        assert!(!is_youtube_standalone_app_title(
+            "Sample Song - YouTube - Personal - Microsoft Edge"
+        ));
+        assert!(!is_youtube_standalone_app_title(
+            "Sample Song - YouTube - Personal - Microsoft\u{200b} Edge"
+        ));
+        assert!(!is_youtube_standalone_app_title(
+            "Sample Song - YouTube - Brave"
+        ));
+        assert!(!is_youtube_standalone_app_title(
+            "Sample Song - YouTube - Google Chrome"
+        ));
         assert!(!is_youtube_standalone_app_title("Untitled - Notepad"));
         assert!(!is_youtube_standalone_app_title(""));
     }

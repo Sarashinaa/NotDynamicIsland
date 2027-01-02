@@ -4,20 +4,20 @@
 
 use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
-use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT};
 use windows::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives};
 use windows::Win32::System::Registry::{
-    RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE,
-    KEY_READ,
+    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, RegCloseKey, RegOpenKeyExW,
+    RegQueryValueExW,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, EnumWindows, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId,
-    IsHungAppWindow, IsIconic, IsWindowVisible, SetForegroundWindow, ShowWindow,
-    GWL_STYLE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, WS_CHILD,
+    BringWindowToTop, EnumWindows, GWL_STYLE, GetWindowRect, GetWindowTextW,
+    GetWindowThreadProcessId, IsHungAppWindow, IsIconic, IsWindowVisible, SW_RESTORE, SW_SHOW,
+    SW_SHOWNORMAL, SetForegroundWindow, ShowWindow, WS_CHILD,
 };
+use windows::core::{PCWSTR, PWSTR};
 
 #[link(name = "user32")]
 unsafe extern "system" {
@@ -70,7 +70,17 @@ const APP_ALIASES: &[(&[&str], AppAlias)] = &[
         },
     ),
     (
-        &["wrod", "wodr", "word", "words", "ms word", "microsoft word", "winword", "doc", "docs"],
+        &[
+            "wrod",
+            "wodr",
+            "word",
+            "words",
+            "ms word",
+            "microsoft word",
+            "winword",
+            "doc",
+            "docs",
+        ],
         AppAlias {
             search_keyword: "word",
             executable: "winword.exe",
@@ -79,7 +89,16 @@ const APP_ALIASES: &[(&[&str], AppAlias)] = &[
         },
     ),
     (
-        &["eksel", "exel", "excel", "ms excel", "microsoft excel", "xls", "xlsx", "spreadsheet"],
+        &[
+            "eksel",
+            "exel",
+            "excel",
+            "ms excel",
+            "microsoft excel",
+            "xls",
+            "xlsx",
+            "spreadsheet",
+        ],
         AppAlias {
             search_keyword: "excel",
             executable: "excel.exe",
@@ -88,7 +107,15 @@ const APP_ALIASES: &[(&[&str], AppAlias)] = &[
         },
     ),
     (
-        &["ppt", "pptx", "powerpoint", "power point", "ms powerpoint", "slides", "presentasi"],
+        &[
+            "ppt",
+            "pptx",
+            "powerpoint",
+            "power point",
+            "ms powerpoint",
+            "slides",
+            "presentasi",
+        ],
         AppAlias {
             search_keyword: "powerpoint",
             executable: "powerpnt.exe",
@@ -102,7 +129,7 @@ const APP_ALIASES: &[(&[&str], AppAlias)] = &[
             search_keyword: "calculator",
             executable: "calc.exe",
             uri_scheme: Some("calculator:"),
-            friendly_name: "Kalkulator",
+            friendly_name: "Calculator",
         },
     ),
     (
@@ -169,7 +196,13 @@ const APP_ALIASES: &[(&[&str], AppAlias)] = &[
         },
     ),
     (
-        &["code", "vscode", "vs code", "visual studio code", "kodingan"],
+        &[
+            "code",
+            "vscode",
+            "vs code",
+            "visual studio code",
+            "kodingan",
+        ],
         AppAlias {
             search_keyword: "visual studio code",
             executable: "code.cmd",
@@ -219,7 +252,7 @@ const APP_ALIASES: &[(&[&str], AppAlias)] = &[
             search_keyword: "settings",
             executable: "systemsettings.exe",
             uri_scheme: Some("ms-settings:"),
-            friendly_name: "Pengaturan Windows",
+            friendly_name: "Windows Settings",
         },
     ),
     (
@@ -238,24 +271,6 @@ const APP_ALIASES: &[(&[&str], AppAlias)] = &[
             executable: "snippingtool.exe",
             uri_scheme: Some("ms-screenclip:"),
             friendly_name: "Snipping Tool",
-        },
-    ),
-    (
-        &["steam", "stim"],
-        AppAlias {
-            search_keyword: "steam",
-            executable: "steam.exe",
-            uri_scheme: Some("steam:"),
-            friendly_name: "Steam",
-        },
-    ),
-    (
-        &["anydesk", "any desk", "anidesk"],
-        AppAlias {
-            search_keyword: "anydesk",
-            executable: "anydesk.exe",
-            uri_scheme: None,
-            friendly_name: "AnyDesk",
         },
     ),
 ];
@@ -317,7 +332,7 @@ pub fn find_start_menu_shortcut(query: &str) -> Option<PathBuf> {
     if lower_query.is_empty() {
         return None;
     }
-    let query_norm = lower_query.replace(' ', "").replace('-', "").replace('_', "");
+    let query_norm = lower_query.replace([' ', '-', '_'], "");
 
     let mut search_dirs = Vec::new();
     if let Ok(prog_data) = std::env::var("ProgramData") {
@@ -409,7 +424,7 @@ fn collect_lnk_recursive(
                     continue;
                 }
 
-                let stem_norm = lower_stem.replace(' ', "").replace('-', "").replace('_', "");
+                let stem_norm = lower_stem.replace([' ', '-', '_'], "");
 
                 if lower_stem == query || stem_norm == query_norm {
                     *exact_match = Some(path.clone());
@@ -516,22 +531,17 @@ pub fn sanitize_browser_profile(profile: &str) -> String {
 }
 
 pub fn sanitize_text_filename(raw_name: &str) -> String {
-    let base = raw_name
-        .trim()
-        .rsplit(['\\', '/'])
-        .next()
-        .unwrap_or("");
+    let base = raw_name.trim().rsplit(['\\', '/']).next().unwrap_or("");
     let cleaned: String = base
         .chars()
         .filter(|c| {
-            !c.is_control()
-                && !matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+            !c.is_control() && !matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
         })
         .collect();
     let no_traversal = cleaned.replace("..", "");
     let trimmed = no_traversal.trim_matches(|c: char| c == ' ' || c == '.');
     if trimmed.is_empty() {
-        "Catatan_Baru.txt".to_string()
+        "New_Note.txt".to_string()
     } else if trimmed.to_ascii_lowercase().ends_with(".txt") {
         trimmed.to_string()
     } else {
@@ -605,13 +615,31 @@ pub enum AppLaunchIntent {
 /// but instead routed to Groq AI for conversational disambiguation (e.g. asking which note/browser app).
 pub fn is_ambiguous_app_target(target: &str) -> bool {
     let lower = target.trim().to_lowercase();
-    match lower.as_str() {
-        "note" | "notes" | "catatan" | "teks" | "aplikasi catatan" | "app catatan" | "buku catatan" => true,
-        "browser" | "peramban" | "web" | "web browser" | "aplikasi browser" | "app browser" | "internet" => true,
-        "terminal" | "konsol" | "console" | "cli" | "command line" => true,
-        "office" | "ms office" | "microsoft office" => true,
-        _ => false,
-    }
+    matches!(
+        lower.as_str(),
+        "note"
+            | "notes"
+            | "catatan"
+            | "teks"
+            | "aplikasi catatan"
+            | "app catatan"
+            | "buku catatan"
+            | "browser"
+            | "peramban"
+            | "web"
+            | "web browser"
+            | "aplikasi browser"
+            | "app browser"
+            | "internet"
+            | "terminal"
+            | "konsol"
+            | "console"
+            | "cli"
+            | "command line"
+            | "office"
+            | "ms office"
+            | "microsoft office"
+    )
 }
 
 /// Natural language extractor for offline 0ms execution of Windows commands
@@ -659,7 +687,7 @@ pub fn extract_launch_intent(prompt: &str) -> Option<AppLaunchIntent> {
             .trim()
             .to_string();
 
-        let filename = "Catatan_Baru.txt".to_string();
+        let filename = "New_Note.txt".to_string();
         return Some(AppLaunchIntent::CreateNewFile {
             folder: clean_folder,
             filename,
@@ -667,7 +695,10 @@ pub fn extract_launch_intent(prompt: &str) -> Option<AppLaunchIntent> {
     }
 
     // 3. Browser with Profile ("buka brave profil a", "buka chrome dengan profil kerja", "buka brave profile 1")
-    let has_browser = lower.contains("brave") || lower.contains("chrome") || lower.contains("edge") || lower.contains("krom");
+    let has_browser = lower.contains("brave")
+        || lower.contains("chrome")
+        || lower.contains("edge")
+        || lower.contains("krom");
     if has_browser && (lower.contains("profil") || lower.contains("profile")) {
         let browser = if lower.contains("chrome") || lower.contains("krom") {
             "chrome".to_string()
@@ -782,7 +813,11 @@ pub fn extract_launch_intent(prompt: &str) -> Option<AppLaunchIntent> {
 
     // Explicit folder path: "folder ...", "direktori ..."
     if let Some(idx) = lower.find("folder ").or_else(|| lower.find("direktori ")) {
-        let skip = if lower[idx..].starts_with("folder ") { 7 } else { 10 };
+        let skip = if lower[idx..].starts_with("folder ") {
+            7
+        } else {
+            10
+        };
         let mut target = lower[idx + skip..].trim();
         for suffix in &[" dong", " ya", " please", " tolong", " sekarang"] {
             if target.ends_with(suffix) {
@@ -803,7 +838,7 @@ pub fn extract_launch_intent(prompt: &str) -> Option<AppLaunchIntent> {
         return None;
     }
 
-    // Direct alias match without prefix: "wa", "dc", "spoti", "wrod", "eksel", "tele", "kalkulator", "steam", "anydesk"
+    // Direct alias match without prefix: "wa", "dc", "spoti", "wrod", "eksel", "tele", "calc"
     if let Some(alias) = resolve_app_alias(&lower) {
         return Some(AppLaunchIntent::OpenApp {
             name: alias.search_keyword.to_string(),
@@ -839,12 +874,22 @@ pub fn extract_launch_intent(prompt: &str) -> Option<AppLaunchIntent> {
     ];
 
     for prefix in &prefixes {
-        if lower.starts_with(prefix) {
-            let mut target = lower[prefix.len()..].trim();
+        if let Some(rest) = lower.strip_prefix(prefix) {
+            let mut target = rest.trim();
             // Strip trailing conversational words
             for suffix in &[
-                " dong", " ya", " please", " tolong", " sekarang", " ya tolong", " dulu",
-                " nya", " deh", " bro", " gan", " min",
+                " dong",
+                " ya",
+                " please",
+                " tolong",
+                " sekarang",
+                " ya tolong",
+                " dulu",
+                " nya",
+                " deh",
+                " bro",
+                " gan",
+                " min",
             ] {
                 if target.ends_with(suffix) {
                     target = target[..target.len() - suffix.len()].trim();
@@ -974,7 +1019,7 @@ pub fn create_and_open_new_text_file(
             .map_err(|e| format!("Failed to create directory {:?}: {}", folder, e))?;
     }
 
-    let raw_name = file_name.unwrap_or("Catatan_Baru.txt");
+    let raw_name = file_name.unwrap_or("New_Note.txt");
     let clean_name = sanitize_text_filename(raw_name);
 
     let mut file_path = folder.join(&clean_name);
@@ -985,7 +1030,7 @@ pub fn create_and_open_new_text_file(
         let stem = file_path
             .file_stem()
             .and_then(|s| s.to_str())
-            .unwrap_or("Catatan");
+            .unwrap_or("Note");
         for i in 2..100 {
             let candidate = folder.join(format!("{}_{}.txt", stem, i));
             if !candidate.exists() {
@@ -996,7 +1041,8 @@ pub fn create_and_open_new_text_file(
     }
 
     if !file_path.exists() {
-        std::fs::write(&file_path, "").map_err(|e| format!("Failed to create file {:?}: {}", file_path, e))?;
+        std::fs::write(&file_path, "")
+            .map_err(|e| format!("Failed to create file {:?}: {}", file_path, e))?;
     }
 
     // Launch Notepad asynchronously with explicit system path and quoted file argument
@@ -1007,7 +1053,10 @@ pub fn create_and_open_new_text_file(
         .chain(std::iter::once(0))
         .collect();
     let quoted_arg = format!("\"{}\"", file_path.display());
-    let wide_path: Vec<u16> = quoted_arg.encode_utf16().chain(std::iter::once(0)).collect();
+    let wide_path: Vec<u16> = quoted_arg
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
 
     unsafe {
         let _ = ShellExecuteW(
@@ -1025,28 +1074,23 @@ pub fn create_and_open_new_text_file(
 
 /// Opens Windows File Explorer at the target folder or path
 pub fn open_explorer_path(folder_or_path: &str) -> bool {
-    if folder_or_path.trim().starts_with("\\\\") {
+    let trimmed = folder_or_path.trim();
+    if trimmed.starts_with(r"\\") || trimmed.starts_with("//") {
         return false;
     }
-    let resolved = resolve_folder_path(folder_or_path);
+    let resolved = resolve_folder_path(trimmed);
     if !resolved.exists() || !resolved.is_dir() {
         return false;
     }
 
-    let wide_path: Vec<u16> = resolved
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
-    let explorer_exe = resolve_system_root().join("explorer.exe");
-    let wide_explorer: Vec<u16> = explorer_exe
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
+    let wide_path = crate::platform::win32::to_wide_null(&resolved.to_string_lossy());
+    let quoted_arg = format!("\"{}\"", resolved.to_string_lossy());
+    let wide_quoted = crate::platform::win32::to_wide_null(&quoted_arg);
+    let explorer_exe = crate::platform::paths::system_root_dir().join("explorer.exe");
+    let wide_explorer = crate::platform::win32::to_wide_null(&explorer_exe.to_string_lossy());
 
+    // SAFETY: NUL-terminated UTF-16 strings passed to `ShellExecuteW`.
     unsafe {
-        // Direct shell open for folders first (the official Windows shell way)
         let res = ShellExecuteW(
             None,
             windows::core::w!("open"),
@@ -1056,12 +1100,11 @@ pub fn open_explorer_path(folder_or_path: &str) -> bool {
             SW_SHOWNORMAL,
         );
         if (res.0 as usize) <= 32 {
-            // Fallback: launch %SystemRoot%\explorer.exe directly with target folder
             let res2 = ShellExecuteW(
                 None,
                 windows::core::w!("open"),
                 PCWSTR(wide_explorer.as_ptr()),
-                PCWSTR(wide_path.as_ptr()),
+                PCWSTR(wide_quoted.as_ptr()),
                 None,
                 SW_SHOWNORMAL,
             );
@@ -1153,7 +1196,9 @@ pub fn launch_or_activate_app(app_name: &str) {
             return BOOL(1);
         }
 
-        let style = unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowLongW(hwnd, GWL_STYLE) as u32 };
+        let style = unsafe {
+            windows::Win32::UI::WindowsAndMessaging::GetWindowLongW(hwnd, GWL_STYLE) as u32
+        };
         if (style & WS_CHILD.0) != 0 {
             return BOOL(1);
         }
@@ -1169,10 +1214,10 @@ pub fn launch_or_activate_app(app_name: &str) {
         }
 
         let mut rect = RECT::default();
-        if unsafe { GetWindowRect(hwnd, &mut rect).is_ok() } {
-            if rect.right - rect.left <= 0 || rect.bottom - rect.top <= 0 {
-                return BOOL(1);
-            }
+        if unsafe { GetWindowRect(hwnd, &mut rect).is_ok() }
+            && (rect.right - rect.left <= 0 || rect.bottom - rect.top <= 0)
+        {
+            return BOOL(1);
         }
 
         // 1. Check window text / title
@@ -1203,7 +1248,10 @@ pub fn launch_or_activate_app(app_name: &str) {
                     PWSTR(img_buf.as_mut_ptr()),
                     &mut size,
                 )
-            }.is_ok() && size > 0 {
+            }
+            .is_ok()
+                && size > 0
+            {
                 let path = String::from_utf16_lossy(&img_buf[..size as usize]).to_lowercase();
                 if path.contains(&ctx.keyword) || path.ends_with(&ctx.exe_name) {
                     ctx.found_hwnd = Some(hwnd);
@@ -1236,13 +1284,14 @@ pub fn launch_or_activate_app(app_name: &str) {
         // App is not running: launch via multi-tier discovery
         let mut launched = false;
 
-        // 1. Try Windows Start Menu shortcut (.lnk) - covers almost all installed desktop apps
-        if let Some(lnk_path) = find_start_menu_shortcut(clean) {
-            let wide_lnk: Vec<u16> = lnk_path
-                .as_os_str()
-                .encode_wide()
-                .chain(std::iter::once(0))
-                .collect();
+        // 1. Try Windows Start Menu shortcut (.lnk) using resolved alias keyword
+        let search_key = if ctx.keyword.is_empty() {
+            clean
+        } else {
+            ctx.keyword.as_str()
+        };
+        if let Some(lnk_path) = find_start_menu_shortcut(search_key) {
+            let wide_lnk = crate::platform::win32::to_wide_null(&lnk_path.to_string_lossy());
             unsafe {
                 let res = ShellExecuteW(
                     None,
@@ -1260,12 +1309,8 @@ pub fn launch_or_activate_app(app_name: &str) {
 
         // 2. Try Windows Registry App Paths
         if !launched {
-            if let Some(reg_exe) = find_registry_app_path(clean) {
-                let wide_exe: Vec<u16> = reg_exe
-                    .as_os_str()
-                    .encode_wide()
-                    .chain(std::iter::once(0))
-                    .collect();
+            if let Some(reg_exe) = find_registry_app_path(search_key) {
+                let wide_exe = crate::platform::win32::to_wide_null(&reg_exe.to_string_lossy());
                 unsafe {
                     let res = ShellExecuteW(
                         None,
@@ -1282,14 +1327,10 @@ pub fn launch_or_activate_app(app_name: &str) {
             }
         }
 
-        // 3. Try Common Program File Paths across drives (C:, D:)
+        // 3. Try Common Program File Paths across drives
         if !launched {
-            if let Some(dir_exe) = find_common_install_path(clean) {
-                let wide_exe: Vec<u16> = dir_exe
-                    .as_os_str()
-                    .encode_wide()
-                    .chain(std::iter::once(0))
-                    .collect();
+            if let Some(dir_exe) = find_common_install_path(search_key) {
+                let wide_exe = crate::platform::win32::to_wide_null(&dir_exe.to_string_lossy());
                 unsafe {
                     let res = ShellExecuteW(
                         None,
@@ -1306,19 +1347,17 @@ pub fn launch_or_activate_app(app_name: &str) {
             }
         }
 
-        // 4. Try known URI scheme (e.g. "steam:", "spotify:", "whatsapp:", etc.)
+        // 4. Try known URI scheme
         if !launched {
             let target_uri = uri_scheme.map(|s| s.to_string()).or_else(|| {
-                if clean.eq_ignore_ascii_case("steam") {
-                    Some("steam:".to_string())
-                } else if clean.eq_ignore_ascii_case("spotify") {
+                if clean.eq_ignore_ascii_case("spotify") {
                     Some("spotify:".to_string())
                 } else {
                     None
                 }
             });
             if let Some(uri) = target_uri {
-                let wide_uri: Vec<u16> = uri.encode_utf16().chain(std::iter::once(0)).collect();
+                let wide_uri = crate::platform::win32::to_wide_null(&uri);
                 unsafe {
                     let res = ShellExecuteW(
                         None,
@@ -1335,13 +1374,31 @@ pub fn launch_or_activate_app(app_name: &str) {
             }
         }
 
-        // 5. Fallback: ShellExecuteW direct executable name (for tools in PATH / Windows system32)
+        // 5. Fallback: ShellExecuteW direct executable name (block scripting/shell interpreters)
+        let exe_lower = ctx.exe_name.to_ascii_lowercase();
+        let is_blocked_shell = matches!(
+            exe_lower.as_str(),
+            "cmd"
+                | "cmd.exe"
+                | "powershell"
+                | "powershell.exe"
+                | "pwsh"
+                | "pwsh.exe"
+                | "mshta"
+                | "mshta.exe"
+                | "wscript"
+                | "wscript.exe"
+                | "cscript"
+                | "cscript.exe"
+        );
         if !launched
-            && !ctx.exe_name.starts_with("\\\\")
+            && !is_blocked_shell
+            && !ctx.exe_name.starts_with(r"\\")
+            && !ctx.exe_name.starts_with("//")
             && !ctx.exe_name.contains("..")
             && !ctx.exe_name.contains("://")
         {
-            let wide_exe: Vec<u16> = ctx.exe_name.encode_utf16().chain(std::iter::once(0)).collect();
+            let wide_exe = crate::platform::win32::to_wide_null(&ctx.exe_name);
             unsafe {
                 let _ = ShellExecuteW(
                     None,
@@ -1392,14 +1449,8 @@ mod tests {
 
     #[test]
     fn test_resolve_typos_and_aliases() {
-        assert_eq!(
-            resolve_app_alias("wa").unwrap().friendly_name,
-            "WhatsApp"
-        );
-        assert_eq!(
-            resolve_app_alias("dc").unwrap().friendly_name,
-            "Discord"
-        );
+        assert_eq!(resolve_app_alias("wa").unwrap().friendly_name, "WhatsApp");
+        assert_eq!(resolve_app_alias("dc").unwrap().friendly_name, "Discord");
         assert_eq!(
             resolve_app_alias("wrod").unwrap().friendly_name,
             "Microsoft Word"
@@ -1412,17 +1463,11 @@ mod tests {
             resolve_app_alias("eksel").unwrap().friendly_name,
             "Microsoft Excel"
         );
-        assert_eq!(
-            resolve_app_alias("spoti").unwrap().friendly_name,
-            "Spotify"
-        );
-        assert_eq!(
-            resolve_app_alias("tele").unwrap().friendly_name,
-            "Telegram"
-        );
+        assert_eq!(resolve_app_alias("spoti").unwrap().friendly_name, "Spotify");
+        assert_eq!(resolve_app_alias("tele").unwrap().friendly_name, "Telegram");
         assert_eq!(
             resolve_app_alias("kalkulator").unwrap().friendly_name,
-            "Kalkulator"
+            "Calculator"
         );
         assert_eq!(
             resolve_app_alias("notepad").unwrap().friendly_name,
@@ -1435,14 +1480,6 @@ mod tests {
         assert_eq!(
             resolve_app_alias("sticky notes").unwrap().friendly_name,
             "Sticky Notes"
-        );
-        assert_eq!(
-            resolve_app_alias("steam").unwrap().friendly_name,
-            "Steam"
-        );
-        assert_eq!(
-            resolve_app_alias("anydesk").unwrap().friendly_name,
-            "AnyDesk"
         );
     }
 
@@ -1534,7 +1571,7 @@ mod tests {
             extract_launch_intent("tolong bikin txt baru di folder A"),
             Some(AppLaunchIntent::CreateNewFile {
                 folder: "a".to_string(),
-                filename: "Catatan_Baru.txt".to_string(),
+                filename: "New_Note.txt".to_string(),
             })
         );
 
@@ -1582,22 +1619,6 @@ mod tests {
         );
 
         assert_eq!(
-            extract_launch_intent("minta buka steam"),
-            Some(AppLaunchIntent::OpenApp {
-                name: "steam".to_string(),
-                friendly_name: "Steam".to_string(),
-            })
-        );
-
-        assert_eq!(
-            extract_launch_intent("minta buka anydesk"),
-            Some(AppLaunchIntent::OpenApp {
-                name: "anydesk".to_string(),
-                friendly_name: "AnyDesk".to_string(),
-            })
-        );
-
-        assert_eq!(
             extract_launch_intent("minta buka folder downloads"),
             Some(AppLaunchIntent::OpenExplorer {
                 path: "downloads".to_string(),
@@ -1633,18 +1654,25 @@ mod tests {
         );
 
         // General chat should not be matched
-        assert_eq!(
-            extract_launch_intent("siapa penemu bahasa rust?"),
-            None
-        );
+        assert_eq!(extract_launch_intent("siapa penemu bahasa rust?"), None);
     }
 
     #[test]
     fn test_resolve_folder_path() {
         let screenshots = resolve_folder_path("screenshots");
-        assert!(screenshots.to_string_lossy().to_lowercase().contains("screenshot"));
+        assert!(
+            screenshots
+                .to_string_lossy()
+                .to_lowercase()
+                .contains("screenshot")
+        );
         let downloads = resolve_folder_path("downloads");
-        assert!(downloads.to_string_lossy().to_lowercase().contains("downloads"));
+        assert!(
+            downloads
+                .to_string_lossy()
+                .to_lowercase()
+                .contains("downloads")
+        );
     }
 
     #[test]
@@ -1661,7 +1689,10 @@ mod tests {
     fn test_sanitize_text_filename() {
         assert_eq!(sanitize_text_filename("notes"), "notes.txt");
         assert_eq!(sanitize_text_filename(r"..\..\evil.bat"), "evil.bat.txt");
-        assert_eq!(sanitize_text_filename("C:\\Windows\\System32\\cmd"), "cmd.txt");
-        assert_eq!(sanitize_text_filename("..."), "Catatan_Baru.txt");
+        assert_eq!(
+            sanitize_text_filename("C:\\Windows\\System32\\cmd"),
+            "cmd.txt"
+        );
+        assert_eq!(sanitize_text_filename("..."), "New_Note.txt");
     }
 }

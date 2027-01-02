@@ -5,11 +5,10 @@
 use std::mem::size_of;
 use std::sync::atomic::{AtomicI32, Ordering};
 
-use windows::core::{implement, Interface, HSTRING, PCWSTR};
 use windows::Foundation::Numerics::{Vector2, Vector3};
 use windows::Foundation::{IPropertyValue, PropertyValue};
 use windows::Graphics::Effects::{
-    IGraphicsEffect, IGraphicsEffectSource, IGraphicsEffectSource_Impl, IGraphicsEffect_Impl,
+    IGraphicsEffect, IGraphicsEffect_Impl, IGraphicsEffectSource, IGraphicsEffectSource_Impl,
 };
 use windows::Graphics::{IGeometrySource2D, IGeometrySource2D_Impl};
 use windows::System::DispatcherQueueController;
@@ -21,49 +20,44 @@ use windows::UI::Composition::{
 };
 use windows::Win32::Foundation::{E_INVALIDARG, HWND, RECT};
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED, D2D_POINT_2F, D2D_SIZE_F,
+    D2D_POINT_2F, D2D_SIZE_F, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED,
 };
 use windows::Win32::Graphics::Direct2D::{
-    CLSID_D2D1GaussianBlur, D2D1CreateFactory, ID2D1Factory, ID2D1Geometry,
-    D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_SMALL, D2D1_FACTORY_TYPE_SINGLE_THREADED,
-    D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE,
+    CLSID_D2D1GaussianBlur, D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_SMALL,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_SWEEP_DIRECTION_CLOCKWISE,
+    D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE, D2D1CreateFactory, ID2D1Factory, ID2D1Geometry,
 };
 use windows::Win32::Graphics::Direct3D::{
-    D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_10_0,
-    D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
+    D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_10_0, D3D_FEATURE_LEVEL_10_1,
+    D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
 };
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D, D3D11_BOX,
-    D3D11_CPU_ACCESS_WRITE, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAPPED_SUBRESOURCE,
-    D3D11_MAP_WRITE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
+    D3D11_BOX, D3D11_CPU_ACCESS_WRITE, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_WRITE,
+    D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
+    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    IDXGIAdapter, IDXGIDevice3, IDXGIFactory2, IDXGISwapChain1, DXGI_PRESENT,
-    DXGI_PRESENT_PARAMETERS, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
+    DXGI_PRESENT, DXGI_PRESENT_PARAMETERS, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
     DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT,
+    IDXGIAdapter, IDXGIDevice3, IDXGIFactory2, IDXGISwapChain1,
 };
-use windows::Win32::System::WinRT::Composition::{
-    ICompositorDesktopInterop, ICompositorInterop,
-};
+use windows::Win32::System::WinRT::Composition::{ICompositorDesktopInterop, ICompositorInterop};
 use windows::Win32::System::WinRT::Graphics::Direct2D::{
+    GRAPHICS_EFFECT_PROPERTY_MAPPING, GRAPHICS_EFFECT_PROPERTY_MAPPING_DIRECT,
     IGeometrySource2DInterop, IGeometrySource2DInterop_Impl, IGraphicsEffectD2D1Interop,
-    IGraphicsEffectD2D1Interop_Impl, GRAPHICS_EFFECT_PROPERTY_MAPPING,
-    GRAPHICS_EFFECT_PROPERTY_MAPPING_DIRECT,
+    IGraphicsEffectD2D1Interop_Impl,
 };
 use windows::Win32::System::WinRT::{
-    CreateDispatcherQueueController, DispatcherQueueOptions, DQTAT_COM_NONE,
-    DQTYPE_THREAD_CURRENT,
+    CreateDispatcherQueueController, DQTAT_COM_NONE, DQTYPE_THREAD_CURRENT, DispatcherQueueOptions,
 };
+use windows::core::{HSTRING, Interface, PCWSTR, implement};
 
 pub const GPU_BLUR_STANDARD_DEVIATION: f32 = 7.5;
 
-pub fn union_dirty_rect(
-    a: (u32, u32, u32, u32),
-    b: (u32, u32, u32, u32),
-) -> (u32, u32, u32, u32) {
+pub fn union_dirty_rect(a: (u32, u32, u32, u32), b: (u32, u32, u32, u32)) -> (u32, u32, u32, u32) {
     let a_valid = a.2 > a.0 && a.3 > a.1;
     let b_valid = b.2 > b.0 && b.3 > b.1;
     match (a_valid, b_valid) {
@@ -76,8 +70,19 @@ pub fn union_dirty_rect(
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum BackdropClipShape {
-    FloatingPill { x: f32, y: f32, w: f32, h: f32, r: f32 },
-    TopNotch { x: f32, w: f32, h: f32, r: f32 },
+    FloatingPill {
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        r: f32,
+    },
+    TopNotch {
+        x: f32,
+        w: f32,
+        h: f32,
+        r: f32,
+    },
 }
 
 impl BackdropClipShape {
@@ -100,7 +105,10 @@ impl BackdropClipShape {
     }
 }
 
-pub fn clip_approx_eq(a: Option<(BackdropClipShape, f32)>, b: Option<(BackdropClipShape, f32)>) -> bool {
+pub fn clip_approx_eq(
+    a: Option<(BackdropClipShape, f32)>,
+    b: Option<(BackdropClipShape, f32)>,
+) -> bool {
     match (a, b) {
         (None, None) => true,
         (Some((sa, oa)), Some((sb, ob))) => {
@@ -260,7 +268,13 @@ impl IGeometrySource2D_Impl for D2DNotchGeometrySource_Impl {}
 
 impl IGeometrySource2DInterop_Impl for D2DNotchGeometrySource_Impl {
     fn GetGeometry(&self) -> windows_core::Result<ID2D1Geometry> {
-        build_top_notch_d2d_geometry(&self.fallback_factory, self.x, self.w, self.h, self.bottom_radius)
+        build_top_notch_d2d_geometry(
+            &self.fallback_factory,
+            self.x,
+            self.w,
+            self.h,
+            self.bottom_radius,
+        )
     }
 
     fn TryGetGeometryUsingFactory(
@@ -286,7 +300,13 @@ fn build_top_notch_d2d_geometry(
         let path_geom = factory.CreatePathGeometry()?;
         let sink = path_geom.Open()?;
 
-        sink.BeginFigure(D2D_POINT_2F { x: x - r_top, y: 0.0 }, D2D1_FIGURE_BEGIN_FILLED);
+        sink.BeginFigure(
+            D2D_POINT_2F {
+                x: x - r_top,
+                y: 0.0,
+            },
+            D2D1_FIGURE_BEGIN_FILLED,
+        );
         sink.AddLine(D2D_POINT_2F {
             x: x + w + r_top,
             y: 0.0,
@@ -341,7 +361,10 @@ fn build_top_notch_d2d_geometry(
         sink.AddLine(D2D_POINT_2F { x, y: r_top });
         // Top-left concave flare into screen bezel
         sink.AddArc(&D2D1_ARC_SEGMENT {
-            point: D2D_POINT_2F { x: x - r_top, y: 0.0 },
+            point: D2D_POINT_2F {
+                x: x - r_top,
+                y: 0.0,
+            },
             size: D2D_SIZE_F {
                 width: r_top,
                 height: r_top,
@@ -365,9 +388,8 @@ pub struct GpuSharedContext {
     pub d2d_factory: ID2D1Factory,
     pub compositor: Compositor,
     pub blur_brush: Option<CompositionEffectBrush>,
+    pub blur_sigma: f32,
 }
-
-unsafe impl Send for GpuSharedContext {}
 
 pub struct GpuBackdropCompositor {
     // Visual tree & clips dropped first before underlying D3D11/DXGI/DQ resources
@@ -399,8 +421,6 @@ pub struct GpuBackdropCompositor {
     d3d_device: ID3D11Device,
     _dq_controller: Option<DispatcherQueueController>,
 }
-
-unsafe impl Send for GpuBackdropCompositor {}
 
 static DIAGNOSTIC_GPU_INIT_STATUS: AtomicI32 = AtomicI32::new(0);
 
@@ -463,6 +483,7 @@ impl GpuBackdropCompositor {
             d2d_factory: self.d2d_factory.clone(),
             compositor: self.compositor.clone(),
             blur_brush: self.blur_brush.clone(),
+            blur_sigma: self.blur_sigma,
         }
     }
 
@@ -559,6 +580,7 @@ impl GpuBackdropCompositor {
             d2d_factory,
             compositor,
             blur_brush,
+            blur_sigma,
         };
 
         Self::from_components(
@@ -603,11 +625,11 @@ impl GpuBackdropCompositor {
         let mut s = shared.clone();
         let sigma = blur_sigma.max(1.0);
         if host_backdrop_enabled {
-            let needs_new =
-                s.blur_brush.is_none() || (sigma - GPU_BLUR_STANDARD_DEVIATION).abs() > 0.25;
+            let needs_new = s.blur_brush.is_none() || (sigma - s.blur_sigma).abs() > 0.25;
             if needs_new {
                 if let Ok(b) = create_blur_brush(&s.compositor, sigma) {
                     s.blur_brush = Some(b);
+                    s.blur_sigma = sigma;
                 }
             }
         } else {
@@ -644,9 +666,8 @@ impl GpuBackdropCompositor {
             AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
             Flags: 0,
         };
-        let swap_chain = unsafe {
-            dxgi_factory.CreateSwapChainForComposition(&shared.d3d_device, &desc, None)?
-        };
+        let swap_chain =
+            unsafe { dxgi_factory.CreateSwapChainForComposition(&shared.d3d_device, &desc, None)? };
 
         let compositor = &shared.compositor;
         let desktop_interop: ICompositorDesktopInterop = compositor.cast()?;
@@ -738,7 +759,12 @@ impl GpuBackdropCompositor {
         })
     }
 
-    pub fn resize(&mut self, new_w: usize, new_h: usize, blur_sigma: f32) -> windows_core::Result<()> {
+    pub fn resize(
+        &mut self,
+        new_w: usize,
+        new_h: usize,
+        blur_sigma: f32,
+    ) -> windows_core::Result<()> {
         let nw = new_w.max(1);
         let nh = new_h.max(1);
         let size_changed = nw != self.width || nh != self.height;
@@ -803,15 +829,21 @@ impl GpuBackdropCompositor {
                 }
                 Some((shape, opacity)) => {
                     let _ = self.main_backdrop_visual.SetIsVisible(true);
-                    let _ = self.main_backdrop_visual.SetOpacity(opacity.clamp(0.0, 1.0));
+                    let _ = self
+                        .main_backdrop_visual
+                        .SetOpacity(opacity.clamp(0.0, 1.0));
                     match shape {
                         BackdropClipShape::FloatingPill { x, y, w, h, r } => {
                             let rad = r.min(w * 0.5).min(h * 0.5).max(0.5);
-                            let _ = self.main_backdrop_visual.SetOffset(Vector3 { X: x, Y: y, Z: 0.0 });
+                            let _ =
+                                self.main_backdrop_visual
+                                    .SetOffset(Vector3 { X: x, Y: y, Z: 0.0 });
                             let _ = self.main_backdrop_visual.SetSize(Vector2 { X: w, Y: h });
                             let _ = self.main_pill_geom.SetOffset(Vector2 { X: 0.0, Y: 0.0 });
                             let _ = self.main_pill_geom.SetSize(Vector2 { X: w, Y: h });
-                            let _ = self.main_pill_geom.SetCornerRadius(Vector2 { X: rad, Y: rad });
+                            let _ = self
+                                .main_pill_geom
+                                .SetCornerRadius(Vector2 { X: rad, Y: rad });
                             if !self.last_main_was_pill {
                                 if let Ok(g) = self.main_pill_geom.cast::<CompositionGeometry>() {
                                     let _ = self.main_clip.SetGeometry(&g);
@@ -828,7 +860,9 @@ impl GpuBackdropCompositor {
                                 Y: 0.0,
                                 Z: 0.0,
                             });
-                            let _ = self.main_backdrop_visual.SetSize(Vector2 { X: vis_w, Y: h });
+                            let _ = self
+                                .main_backdrop_visual
+                                .SetSize(Vector2 { X: vis_w, Y: h });
                             let src: IGeometrySource2D = D2DNotchGeometrySource {
                                 fallback_factory: self.d2d_factory.clone(),
                                 x: x - vis_x,
@@ -870,11 +904,15 @@ impl GpuBackdropCompositor {
                 }
                 Some((x, y, w, h, r, opacity)) => {
                     let rad = r.min(w * 0.5).min(h * 0.5).max(0.5);
-                    let _ = self.sub_backdrop_visual.SetOffset(Vector3 { X: x, Y: y, Z: 0.0 });
+                    let _ = self
+                        .sub_backdrop_visual
+                        .SetOffset(Vector3 { X: x, Y: y, Z: 0.0 });
                     let _ = self.sub_backdrop_visual.SetSize(Vector2 { X: w, Y: h });
                     let _ = self.sub_pill_geom.SetOffset(Vector2 { X: 0.0, Y: 0.0 });
                     let _ = self.sub_pill_geom.SetSize(Vector2 { X: w, Y: h });
-                    let _ = self.sub_pill_geom.SetCornerRadius(Vector2 { X: rad, Y: rad });
+                    let _ = self
+                        .sub_pill_geom
+                        .SetCornerRadius(Vector2 { X: rad, Y: rad });
                     let _ = self.sub_backdrop_visual.SetOpacity(opacity.clamp(0.0, 1.0));
                     let _ = self.sub_backdrop_visual.SetIsVisible(true);
                 }
@@ -898,7 +936,8 @@ impl GpuBackdropCompositor {
             return;
         }
         if self.staging_tex.is_none() {
-            self.staging_tex = create_staging_texture(&self.d3d_device, self.width, self.height).ok();
+            self.staging_tex =
+                create_staging_texture(&self.d3d_device, self.width, self.height).ok();
         }
         unsafe {
             if let Some(ref staging) = self.staging_tex {
@@ -949,7 +988,9 @@ impl GpuBackdropCompositor {
                 bottom: b,
                 back: 1,
             };
-            let src_ptr = pixels.as_ptr().add((t as usize) * self.width + (l as usize));
+            let src_ptr = pixels
+                .as_ptr()
+                .add((t as usize) * self.width + (l as usize));
             self.d3d_context.UpdateSubresource(
                 backbuffer,
                 0,
@@ -1000,7 +1041,11 @@ impl GpuBackdropCompositor {
                         pScrollRect: std::ptr::null_mut(),
                         pScrollOffset: std::ptr::null_mut(),
                     };
-                    if self.swap_chain.Present1(0, DXGI_PRESENT(0), &params).is_err() {
+                    if self
+                        .swap_chain
+                        .Present1(0, DXGI_PRESENT(0), &params)
+                        .is_err()
+                    {
                         self.upload_rect(&backbuffer, pixels, (0, 0, w_u32, h_u32));
                         let _ = self.swap_chain.Present(0, DXGI_PRESENT(0));
                         self.prev_dirty = [(0, 0, w_u32, h_u32); 2];
@@ -1021,9 +1066,7 @@ impl GpuBackdropCompositor {
             let _ = self
                 .main_backdrop_visual
                 .SetBrush(None::<&CompositionBrush>);
-            let _ = self
-                .sub_backdrop_visual
-                .SetBrush(None::<&CompositionBrush>);
+            let _ = self.sub_backdrop_visual.SetBrush(None::<&CompositionBrush>);
             let _ = self.main_backdrop_visual.SetIsVisible(false);
             let _ = self.sub_backdrop_visual.SetIsVisible(false);
             self.blur_brush = None;

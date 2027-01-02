@@ -1,15 +1,14 @@
-//! Event-driven Low-Level Keyboard Hook for Caps Lock and Media Key Notifications
-//! Zero polling: Hook proc awakened by Windows input subsystem only when keys are pressed.
+//! Event-driven low-level keyboard hook for Caps Lock status notifications.
 
 use std::sync::atomic::{AtomicIsize, Ordering};
 use windows::Win32::Foundation::{HMODULE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CAPITAL};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, PostMessageW, SetWindowsHookExW, UnhookWindowsHookEx, HHOOK,
-    KBDLLHOOKSTRUCT, WH_KEYBOARD_LL, WM_KEYUP,
+    CallNextHookEx, HHOOK, KBDLLHOOKSTRUCT, PostMessageW, SetWindowsHookExW, UnhookWindowsHookEx,
+    WH_KEYBOARD_LL, WM_KEYUP,
 };
 
-pub const WM_APP_CAPSLOCK_CHANGED: u32 = 0x8004;
+pub const WM_APP_CAPSLOCK_CHANGED: u32 = crate::platform::messages::WM_APP_CAPSLOCK_CHANGED;
 
 static TARGET_HWND: AtomicIsize = AtomicIsize::new(0);
 static HOOK_HANDLE: AtomicIsize = AtomicIsize::new(0);
@@ -24,47 +23,48 @@ impl KeyboardHook {
     }
 
     pub fn start(&mut self, hwnd: HWND) {
+        self.unhook_existing();
         TARGET_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
 
+        // SAFETY: `keyboard_hook_proc` follows the Win32 `LowLevelKeyboardProc` signature.
         unsafe {
-            let hook = SetWindowsHookExW(
+            if let Ok(h) = SetWindowsHookExW(
                 WH_KEYBOARD_LL,
                 Some(keyboard_hook_proc),
                 HMODULE::default(),
                 0,
-            );
-
-            if let Ok(h) = hook {
+            ) {
                 HOOK_HANDLE.store(h.0 as isize, Ordering::SeqCst);
                 self.active = true;
-                println!("[Keyboard] Installed low-level hook for Caps Lock events.");
             }
         }
+    }
+
+    fn unhook_existing(&mut self) {
+        let h = HOOK_HANDLE.swap(0, Ordering::SeqCst);
+        if h != 0 {
+            // SAFETY: Hook handle was previously returned by `SetWindowsHookExW`.
+            unsafe {
+                let _ = UnhookWindowsHookEx(HHOOK(h as *mut _));
+            }
+        }
+        self.active = false;
     }
 }
 
 impl Drop for KeyboardHook {
     fn drop(&mut self) {
         if self.active {
-            let h = HOOK_HANDLE.swap(0, Ordering::SeqCst);
-            if h != 0 {
-                unsafe {
-                    let _ = UnhookWindowsHookEx(HHOOK(h as *mut _));
-                }
-            }
+            self.unhook_existing();
         }
     }
 }
 
-unsafe extern "system" fn keyboard_hook_proc(
-    code: i32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
+unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    // SAFETY: Per Win32 contract, `lparam` points to a valid `KBDLLHOOKSTRUCT` when `code >= 0`.
     if code >= 0 && wparam.0 == WM_KEYUP as usize {
         let kbd = unsafe { *(lparam.0 as *const KBDLLHOOKSTRUCT) };
         if kbd.vkCode == VK_CAPITAL.0 as u32 {
-            // Check Caps Lock toggled status
             let state = unsafe { GetKeyState(VK_CAPITAL.0 as i32) };
             let is_on = (state & 0x0001) != 0;
 
@@ -82,5 +82,6 @@ unsafe extern "system" fn keyboard_hook_proc(
         }
     }
 
+    // SAFETY: Passes unprocessed input cleanly along the hook chain.
     unsafe { CallNextHookEx(HHOOK::default(), code, wparam, lparam) }
 }

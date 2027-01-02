@@ -5,13 +5,13 @@
 //! zero admin requirements, and full Explorer/DWM readiness before launch.
 
 use std::path::Path;
-use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
 use windows::Win32::System::Registry::{
-    RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
     HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_BINARY, REG_EXPAND_SZ,
-    REG_OPEN_CREATE_OPTIONS, REG_OPTION_NON_VOLATILE, REG_SZ, REG_VALUE_TYPE,
+    REG_OPEN_CREATE_OPTIONS, REG_OPTION_NON_VOLATILE, REG_SZ, REG_VALUE_TYPE, RegCloseKey,
+    RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
 };
+use windows::core::{PCWSTR, w};
 
 const RUN_SUBKEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 const STARTUP_APPROVED_SUBKEY: PCWSTR =
@@ -55,11 +55,7 @@ pub(crate) fn extract_exe_from_command(cmd: &str) -> String {
         }
         return rest.to_string();
     }
-    trimmed
-        .split_whitespace()
-        .next()
-        .unwrap_or("")
-        .to_string()
+    trimmed.split_whitespace().next().unwrap_or("").to_string()
 }
 
 /// Checks Windows `StartupApproved\Run` binary flags (odd low bit in byte 0 means disabled).
@@ -90,8 +86,7 @@ fn query_run_value() -> Option<String> {
             Some(&mut byte_len),
         );
         if query_len != ERROR_SUCCESS
-            || byte_len < 2
-            || byte_len > 65536
+            || !(2..=65536).contains(&byte_len)
             || (reg_type != REG_SZ && reg_type != REG_EXPAND_SZ)
         {
             let _ = RegCloseKey(hkey);

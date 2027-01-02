@@ -1,7 +1,4 @@
-#![allow(dead_code)]
-
-//! Mass-Spring-Damper Kinetic Simulation
-//! Provides physically-based spring animations with natural bounce and settling.
+//! Mass-Spring-Damper kinetic simulation for smooth damped animations.
 
 #[derive(Debug, Clone, Copy)]
 pub struct Spring {
@@ -33,46 +30,58 @@ impl Spring {
     }
 
     pub fn set_target(&mut self, target: f32) {
-        self.target = target;
+        if target.is_finite() {
+            self.target = target;
+        }
     }
 
     pub fn snap_to(&mut self, val: f32) {
-        self.current = val;
-        self.target = val;
-        self.velocity = 0.0;
+        if val.is_finite() {
+            self.current = val;
+            self.target = val;
+            self.velocity = 0.0;
+        }
     }
 
     pub fn is_settled(&self) -> bool {
+        if !self.current.is_finite() || !self.target.is_finite() || !self.velocity.is_finite() {
+            return true;
+        }
         (self.current - self.target).abs() < self.precision && self.velocity.abs() < self.precision
     }
 
-    /// Advances the spring simulation by dt (seconds).
-    /// Returns true if still animating, or false if settled.
+    /// Advances the spring simulation by `dt` seconds.
+    /// Returns `true` if still animating, or `false` once settled.
     pub fn update(&mut self, dt: f32) -> bool {
+        if !dt.is_finite() || dt <= 0.0 {
+            return !self.is_settled();
+        }
+        if !self.current.is_finite() || !self.velocity.is_finite() {
+            self.current = self.target;
+            self.velocity = 0.0;
+            return false;
+        }
         if self.is_settled() {
             self.current = self.target;
             self.velocity = 0.0;
             return false;
         }
 
-        // Substep integration for numerical stability if dt is relatively large
+        // Clamp large frame gaps so semi-implicit Euler cannot explode.
+        let clamped_dt = dt.min(0.1);
         let substeps = 4;
-        let sub_dt = dt / (substeps as f32);
+        let sub_dt = clamped_dt / (substeps as f32);
 
         for _ in 0..substeps {
-            // Spring force: F_spring = -k * (x - target)
             let f_spring = -self.stiffness * (self.current - self.target);
-            // Damping force: F_damping = -c * velocity
             let f_damping = -self.damping * self.velocity;
-            // Total force = F_spring + F_damping
             let accel = (f_spring + f_damping) / self.mass;
 
-            // Semi-implicit Euler
             self.velocity += accel * sub_dt;
             self.current += self.velocity * sub_dt;
         }
 
-        if self.is_settled() {
+        if !self.current.is_finite() || !self.velocity.is_finite() || self.is_settled() {
             self.current = self.target;
             self.velocity = 0.0;
             false
@@ -82,7 +91,7 @@ impl Spring {
     }
 }
 
-/// Compound spring animator for Island geometry
+/// Compound spring animator for Island geometry.
 #[derive(Debug, Clone)]
 pub struct SpringRect {
     pub x: Spring,
@@ -95,7 +104,6 @@ pub struct SpringRect {
 
 impl SpringRect {
     pub fn new(x: f32, y: f32, w: f32, h: f32, r: f32) -> Self {
-        // High-responsiveness spring profile: stiffness ~240, damping ~24, mass 1.0
         let k = 240.0;
         let c = 24.0;
         let m = 1.0;
@@ -105,7 +113,7 @@ impl SpringRect {
             width: Spring::new(w, k, c, m),
             height: Spring::new(h, k, c, m),
             corner_radius: Spring::new(r, k, c, m),
-            opacity: Spring::new(1.0, 300.0, 30.0, 1.0),
+            opacity: Spring::new(1.0, 300.0, 35.0, 1.0).with_precision(0.005),
         }
     }
 
@@ -118,15 +126,6 @@ impl SpringRect {
         self.opacity.set_target(opacity);
     }
 
-    pub fn is_settled(&self) -> bool {
-        self.x.is_settled()
-            && self.y.is_settled()
-            && self.width.is_settled()
-            && self.height.is_settled()
-            && self.corner_radius.is_settled()
-            && self.opacity.is_settled()
-    }
-
     pub fn update(&mut self, dt: f32) -> bool {
         let mx = self.x.update(dt);
         let my = self.y.update(dt);
@@ -135,5 +134,46 @@ impl SpringRect {
         let mr = self.corner_radius.update(dt);
         let mo = self.opacity.update(dt);
         mx || my || mw || mh || mr || mo
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_spring_settles_and_handles_invalid_dt() {
+        let mut s = Spring::new(0.0, 240.0, 24.0, 1.0);
+        s.set_target(100.0);
+        assert!(!s.update(f32::NAN) || !s.is_settled());
+        assert!(s.current.is_finite());
+        assert!(s.update(0.0));
+        assert!(s.update(-1.0));
+        for _ in 0..240 {
+            if !s.update(1.0 / 60.0) {
+                break;
+            }
+        }
+        assert!(s.is_settled());
+        assert_eq!(s.current, 100.0);
+    }
+
+    #[test]
+    fn test_spring_recovers_from_nan_state() {
+        let mut s = Spring::new(0.0, 240.0, 24.0, 1.0);
+        s.set_target(50.0);
+        s.current = f32::NAN;
+        assert!(!s.update(0.016));
+        assert_eq!(s.current, 50.0);
+        assert_eq!(s.velocity, 0.0);
+    }
+
+    #[test]
+    fn test_spring_rect_clamps_huge_dt() {
+        let mut r = SpringRect::new(0.0, 0.0, 100.0, 32.0, 16.0);
+        r.set_target(10.0, 8.0, 420.0, 140.0, 24.0, 1.0);
+        let _ = r.update(10.0);
+        assert!(r.width.current.is_finite());
+        assert!(r.height.current.is_finite());
     }
 }

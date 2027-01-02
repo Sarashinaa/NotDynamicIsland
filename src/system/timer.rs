@@ -150,7 +150,10 @@ impl FocusTimer {
             let mins = total_secs / 60;
             let secs = total_secs % 60;
             let centis = ((self.elapsed_stopwatch - total_secs as f32) * 100.0) as u32;
-            (format!("{:02}:{:02}", mins, secs), format!(".{:02}", centis))
+            (
+                format!("{:02}:{:02}", mins, secs),
+                format!(".{:02}", centis),
+            )
         } else {
             let total_secs = self.remaining_seconds.ceil() as u32;
             let mins = total_secs / 60;

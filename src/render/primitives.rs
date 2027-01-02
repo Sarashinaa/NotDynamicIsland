@@ -26,6 +26,7 @@ impl Color {
 }
 
 /// Renders a soft ambient drop shadow behind a rounded rectangle
+#[allow(clippy::too_many_arguments)]
 pub fn draw_soft_shadow(
     buf: &mut PixelBuffer,
     x: f32,
@@ -156,6 +157,7 @@ pub fn draw_rounded_rect(
 }
 
 /// Renders an anti-aliased rounded rectangle border stroke
+#[allow(clippy::too_many_arguments)]
 pub fn draw_rounded_rect_stroke(
     buf: &mut PixelBuffer,
     x: f32,
@@ -191,11 +193,29 @@ pub fn draw_rounded_rect_stroke(
     let r = radius.min(hx).min(hy);
     let half_stroke = stroke_width * 0.5;
 
+    let inner_min_x = (x + r.max(half_stroke) + 1.0)
+        .ceil()
+        .max(min_x as f32)
+        .min(max_x as f32) as usize;
+    let inner_max_x = (x + w - r.max(half_stroke) - 1.0)
+        .floor()
+        .max(min_x as f32)
+        .min(max_x as f32) as usize;
+    let inner_min_y = (y + r.max(half_stroke) + 1.0)
+        .ceil()
+        .max(min_y as f32)
+        .min(max_y as f32) as usize;
+    let inner_max_y = (y + h - r.max(half_stroke) - 1.0)
+        .floor()
+        .max(min_y as f32)
+        .min(max_y as f32) as usize;
+
     for py in min_y..max_y {
         let p_yf = py as f32 + 0.5;
         let dy = (p_yf - cy).abs() - (hy - r);
+        let skip_interior = py >= inner_min_y && py < inner_max_y && inner_min_x < inner_max_x;
 
-        for px in min_x..max_x {
+        let mut eval_px = |px: usize| {
             let p_xf = px as f32 + 0.5;
             let dx = (p_xf - cx).abs() - (hx - r);
 
@@ -206,6 +226,69 @@ pub fn draw_rounded_rect_stroke(
             };
             // Distance to stroke perimeter
             let coverage = (0.5 - (dist.abs() - half_stroke)).clamp(0.0, 1.0);
+            if coverage > 0.0 {
+                buf.blend_pixel(px, py, color.r, color.g, color.b, coverage * color.a);
+            }
+        };
+
+        if skip_interior {
+            for px in min_x..inner_min_x {
+                eval_px(px);
+            }
+            for px in inner_max_x..max_x {
+                eval_px(px);
+            }
+        } else {
+            for px in min_x..max_x {
+                eval_px(px);
+            }
+        }
+    }
+}
+
+/// Renders an anti-aliased line segment with analytical SDF distance and rounded endcaps.
+pub fn draw_aa_segment(
+    buf: &mut PixelBuffer,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    half_width: f32,
+    color: Color,
+) {
+    if color.a <= 0.001 || half_width <= 0.0 {
+        return;
+    }
+    let s = buf.scale;
+    let ax = x0 * s;
+    let ay = y0 * s;
+    let bx = x1 * s;
+    let by = y1 * s;
+    let hw = half_width * s;
+    let pad = hw + 1.5;
+
+    let min_x = (ax.min(bx) - pad).floor().max(0.0) as usize;
+    let max_x = (ax.max(bx) + pad).ceil().min(buf.width as f32) as usize;
+    let min_y = (ay.min(by) - pad).floor().max(0.0) as usize;
+    let max_y = (ay.max(by) + pad).ceil().min(buf.height as f32) as usize;
+
+    let abx = bx - ax;
+    let aby = by - ay;
+    let ab_len_sq = abx * abx + aby * aby;
+
+    for py in min_y..max_y {
+        let p_yf = py as f32 + 0.5;
+        for px in min_x..max_x {
+            let p_xf = px as f32 + 0.5;
+            let t = if ab_len_sq > 1e-6 {
+                (((p_xf - ax) * abx + (p_yf - ay) * aby) / ab_len_sq).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let cx = ax + abx * t;
+            let cy = ay + aby * t;
+            let dist = (p_xf - cx).hypot(p_yf - cy);
+            let coverage = (0.5 - (dist - hw)).clamp(0.0, 1.0);
             if coverage > 0.0 {
                 buf.blend_pixel(px, py, color.r, color.g, color.b, coverage * color.a);
             }
@@ -243,6 +326,7 @@ pub fn draw_circle(buf: &mut PixelBuffer, cx: f32, cy: f32, radius: f32, color: 
 }
 
 /// Renders a dynamic pill progress bar (track + filled indicator)
+#[allow(clippy::too_many_arguments)]
 pub fn draw_progress_bar(
     buf: &mut PixelBuffer,
     x: f32,
@@ -286,7 +370,15 @@ pub fn rounded_rect_sdf(p_xf: f32, p_yf: f32, x: f32, y: f32, w: f32, h: f32, ra
 /// - Standard rounded corners on the bottom two corners
 /// - 100% C0 & C1 continuous, zero internal boundaries or line artifacts
 #[inline]
-pub fn top_notch_sdf(p_xf: f32, p_yf: f32, x: f32, w: f32, h: f32, r_bottom: f32, r_top: f32) -> f32 {
+pub fn top_notch_sdf(
+    p_xf: f32,
+    p_yf: f32,
+    x: f32,
+    w: f32,
+    h: f32,
+    r_bottom: f32,
+    r_top: f32,
+) -> f32 {
     let half_w = w * 0.5;
     let cx = x + half_w;
     let px = (p_xf - cx).abs();
@@ -355,8 +447,6 @@ pub fn draw_top_notch(
     }
 }
 
-
-
 /// Unified Pristine Liquid Glass Shader Core
 /// Used for both Liquid Light and Liquid Dark modes:
 /// - Crystal-clear transparent substrate (zero muddy gray, zero blur artifacts)
@@ -370,6 +460,7 @@ pub enum GlassShape {
 }
 
 #[inline(always)]
+#[allow(clippy::too_many_arguments)]
 fn draw_liquid_glass_rim_and_specular(
     buf: &mut PixelBuffer,
     px: usize,
@@ -386,7 +477,7 @@ fn draw_liquid_glass_rim_and_specular(
     t: f32,
 ) {
     let s = buf.scale;
-    let outer_lim = -1.0 * s;
+    let outer_lim = -s;
     let inner_lim = -2.5 * s;
     let inner_mid = -1.75 * s;
     let inner_half = 0.75 * s;
@@ -446,6 +537,7 @@ fn glass_bounds(
 }
 
 /// Core liquid glass shader (fallback when backdrop blur is unavailable)
+#[allow(clippy::too_many_arguments)]
 pub fn draw_liquid_glass_core(
     buf: &mut PixelBuffer,
     x: f32,
@@ -493,7 +585,9 @@ pub fn draw_liquid_glass_core(
             let p_xf = px as f32 + 0.5;
             let dist = match shape {
                 GlassShape::TopNotch => top_notch_sdf(p_xf, p_yf, x, w, h, r_bottom, r_top),
-                GlassShape::FloatingPill { y } => rounded_rect_sdf(p_xf, p_yf, x, y, w, h, r_bottom),
+                GlassShape::FloatingPill { y } => {
+                    rounded_rect_sdf(p_xf, p_yf, x, y, w, h, r_bottom)
+                }
             };
             let coverage = (0.5 - dist).clamp(0.0, 1.0);
             if coverage > 0.0 {
@@ -501,7 +595,8 @@ pub fn draw_liquid_glass_core(
                 buf.blend_pixel(px, py, base_r, base_g, base_b, coverage * base_alpha);
                 // 2. Dual-stroke rim & specular highlight
                 draw_liquid_glass_rim_and_specular(
-                    buf, px, py, p_xf, p_yf, cx, half_w, y_offset, vert_t, dist, coverage, opacity, t,
+                    buf, px, py, p_xf, p_yf, cx, half_w, y_offset, vert_t, dist, coverage, opacity,
+                    t,
                 );
             }
         }
@@ -509,6 +604,7 @@ pub fn draw_liquid_glass_core(
 }
 
 /// Unified Liquid Glass shader with active Lens Diffusion Backdrop (identical math for Notch & Pill)
+#[allow(clippy::too_many_arguments)]
 pub fn draw_liquid_glass_with_backdrop(
     buf: &mut PixelBuffer,
     x: f32,
@@ -553,7 +649,9 @@ pub fn draw_liquid_glass_with_backdrop(
             let p_xf = px as f32 + 0.5;
             let dist = match shape {
                 GlassShape::TopNotch => top_notch_sdf(p_xf, p_yf, x, w, h, r_bottom, r_top),
-                GlassShape::FloatingPill { y } => rounded_rect_sdf(p_xf, p_yf, x, y, w, h, r_bottom),
+                GlassShape::FloatingPill { y } => {
+                    rounded_rect_sdf(p_xf, p_yf, x, y, w, h, r_bottom)
+                }
             };
             let coverage = (0.5 - dist).clamp(0.0, 1.0);
             if coverage > 0.0 {
@@ -565,13 +663,17 @@ pub fn draw_liquid_glass_with_backdrop(
                 let dark_tint = 0.18 - vert_t * 0.08;
                 let tint = (light_tint + (dark_tint - light_tint) * t).clamp(0.0, 1.0);
 
-                let comp_r = ((bg_r as f32 * (1.0 - tint) + base_r * tint).min(255.0)).round() as u8;
-                let comp_g = ((bg_g as f32 * (1.0 - tint) + base_g * tint).min(255.0)).round() as u8;
-                let comp_b = ((bg_b as f32 * (1.0 - tint) + base_b * tint).min(255.0)).round() as u8;
+                let comp_r =
+                    ((bg_r as f32 * (1.0 - tint) + base_r * tint).min(255.0)).round() as u8;
+                let comp_g =
+                    ((bg_g as f32 * (1.0 - tint) + base_g * tint).min(255.0)).round() as u8;
+                let comp_b =
+                    ((bg_b as f32 * (1.0 - tint) + base_b * tint).min(255.0)).round() as u8;
 
                 buf.blend_pixel(px, py, comp_r, comp_g, comp_b, coverage * opacity);
                 draw_liquid_glass_rim_and_specular(
-                    buf, px, py, p_xf, p_yf, cx, half_w, y_offset, vert_t, dist, coverage, opacity, t,
+                    buf, px, py, p_xf, p_yf, cx, half_w, y_offset, vert_t, dist, coverage, opacity,
+                    t,
                 );
             }
         }
@@ -581,6 +683,7 @@ pub fn draw_liquid_glass_with_backdrop(
 /// Translucent Liquid Glass overlay for Native GPU HostBackdropBlur composition:
 /// blends glass tint, outer shadow, dual-stroke refraction rim, and specular highlight
 /// with alpha transparency so DWM composites the live 60-240Hz GPU blur underneath cleanly.
+#[allow(clippy::too_many_arguments)]
 pub fn draw_liquid_glass_gpu_overlay(
     buf: &mut PixelBuffer,
     x: f32,
@@ -617,8 +720,14 @@ pub fn draw_liquid_glass_gpu_overlay(
     let cx = x + half_w;
     let t = theme_progress.clamp(0.0, 1.0);
     let edge_band = 3.5 * s;
-    let flat_top_y = (y_offset + edge_band).ceil().max(min_y as f32).min(max_y as f32) as usize;
-    let flat_bot_y = (y_offset + h - edge_band).floor().max(min_y as f32).min(max_y as f32) as usize;
+    let flat_top_y = (y_offset + edge_band)
+        .ceil()
+        .max(min_y as f32)
+        .min(max_y as f32) as usize;
+    let flat_bot_y = (y_offset + h - edge_band)
+        .floor()
+        .max(min_y as f32)
+        .min(max_y as f32) as usize;
 
     for py in min_y..max_y {
         let p_yf = py as f32 + 0.5;
@@ -636,13 +745,16 @@ pub fn draw_liquid_glass_gpu_overlay(
             let p_xf = px as f32 + 0.5;
             let dist = match shape {
                 GlassShape::TopNotch => top_notch_sdf(p_xf, p_yf, x, w, h, r_bottom, r_top),
-                GlassShape::FloatingPill { y } => rounded_rect_sdf(p_xf, p_yf, x, y, w, h, r_bottom),
+                GlassShape::FloatingPill { y } => {
+                    rounded_rect_sdf(p_xf, p_yf, x, y, w, h, r_bottom)
+                }
             };
             let coverage = (0.5 - dist).clamp(0.0, 1.0);
             if coverage > 0.0 {
                 buf.blend_pixel(px, py, base_r, base_g, base_b, coverage * tint_alpha);
                 draw_liquid_glass_rim_and_specular(
-                    buf, px, py, p_xf, p_yf, cx, half_w, y_offset, vert_t, dist, coverage, opacity, t,
+                    buf, px, py, p_xf, p_yf, cx, half_w, y_offset, vert_t, dist, coverage, opacity,
+                    t,
                 );
             }
         };
@@ -697,9 +809,19 @@ pub fn draw_top_notch_liquid_glass_gpu_overlay(
     opacity: f32,
     theme_progress: f32,
 ) {
-    draw_liquid_glass_gpu_overlay(buf, x, w, h, bottom_radius, opacity, theme_progress, GlassShape::TopNotch);
+    draw_liquid_glass_gpu_overlay(
+        buf,
+        x,
+        w,
+        h,
+        bottom_radius,
+        opacity,
+        theme_progress,
+        GlassShape::TopNotch,
+    );
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn draw_floating_pill_liquid_glass_gpu_overlay(
     buf: &mut PixelBuffer,
     x: f32,
@@ -731,7 +853,16 @@ pub fn draw_top_notch_liquid_glass_core(
     opacity: f32,
     theme_progress: f32,
 ) {
-    draw_liquid_glass_core(buf, x, w, h, bottom_radius, opacity, theme_progress, GlassShape::TopNotch);
+    draw_liquid_glass_core(
+        buf,
+        x,
+        w,
+        h,
+        bottom_radius,
+        opacity,
+        theme_progress,
+        GlassShape::TopNotch,
+    );
 }
 
 /// Style 1: Pristine Dark Liquid Glass (Moon mode 🌙)
@@ -772,6 +903,7 @@ pub fn draw_top_notch_liquid_glass_interpolated(
 }
 
 /// Renders Liquid Glass with active Lens Diffusion Backdrop (Optical blur of desktop behind notch)
+#[allow(clippy::too_many_arguments)]
 pub fn draw_top_notch_liquid_glass_with_backdrop(
     buf: &mut PixelBuffer,
     x: f32,
@@ -782,10 +914,21 @@ pub fn draw_top_notch_liquid_glass_with_backdrop(
     theme_progress: f32,
     backdrop: &super::backdrop::BackdropBlur,
 ) {
-    draw_liquid_glass_with_backdrop(buf, x, w, h, bottom_radius, opacity, theme_progress, backdrop, GlassShape::TopNotch);
+    draw_liquid_glass_with_backdrop(
+        buf,
+        x,
+        w,
+        h,
+        bottom_radius,
+        opacity,
+        theme_progress,
+        backdrop,
+        GlassShape::TopNotch,
+    );
 }
 
 /// Renders Liquid Glass for the Floating Pill with active Lens Diffusion Backdrop
+#[allow(clippy::too_many_arguments)]
 pub fn draw_floating_pill_liquid_glass_with_backdrop(
     buf: &mut PixelBuffer,
     x: f32,
@@ -797,10 +940,21 @@ pub fn draw_floating_pill_liquid_glass_with_backdrop(
     theme_progress: f32,
     backdrop: &super::backdrop::BackdropBlur,
 ) {
-    draw_liquid_glass_with_backdrop(buf, x, w, h, radius, opacity, theme_progress, backdrop, GlassShape::FloatingPill { y });
+    draw_liquid_glass_with_backdrop(
+        buf,
+        x,
+        w,
+        h,
+        radius,
+        opacity,
+        theme_progress,
+        backdrop,
+        GlassShape::FloatingPill { y },
+    );
 }
 
 /// Fallback interpolated Liquid Glass for Floating Pill when backdrop is unavailable
+#[allow(clippy::too_many_arguments)]
 pub fn draw_floating_pill_liquid_glass_interpolated(
     buf: &mut PixelBuffer,
     x: f32,
@@ -811,7 +965,16 @@ pub fn draw_floating_pill_liquid_glass_interpolated(
     opacity: f32,
     theme_progress: f32,
 ) {
-    draw_liquid_glass_core(buf, x, w, h, radius, opacity, theme_progress, GlassShape::FloatingPill { y });
+    draw_liquid_glass_core(
+        buf,
+        x,
+        w,
+        h,
+        radius,
+        opacity,
+        theme_progress,
+        GlassShape::FloatingPill { y },
+    );
 }
 
 /// Backwards compatibility wrapper for dark liquid glass
@@ -827,6 +990,7 @@ pub fn draw_top_notch_liquid_glass(
 }
 
 /// Renders directional soft ambient drop shadow for the top notch
+#[allow(clippy::too_many_arguments)]
 pub fn draw_top_notch_shadow(
     buf: &mut PixelBuffer,
     x: f32,
@@ -855,7 +1019,9 @@ pub fn draw_top_notch_shadow(
     let min_x = (x - r_top - shadow_blur).floor().max(0.0) as usize;
     let max_x = (x + w + r_top + shadow_blur).ceil().min(buf.width as f32) as usize;
     let min_y = 0usize;
-    let max_y = (h + shadow_offset_y + shadow_blur).ceil().min(buf.height as f32) as usize;
+    let max_y = (h + shadow_offset_y + shadow_blur)
+        .ceil()
+        .min(buf.height as f32) as usize;
 
     for py in min_y..max_y {
         let p_yf = py as f32 + 0.5;
@@ -907,7 +1073,7 @@ pub fn draw_top_notch_stroke(
         for px in min_x..max_x {
             let p_xf = px as f32 + 0.5;
             // Skip the top flat edge where notch connects to screen bezel
-            if p_yf <= 1.0 && p_xf > x - r_top + 1.0 && p_xf < x + w + r_top - 1.0 {
+            if p_yf <= 1.0 * s && p_xf > x - r_top + 1.0 * s && p_xf < x + w + r_top - 1.0 * s {
                 continue;
             }
 
@@ -930,6 +1096,7 @@ pub fn draw_top_notch_stroke(
 }
 
 /// Renders a circular ring meter (background ring + colored arc)
+#[allow(clippy::too_many_arguments)]
 pub fn draw_ring_meter(
     buf: &mut PixelBuffer,
     cx: f32,
@@ -972,9 +1139,23 @@ pub fn draw_ring_meter(
                 }
 
                 if angle <= sweep_angle {
-                    buf.blend_pixel(px, py, fg_color.r, fg_color.g, fg_color.b, ring_cov * fg_color.a);
+                    buf.blend_pixel(
+                        px,
+                        py,
+                        fg_color.r,
+                        fg_color.g,
+                        fg_color.b,
+                        ring_cov * fg_color.a,
+                    );
                 } else if bg_color.a > 0.0 {
-                    buf.blend_pixel(px, py, bg_color.r, bg_color.g, bg_color.b, ring_cov * bg_color.a);
+                    buf.blend_pixel(
+                        px,
+                        py,
+                        bg_color.r,
+                        bg_color.g,
+                        bg_color.b,
+                        ring_cov * bg_color.a,
+                    );
                 }
             }
         }

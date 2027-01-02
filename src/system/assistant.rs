@@ -6,12 +6,14 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Instant;
-use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows::Win32::Networking::WinHttp::*;
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
-pub const WM_APP_ASSISTANT_REPLY: u32 = 0x8015;
+use crate::platform::http::{DEFAULT_USER_AGENT, http_post_json};
+pub use crate::platform::json::escape_json_str;
+use crate::platform::json::{extract_array_objects, extract_object_slice, extract_string_field};
+
+pub const WM_APP_ASSISTANT_REPLY: u32 = crate::platform::messages::WM_APP_ASSISTANT_REPLY;
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -224,9 +226,11 @@ impl AssistantState {
     }
 }
 
+type PendingAssistantReply = Option<(String, Option<String>)>;
+
 pub struct AssistantManager {
     state: Arc<Mutex<AssistantState>>,
-    pending_reply: Arc<Mutex<Option<(String, Option<String>)>>>,
+    pending_reply: Arc<Mutex<PendingAssistantReply>>,
 }
 
 impl AssistantManager {
@@ -277,12 +281,7 @@ impl AssistantManager {
                 }
 
                 unsafe {
-                    let _ = PostMessageW(
-                        hwnd,
-                        WM_APP_ASSISTANT_REPLY,
-                        WPARAM(0),
-                        LPARAM(0),
-                    );
+                    let _ = PostMessageW(hwnd, WM_APP_ASSISTANT_REPLY, WPARAM(0), LPARAM(0));
                 }
             })
             .ok();
@@ -317,13 +316,21 @@ pub fn load_groq_api_key() -> Option<String> {
             .and_then(|p| p.parent().map(|d| d.join("groq_key.txt")))
             .unwrap_or_default(),
         std::env::var("APPDATA")
-            .map(|a| std::path::PathBuf::from(a).join("NotDynamicIsland").join("groq_key.txt"))
+            .map(|a| {
+                std::path::PathBuf::from(a)
+                    .join("NotDynamicIsland")
+                    .join("groq_key.txt")
+            })
             .unwrap_or_default(),
         std::env::var("USERPROFILE")
             .map(|u| std::path::PathBuf::from(u).join(".groq").join("api_key"))
             .unwrap_or_default(),
         std::env::var("USERPROFILE")
-            .map(|u| std::path::PathBuf::from(u).join(".gemini").join("groq_api_key.txt"))
+            .map(|u| {
+                std::path::PathBuf::from(u)
+                    .join(".gemini")
+                    .join("groq_api_key.txt")
+            })
             .unwrap_or_default(),
     ];
 
@@ -342,37 +349,15 @@ pub fn load_groq_api_key() -> Option<String> {
     None
 }
 
-/// Helper to escape characters for valid JSON strings
-pub fn escape_json_str(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 16);
-    for c in s.chars() {
-        match c {
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\u{08}' => out.push_str("\\b"),
-            '\u{0C}' => out.push_str("\\f"),
-            c if (c as u32) < 0x20 => {
-                out.push_str(&format!("\\u{:04x}", c as u32));
-            }
-            c => out.push(c),
-        }
-    }
-    out
-}
-
 /// Dispatches query to Groq (if key available) or falls back to Gemini CLI
 fn execute_query(prompt: &str, history: &[ChatMessage]) -> (String, Option<String>) {
     if let Some(groq_key) = load_groq_api_key() {
         match execute_groq_query(&groq_key, history, prompt) {
             Ok(resp) => return (clean_markdown_for_display(&resp), None),
             Err(e) => {
-                // If Groq fails, return friendly error
                 return (
                     String::new(),
-                    Some(format!("⚠️ Groq API: {}. Silakan coba sesaat lagi.", e)),
+                    Some(format!("[!] Groq API: {}. Please try again shortly.", e)),
                 );
             }
         }
@@ -383,7 +368,7 @@ fn execute_query(prompt: &str, history: &[ChatMessage]) -> (String, Option<Strin
     (clean_markdown_for_display(&resp), err)
 }
 
-const GROQ_SYSTEM_PROMPT: &str = "You are the Windows Dynamic Island AI Assistant. Always reply concisely, accurately, and naturally in 1-3 lines matching the language of the user's message (e.g. Indonesian, Japanese, English, etc.) or whichever language the user requests—never refuse to speak another language. Understand multilingual commands, typos, slang, and phrasing (e.g. open/launch/buka/bukain; wa->whatsapp, dc->discord, wrod/word->winword, eksel/excel->excel, spoti->spotify, tele->telegram, calc/kalkulator->calc, krom->chrome, brv->brave, wt->terminal, cmd->cmd, pwsh->powershell, steam, anydesk, vlc, obs, figma, etc.).\\n\\n[IMPORTANT CLARIFICATION]: If the user asks to open something vague, ambiguous, or having multiple Windows alternatives (e.g. 'note'/'catatan' -> Notepad, OneNote, or Sticky Notes; 'browser' -> Chrome, Brave, or Edge; 'terminal' -> Windows Terminal, PowerShell, or CMD; 'office' -> Word, Excel, or PowerPoint):\\nDO NOT launch yet and DO NOT emit an action tag! Ask a friendly brief clarification in the user's language naming 2-3 specific options (e.g. Notepad, OneNote, or Sticky Notes).\\n\\n[ACTION EXECUTION]: Once the request is clear/specific or the user picks an option from clarification, give a brief confirmation in the user's language and append ONE action tag on the very last line:\\n[ACTION:OPEN:app_name] (e.g. [ACTION:OPEN:steam], [ACTION:OPEN:anydesk], [ACTION:OPEN:notepad], [ACTION:OPEN:whatsapp], [ACTION:OPEN:discord], [ACTION:OPEN:winword], [ACTION:OPEN:excel], [ACTION:OPEN:chrome])\\n[ACTION:EXPLORER:folder] (e.g. [ACTION:EXPLORER:downloads], [ACTION:EXPLORER:documents], [ACTION:EXPLORER:desktop], [ACTION:EXPLORER:pictures], [ACTION:EXPLORER:screenshots], [ACTION:EXPLORER:C:\\\\Users\\\\Public\\\\Projects]). If a specific drive/folder path is provided, use [ACTION:EXPLORER:path].\\n[ACTION:PLAY_MUSIC:title artist] (or [ACTION:PLAY_MUSIC:title artist:youtube|ytmusic|spotify], default YouTube Music)\\n[ACTION:MUSIC_PLAYER:edge-app|edge|brave-app|chrome-app|default]\\n[ACTION:BROWSER:browser:profile] (e.g. [ACTION:BROWSER:brave:Default])\\n[ACTION:FILE_NEW:folder:file] (e.g. [ACTION:FILE_NEW:desktop:notes.txt])\\n[ACTION:LOCK]\\n[ACTION:TODO:text]\\n[ACTION:TIMER:minutes]\\n[ACTION:MUTE]\\n[ACTION:SNIP]\\n[ACTION:WEATHER]\\n[ACTION:WEATHER_CITY:city] (use 'auto' to restore auto location)";
+const GROQ_SYSTEM_PROMPT: &str = "You are the Windows Dynamic Island AI Assistant. Always reply concisely, accurately, and naturally in 1-3 lines matching the language of the user's message (e.g. English, Indonesian, Japanese, etc.) or whichever language the user requests; never refuse to speak another language. Understand multilingual commands, typos, slang, and phrasing (e.g. open/launch/buka/bukain; wa->whatsapp, dc->discord, wrod/word->winword, eksel/excel->excel, spoti->spotify, tele->telegram, calc/kalkulator->calc, krom->chrome, brv->brave, wt->terminal, cmd->cmd, pwsh->powershell, vlc, obs, figma, etc.).\\n\\n[IMPORTANT CLARIFICATION]: If the user asks to open something vague, ambiguous, or having multiple Windows alternatives (e.g. 'note'/'catatan' -> Notepad, OneNote, or Sticky Notes; 'browser' -> Chrome, Brave, or Edge; 'terminal' -> Windows Terminal, PowerShell, or CMD; 'office' -> Word, Excel, or PowerPoint):\\nDO NOT launch yet and DO NOT emit an action tag! Ask a friendly brief clarification in the user's language naming 2-3 specific options (e.g. Notepad, OneNote, or Sticky Notes).\\n\\n[ACTION EXECUTION]: Once the request is clear/specific or the user picks an option from clarification, give a brief confirmation in the user's language and append ONE action tag on the very last line:\\n[ACTION:OPEN:app_name] (e.g. [ACTION:OPEN:notepad], [ACTION:OPEN:whatsapp], [ACTION:OPEN:discord], [ACTION:OPEN:winword], [ACTION:OPEN:excel], [ACTION:OPEN:chrome])\\n[ACTION:EXPLORER:folder] (e.g. [ACTION:EXPLORER:downloads], [ACTION:EXPLORER:documents], [ACTION:EXPLORER:desktop], [ACTION:EXPLORER:pictures], [ACTION:EXPLORER:screenshots], [ACTION:EXPLORER:C:\\\\Users\\\\Public\\\\Projects]). If a specific drive/folder path is provided, use [ACTION:EXPLORER:path].\\n[ACTION:PLAY_MUSIC:title artist] (or [ACTION:PLAY_MUSIC:title artist:youtube|ytmusic|spotify], default YouTube Music)\\n[ACTION:MUSIC_PLAYER:edge-app|edge|brave-app|chrome-app|default]\\n[ACTION:BROWSER:browser:profile] (e.g. [ACTION:BROWSER:brave:Default])\\n[ACTION:FILE_NEW:folder:file] (e.g. [ACTION:FILE_NEW:desktop:notes.txt])\\n[ACTION:LOCK]\\n[ACTION:TODO:text]\\n[ACTION:TIMER:minutes]\\n[ACTION:MUTE]\\n[ACTION:SNIP]\\n[ACTION:WEATHER]\\n[ACTION:WEATHER_CITY:city] (use 'auto' to restore auto location)";
 
 fn build_groq_request_body(history: &[ChatMessage], prompt: &str) -> String {
     let mut messages_json = Vec::new();
@@ -403,10 +388,7 @@ fn build_groq_request_body(history: &[ChatMessage], prompt: &str) -> String {
         let role = if msg.is_user { "user" } else { "assistant" };
         let escaped = escape_json_str(&msg.text);
         if !escaped.is_empty() {
-            messages_json.push(format!(
-                r#"{{"role":"{}","content":"{}"}}"#,
-                role, escaped
-            ));
+            messages_json.push(format!(r#"{{"role":"{}","content":"{}"}}"#, role, escaped));
         }
     }
 
@@ -423,185 +405,47 @@ fn build_groq_request_body(history: &[ChatMessage], prompt: &str) -> String {
     )
 }
 
-/// Native WinHttp HTTPS POST to Groq Cloud API (Free Tier LPU) with multi-turn history & disambiguation
-fn execute_groq_query(api_key: &str, history: &[ChatMessage], prompt: &str) -> Result<String, String> {
-    let host = "api.groq.com";
-    let path = "/openai/v1/chat/completions";
-
-    let host_w: Vec<u16> = host.encode_utf16().chain(std::iter::once(0)).collect();
-    let path_w: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
-
+/// Native WinHTTP HTTPS POST to Groq Cloud API with multi-turn history and disambiguation.
+fn execute_groq_query(
+    api_key: &str,
+    history: &[ChatMessage],
+    prompt: &str,
+) -> Result<String, String> {
+    const MAX_GROQ_RESPONSE_BYTES: usize = 512 * 1024;
     let json_body = build_groq_request_body(history, prompt);
-    let body_bytes = json_body.as_bytes();
+    let auth = format!("Bearer {api_key}");
+    let headers = [
+        ("Authorization", auth.as_str()),
+        ("Content-Type", "application/json"),
+    ];
+    let (_status, resp_str) = http_post_json(
+        "https://api.groq.com/openai/v1/chat/completions",
+        DEFAULT_USER_AGENT,
+        &headers,
+        &json_body,
+        MAX_GROQ_RESPONSE_BYTES,
+        (10_000, 15_000, 15_000, 20_000),
+    )?;
 
-    let user_agent = windows::core::w!("Mozilla/5.0 (Windows NT 10.0; Win64; x64) NotDynamicIsland/3.0");
-    let headers_str = format!(
-        "Authorization: Bearer {}\r\nContent-Type: application/json\r\n",
-        api_key
-    );
-    let headers_w: Vec<u16> = headers_str.encode_utf16().collect();
-
-    unsafe {
-        let session = WinHttpOpen(
-            user_agent,
-            WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
-            PCWSTR::null(),
-            PCWSTR::null(),
-            0,
-        );
-        if session.is_null() {
-            return Err("WinHttpOpen failed".to_string());
-        }
-        let _ = WinHttpSetTimeouts(session, 5000, 5000, 10000, 15000);
-
-        let connect = WinHttpConnect(session, PCWSTR(host_w.as_ptr()), 443, 0);
-        if connect.is_null() {
-            let _ = WinHttpCloseHandle(session);
-            return Err("WinHttpConnect failed".to_string());
-        }
-
-        let verb = windows::core::w!("POST");
-        let request = WinHttpOpenRequest(
-            connect,
-            verb,
-            PCWSTR(path_w.as_ptr()),
-            PCWSTR::null(),
-            PCWSTR::null(),
-            std::ptr::null(),
-            WINHTTP_FLAG_SECURE,
-        );
-        if request.is_null() {
-            let _ = WinHttpCloseHandle(connect);
-            let _ = WinHttpCloseHandle(session);
-            return Err("WinHttpOpenRequest failed".to_string());
-        }
-
-        // Set timeouts: 10s connect, 15s send, 15s receive
-        let _ = WinHttpSetTimeouts(request, 10000, 15000, 15000, 20000);
-
-        let add_res = WinHttpAddRequestHeaders(
-            request,
-            &headers_w,
-            WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE,
-        );
-        if add_res.is_err() {
-            let err = windows::Win32::Foundation::GetLastError();
-            let _ = WinHttpCloseHandle(request);
-            let _ = WinHttpCloseHandle(connect);
-            let _ = WinHttpCloseHandle(session);
-            return Err(format!("WinHttpAddRequestHeaders failed: {:?}", err));
-        }
-
-        let send_res = WinHttpSendRequest(
-            request,
-            None,
-            Some(body_bytes.as_ptr() as *const _),
-            body_bytes.len() as u32,
-            body_bytes.len() as u32,
-            0,
-        );
-        if send_res.is_err() {
-            let err = windows::Win32::Foundation::GetLastError();
-            let _ = WinHttpCloseHandle(request);
-            let _ = WinHttpCloseHandle(connect);
-            let _ = WinHttpCloseHandle(session);
-            return Err(format!("WinHttpSendRequest failed with error: {:?}", err));
-        }
-
-        let recv_res = WinHttpReceiveResponse(request, std::ptr::null_mut());
-        if recv_res.is_err() {
-            let _ = WinHttpCloseHandle(request);
-            let _ = WinHttpCloseHandle(connect);
-            let _ = WinHttpCloseHandle(session);
-            return Err("WinHttpReceiveResponse failed".to_string());
-        }
-
-        const MAX_GROQ_RESPONSE_BYTES: usize = 512 * 1024;
-        let mut response_bytes: Vec<u8> = Vec::new();
-        loop {
-            let mut size_to_read = 0u32;
-            if WinHttpQueryDataAvailable(request, &mut size_to_read).is_err() || size_to_read == 0 {
-                break;
-            }
-            if response_bytes.len() >= MAX_GROQ_RESPONSE_BYTES {
-                break;
-            }
-            let capped_read = (size_to_read as usize).min(MAX_GROQ_RESPONSE_BYTES - response_bytes.len());
-            let mut temp_buf = vec![0u8; capped_read];
-            let mut downloaded = 0u32;
-            if WinHttpReadData(
-                request,
-                temp_buf.as_mut_ptr() as *mut _,
-                capped_read as u32,
-                &mut downloaded,
-            )
-            .is_ok()
-                && downloaded > 0
-            {
-                response_bytes.extend_from_slice(&temp_buf[..downloaded as usize]);
-            } else {
-                break;
-            }
-        }
-
-        let _ = WinHttpCloseHandle(request);
-        let _ = WinHttpCloseHandle(connect);
-        let _ = WinHttpCloseHandle(session);
-
-        let resp_str = String::from_utf8_lossy(&response_bytes).to_string();
-
-        if let Some(content) = extract_chat_completion_content(&resp_str) {
-            Ok(content)
-        } else if resp_str.contains("rate_limit_exceeded") {
-            Err("Groq Free Tier rate limit reached. Try again in a few seconds.".to_string())
-        } else {
-            Err(format!("Failed to parse Groq response: {}", resp_str.chars().take(120).collect::<String>()))
-        }
+    if let Some(content) = extract_chat_completion_content(&resp_str) {
+        Ok(content)
+    } else if resp_str.contains("rate_limit_exceeded") {
+        Err("Groq Free Tier rate limit reached. Try again in a few seconds.".to_string())
+    } else {
+        Err(format!(
+            "Failed to parse Groq response: {}",
+            resp_str.chars().take(120).collect::<String>()
+        ))
     }
 }
 
-/// Zero-dependency JSON extraction for OpenAI/Groq chat completion "content": "..."
+/// Structural JSON extraction for OpenAI/Groq chat completion `"content": "..."`.
 pub fn extract_chat_completion_content(json: &str) -> Option<String> {
-    let key = "\"content\":";
-    let idx = json.find(key)?;
-    let after = json[idx + key.len()..].trim_start();
-    if !after.starts_with('"') {
-        return None;
-    }
-    let after_quote = &after[1..];
-    let mut result = String::new();
-    let mut chars = after_quote.chars();
-    while let Some(c) = chars.next() {
-        if c == '\\' {
-            if let Some(escaped) = chars.next() {
-                match escaped {
-                    '"' => result.push('"'),
-                    '\\' => result.push('\\'),
-                    '/' => result.push('/'),
-                    'n' => result.push('\n'),
-                    'r' => result.push('\r'),
-                    't' => result.push('\t'),
-                    'u' => {
-                        let hex: String = chars.by_ref().take(4).collect();
-                        if let Ok(code) = u32::from_str_radix(&hex, 16) {
-                            if let Some(ch) = char::from_u32(code) {
-                                result.push(ch);
-                            }
-                        }
-                    }
-                    other => {
-                        result.push('\\');
-                        result.push(other);
-                    }
-                }
-            }
-        } else if c == '"' {
-            break;
-        } else {
-            result.push(c);
-        }
-    }
-    Some(result.trim().to_string())
+    let choices = extract_array_objects(json, "choices");
+    let first_choice = choices.first()?;
+    let msg = extract_object_slice(first_choice, "message")?;
+    let content = extract_string_field(msg, "content")?;
+    Some(content.trim().to_string())
 }
 
 /// Cleans markdown symbols, reasoning blocks, and unrenderable emoji codepoints so plain text renders crisply in Segoe UI.
@@ -619,7 +463,10 @@ pub fn clean_markdown_for_display(text: &str) -> String {
     }
 
     // Remove bold/underline markers and inline code backticks
-    let stripped = stripped.replace("**", "").replace("__", "").replace('`', "");
+    let stripped = stripped
+        .replace("**", "")
+        .replace("__", "")
+        .replace('`', "");
 
     let mut cleaned_lines = Vec::new();
     for line in stripped.lines() {
@@ -629,12 +476,12 @@ pub fn clean_markdown_for_display(text: &str) -> String {
             continue;
         }
 
-        let no_header = if trimmed.starts_with("### ") {
-            &trimmed[4..]
-        } else if trimmed.starts_with("## ") {
-            &trimmed[3..]
-        } else if trimmed.starts_with("# ") {
-            &trimmed[2..]
+        let no_header = if let Some(rest) = trimmed.strip_prefix("### ") {
+            rest
+        } else if let Some(rest) = trimmed.strip_prefix("## ") {
+            rest
+        } else if let Some(rest) = trimmed.strip_prefix("# ") {
+            rest
         } else if trimmed.starts_with("- ") || trimmed.starts_with("* ") {
             // Convert markdown list markers to native Segoe UI bullet
             let rest = &trimmed[2..];
@@ -662,7 +509,8 @@ fn sanitize_display_chars(s: &str) -> String {
                 out.push_str("[!]");
                 skip_following_space = false;
             }
-            '\u{23F1}' | '\u{2705}' | '\u{274C}' | '\u{FE0E}' | '\u{FE0F}' | '\u{200B}' | '\u{200D}' => {
+            '\u{23F1}' | '\u{2705}' | '\u{274C}' | '\u{FE0E}' | '\u{FE0F}' | '\u{200B}'
+            | '\u{200D}' => {
                 skip_following_space = out.is_empty() || out.ends_with(' ');
             }
             c if (c as u32) >= 0x1F000 => {
@@ -695,7 +543,7 @@ fn execute_gemini_query(history: &[ChatMessage], prompt: &str) -> (String, Optio
 
     let concise_prompt = if history_context.is_empty() {
         format!(
-            "Answer the following directly and concisely in 1-3 sentences matching the user's language (English, Indonesian, Japanese, etc.) or whichever language the user requests. Understand multilingual commands/slang (e.g. open/buka/launch; steam, anydesk, wa, dc, wrod). If ambiguous (e.g. 'note', 'browser', 'terminal'), do not execute yet—ask briefly in the user's language between 2-3 options. If specific or after user picks an option, append ONE action tag on the last line: [ACTION:OPEN:app], [ACTION:EXPLORER:folder], [ACTION:PLAY_MUSIC:song artist], [ACTION:MUSIC_PLAYER:mode], [ACTION:BROWSER:browser:profile], [ACTION:FILE_NEW:folder:file], [ACTION:LOCK], [ACTION:TODO:text], [ACTION:TIMER:minutes]: {}",
+            "Answer the following directly and concisely in 1-3 sentences matching the user's language (English, Indonesian, Japanese, etc.) or whichever language the user requests. Understand multilingual commands/slang (e.g. open/buka/launch; wa, dc, wrod). If ambiguous (e.g. 'note', 'browser', 'terminal'), do not execute yet; ask briefly in the user's language between 2-3 options. If specific or after user picks an option, append ONE action tag on the last line: [ACTION:OPEN:app], [ACTION:EXPLORER:folder], [ACTION:PLAY_MUSIC:song artist], [ACTION:MUSIC_PLAYER:mode], [ACTION:BROWSER:browser:profile], [ACTION:FILE_NEW:folder:file], [ACTION:LOCK], [ACTION:TODO:text], [ACTION:TIMER:minutes]: {}",
             prompt
         )
     } else {
@@ -707,6 +555,8 @@ fn execute_gemini_query(history: &[ChatMessage], prompt: &str) -> (String, Optio
 
     let (tx, rx) = std::sync::mpsc::channel();
     let prompt_owned = concise_prompt;
+    let pid_slot = Arc::new(Mutex::new(None::<u32>));
+    let pid_slot_bg = Arc::clone(&pid_slot);
 
     thread::spawn(move || {
         use std::io::Write;
@@ -729,7 +579,16 @@ fn execute_gemini_query(history: &[ChatMessage], prompt: &str) -> (String, Optio
         } else {
             // Pass strictly static args via cmd /C and deliver untrusted prompt over stdin to avoid BatBadBut cmd injection
             let mut c = Command::new("cmd");
-            c.args(["/C", "gemini.cmd", "--allowed-mcp-server-names", "none", "-p", "", "-o", "json"]);
+            c.args([
+                "/C",
+                "gemini.cmd",
+                "--allowed-mcp-server-names",
+                "none",
+                "-p",
+                "",
+                "-o",
+                "json",
+            ]);
             c
         };
 
@@ -741,6 +600,9 @@ fn execute_gemini_query(history: &[ChatMessage], prompt: &str) -> (String, Optio
 
         let res = match cmd.spawn() {
             Ok(mut child) => {
+                if let Ok(mut slot) = pid_slot_bg.lock() {
+                    *slot = Some(child.id());
+                }
                 if let Some(mut stdin) = child.stdin.take() {
                     let _ = stdin.write_all(prompt_owned.as_bytes());
                 }
@@ -773,7 +635,10 @@ fn execute_gemini_query(history: &[ChatMessage], prompt: &str) -> (String, Optio
             } else if combined.contains("503") || combined.contains("UNAVAILABLE") {
                 (
                     String::new(),
-                    Some("⚠️ Gemini servers are currently busy (503). Please try again shortly.".to_string()),
+                    Some(
+                        "⚠️ Gemini servers are currently busy (503). Please try again shortly."
+                            .to_string(),
+                    ),
                 )
             } else {
                 let cleaned: String = stdout_str
@@ -796,70 +661,43 @@ fn execute_gemini_query(history: &[ChatMessage], prompt: &str) -> (String, Optio
                 } else if !stderr_str.trim().is_empty() {
                     (String::new(), Some(stderr_str.trim().to_string()))
                 } else {
-                    (String::new(), Some("No response received from Gemini CLI.".to_string()))
+                    (
+                        String::new(),
+                        Some("No response received from Gemini CLI.".to_string()),
+                    )
                 }
             }
         }
-        Ok(Err(e)) => {
-            (
-                String::new(),
-                Some(format!(
-                    "Failed to run Gemini CLI (gemini.cmd): {}. Ensure Gemini CLI is installed.",
-                    e
-                )),
-            )
-        }
+        Ok(Err(e)) => (
+            String::new(),
+            Some(format!(
+                "Failed to run Gemini CLI (gemini.cmd): {}. Ensure Gemini CLI is installed.",
+                e
+            )),
+        ),
         Err(_) => {
+            if let Some(pid) = pid_slot.lock().ok().and_then(|mut s| s.take()) {
+                let taskkill = crate::platform::paths::system_root_dir()
+                    .join("System32")
+                    .join("taskkill.exe");
+                let _ = Command::new(taskkill)
+                    .args(["/PID", &pid.to_string(), "/T", "/F"])
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn();
+            }
             (
                 String::new(),
-                Some("⚠️ Request timed out (18s). API daily quota may be experiencing rate-limit throttling.".to_string()),
+                Some("[!] Request timed out (18s). API daily quota may be experiencing rate-limit throttling.".to_string()),
             )
         }
     }
 }
 
-/// Zero-dependency JSON string extraction for the "response" key (Gemini CLI)
+/// Structural JSON string extraction for the `"response"` key (Gemini CLI).
 pub fn extract_assistant_response(json: &str) -> Option<String> {
-    let key = "\"response\":";
-    let idx = json.find(key)?;
-    let after = json[idx + key.len()..].trim_start();
-    if !after.starts_with('"') {
-        return None;
-    }
-    let after_quote = &after[1..];
-    let mut result = String::new();
-    let mut chars = after_quote.chars();
-    while let Some(c) = chars.next() {
-        if c == '\\' {
-            if let Some(escaped) = chars.next() {
-                match escaped {
-                    '"' => result.push('"'),
-                    '\\' => result.push('\\'),
-                    '/' => result.push('/'),
-                    'n' => result.push('\n'),
-                    'r' => result.push('\r'),
-                    't' => result.push('\t'),
-                    'u' => {
-                        let hex: String = chars.by_ref().take(4).collect();
-                        if let Ok(code) = u32::from_str_radix(&hex, 16) {
-                            if let Some(ch) = char::from_u32(code) {
-                                result.push(ch);
-                            }
-                        }
-                    }
-                    other => {
-                        result.push('\\');
-                        result.push(other);
-                    }
-                }
-            }
-        } else if c == '"' {
-            break;
-        } else {
-            result.push(c);
-        }
-    }
-    Some(result)
+    Some(extract_string_field(json, "response")?.trim().to_string())
 }
 
 #[cfg(test)]
@@ -902,7 +740,10 @@ mod tests {
     fn test_clean_markdown_for_display() {
         let raw = "Buka **Settings** > **System** > **Display**.\n### Langkah 1\nPilih opsi.";
         let cleaned = clean_markdown_for_display(raw);
-        assert_eq!(cleaned, "Buka Settings > System > Display.\nLangkah 1\nPilih opsi.");
+        assert_eq!(
+            cleaned,
+            "Buka Settings > System > Display.\nLangkah 1\nPilih opsi."
+        );
     }
 
     #[test]
@@ -920,8 +761,10 @@ mod tests {
 
     #[test]
     fn test_assistant_state_scrolling() {
-        let mut state = AssistantState::default();
-        state.max_scroll = 5;
+        let mut state = AssistantState {
+            max_scroll: 5,
+            ..Default::default()
+        };
         assert_eq!(state.scroll_offset, 0);
         state.scroll_down();
         assert_eq!(state.scroll_offset, 1);
@@ -947,6 +790,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "Requires live Groq API key and network access"]
     fn test_live_groq_winhttp_query() {
         if let Some(key) = load_groq_api_key() {
             let res = execute_groq_query(&key, &[], "halo");
@@ -956,6 +800,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "Requires live Groq API key and network access"]
     fn test_groq_disambiguation_multi_turn() {
         if let Some(key) = load_groq_api_key() {
             // Turn 1: Ambiguous request
@@ -966,7 +811,10 @@ mod tests {
             // Must ask clarification and NOT eagerly execute a blind action tag
             let lower1 = turn1_resp.to_lowercase();
             assert!(
-                lower1.contains("notepad") || lower1.contains("onenote") || lower1.contains("sticky") || lower1.contains("catatan"),
+                lower1.contains("notepad")
+                    || lower1.contains("onenote")
+                    || lower1.contains("sticky")
+                    || lower1.contains("catatan"),
                 "Expected clarification question mentioning options, got: {}",
                 turn1_resp
             );
@@ -989,7 +837,8 @@ mod tests {
             let turn2_resp = turn2.unwrap();
             println!("Turn 2 selection response: {}", turn2_resp);
             assert!(
-                turn2_resp.contains("[ACTION:OPEN:") || turn2_resp.to_lowercase().contains("notepad"),
+                turn2_resp.contains("[ACTION:OPEN:")
+                    || turn2_resp.to_lowercase().contains("notepad"),
                 "Expected action tag or confirmation for notepad, got: {}",
                 turn2_resp
             );

@@ -6,13 +6,13 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, Ordering};
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    EnumDisplayMonitors, EnumDisplaySettingsW, GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow,
-    DEVMODEW, ENUM_CURRENT_SETTINGS, HDC, HMONITOR, MONITORINFOEXW, MONITOR_DEFAULTTONEAREST,
+    DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplayMonitors, EnumDisplaySettingsW, GetMonitorInfoW,
+    HDC, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFOEXW, MonitorFromPoint, MonitorFromWindow,
 };
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, PostMessageW};
 
-pub const WM_APP_DISPLAY_CURSOR_MOVED: u32 = 0x8016;
+pub const WM_APP_DISPLAY_CURSOR_MOVED: u32 = crate::platform::messages::WM_APP_DISPLAY_CURSOR_MOVED;
 
 static TARGET_HWND: AtomicIsize = AtomicIsize::new(0);
 static MONITOR_THREAD_RUNNING: AtomicBool = AtomicBool::new(false);
@@ -120,7 +120,9 @@ pub fn get_monitor_for_point(pt: POINT) -> MonitorInfo {
         if !hmon.is_invalid() {
             let mut mi = MONITORINFOEXW::default();
             mi.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
-            if GetMonitorInfoW(hmon, &mut mi.monitorInfo as *mut _ as *mut _).as_bool() {
+            // SAFETY: `mi.monitorInfo.cbSize` is set to `size_of::<MONITORINFOEXW>()` so passing
+            // the full `MONITORINFOEXW` pointer matches the writable buffer provenance.
+            if GetMonitorInfoW(hmon, &mut mi as *mut MONITORINFOEXW as *mut _).as_bool() {
                 let dpi = get_dpi_for_monitor(hmon);
                 return MonitorInfo {
                     hmonitor: hmon.0 as isize,
@@ -196,17 +198,36 @@ pub fn get_scale_for_point(pt: POINT, pref: UiScalePref) -> f32 {
     effective_scale_for_monitor(&mon, pref)
 }
 
+/// Normalizes truncated Windows integer refresh rates (e.g. 59.94Hz reported as 59,
+/// 119.88Hz as 119, 143.98Hz as 143, 179.8Hz as 179, 239.76Hz as 239) so frame pacing
+/// never runs slightly slower than VSync and beat-stutters.
+pub fn normalize_display_hz(raw_hz: u32) -> u32 {
+    let normalized = match raw_hz {
+        0 => 60,
+        59 => 60,
+        119 => 120,
+        143 => 144,
+        164 => 165,
+        179 => 180,
+        239 => 240,
+        299 => 300,
+        359 => 360,
+        other => other,
+    };
+    normalized.clamp(60, 360)
+}
+
 /// Queries the primary display refresh rate in Hz (e.g. 60, 120, 144, 180, 240). Defaults to 60 if unavailable.
 pub fn get_primary_refresh_rate() -> u32 {
     unsafe {
-        let mut dm = DEVMODEW::default();
-        dm.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
-        if EnumDisplaySettingsW(
-            None,
-            ENUM_CURRENT_SETTINGS,
-            &mut dm,
-        ).as_bool() && dm.dmDisplayFrequency >= 30 {
-            return dm.dmDisplayFrequency;
+        let mut dm = DEVMODEW {
+            dmSize: std::mem::size_of::<DEVMODEW>() as u16,
+            ..Default::default()
+        };
+        if EnumDisplaySettingsW(None, ENUM_CURRENT_SETTINGS, &mut dm).as_bool()
+            && dm.dmDisplayFrequency >= 30
+        {
+            return normalize_display_hz(dm.dmDisplayFrequency);
         }
         60
     }
@@ -221,13 +242,15 @@ pub fn get_monitor_refresh_rate_for_window(hwnd: HWND) -> u32 {
             let mut mi = MONITORINFOEXW::default();
             mi.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
             if GetMonitorInfoW(hmon, &mut mi as *mut _ as *mut _).as_bool() {
-                let mut dm = DEVMODEW::default();
-                dm.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
+                let mut dm = DEVMODEW {
+                    dmSize: std::mem::size_of::<DEVMODEW>() as u16,
+                    ..Default::default()
+                };
                 let dev_name = windows::core::PCWSTR(mi.szDevice.as_ptr());
                 if EnumDisplaySettingsW(dev_name, ENUM_CURRENT_SETTINGS, &mut dm).as_bool()
                     && dm.dmDisplayFrequency >= 30
                 {
-                    return dm.dmDisplayFrequency;
+                    return normalize_display_hz(dm.dmDisplayFrequency);
                 }
             }
         }
@@ -286,12 +309,7 @@ impl DisplayManager {
         let file_path = if exe_file.exists() {
             exe_file
         } else {
-            let app_data = std::env::var("APPDATA")
-                .map(PathBuf::from)
-                .unwrap_or_else(|_| exe_dir.clone());
-            let island_dir = app_data.join("NotDynamicIsland");
-            let _ = fs::create_dir_all(&island_dir);
-            island_dir.join("display.json")
+            crate::platform::paths::app_data_dir().join("display.json")
         };
 
         let mut dm = Self {
@@ -313,8 +331,18 @@ impl DisplayManager {
                 hmonitor: 0,
                 index: 1,
                 is_primary: true,
-                rect: RECT { left: 0, top: 0, right: 1920, bottom: 1080 },
-                work_rect: RECT { left: 0, top: 0, right: 1920, bottom: 1040 },
+                rect: RECT {
+                    left: 0,
+                    top: 0,
+                    right: 1920,
+                    bottom: 1080,
+                },
+                work_rect: RECT {
+                    left: 0,
+                    top: 0,
+                    right: 1920,
+                    bottom: 1040,
+                },
                 dpi: 96,
                 name: "Display 1 (Primary)".to_string(),
             });
@@ -449,18 +477,18 @@ pub fn update_display_hook(hwnd: HWND, enable_follow: bool) {
                         let right = CURRENT_MON_RIGHT.load(Ordering::Relaxed);
                         let bottom = CURRENT_MON_BOTTOM.load(Ordering::Relaxed);
 
-                        if px < left || px >= right || py < top || py >= bottom {
-                            if !TRANSITION_PENDING.swap(true, Ordering::SeqCst) {
-                                let target = TARGET_HWND.load(Ordering::Relaxed);
-                                if target != 0 {
-                                    unsafe {
-                                        let _ = PostMessageW(
-                                            HWND(target as *mut _),
-                                            WM_APP_DISPLAY_CURSOR_MOVED,
-                                            WPARAM(0),
-                                            LPARAM(0),
-                                        );
-                                    }
+                        if (px < left || px >= right || py < top || py >= bottom)
+                            && !TRANSITION_PENDING.swap(true, Ordering::SeqCst)
+                        {
+                            let target = TARGET_HWND.load(Ordering::Relaxed);
+                            if target != 0 {
+                                unsafe {
+                                    let _ = PostMessageW(
+                                        HWND(target as *mut _),
+                                        WM_APP_DISPLAY_CURSOR_MOVED,
+                                        WPARAM(0),
+                                        LPARAM(0),
+                                    );
                                 }
                             }
                         }
@@ -470,9 +498,7 @@ pub fn update_display_hook(hwnd: HWND, enable_follow: bool) {
         }
     } else {
         CURSOR_FOLLOW_ENABLED.store(false, Ordering::SeqCst);
-        if hwnd == HWND::default() {
-            MONITOR_THREAD_RUNNING.store(false, Ordering::SeqCst);
-        }
+        MONITOR_THREAD_RUNNING.store(false, Ordering::SeqCst);
     }
 }
 
@@ -489,7 +515,9 @@ fn enumerate_monitors() -> Vec<MonitorInfo> {
         let mut mi = MONITORINFOEXW::default();
         mi.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
 
-        if unsafe { GetMonitorInfoW(hmonitor, &mut mi.monitorInfo as *mut _ as *mut _).as_bool() } {
+        // SAFETY: `mi.monitorInfo.cbSize` is `size_of::<MONITORINFOEXW>()`, so pass the full struct pointer.
+        if unsafe { GetMonitorInfoW(hmonitor, &mut mi as *mut MONITORINFOEXW as *mut _).as_bool() }
+        {
             let is_primary = (mi.monitorInfo.dwFlags & 1) != 0;
             let r = mi.monitorInfo.rcMonitor;
             let work_rect = mi.monitorInfo.rcWork;
@@ -564,8 +592,18 @@ mod tests {
                     hmonitor: 100,
                     index: 1,
                     is_primary: true,
-                    rect: RECT { left: 0, top: 0, right: 1920, bottom: 1080 },
-                    work_rect: RECT { left: 0, top: 0, right: 1920, bottom: 1040 },
+                    rect: RECT {
+                        left: 0,
+                        top: 0,
+                        right: 1920,
+                        bottom: 1080,
+                    },
+                    work_rect: RECT {
+                        left: 0,
+                        top: 0,
+                        right: 1920,
+                        bottom: 1040,
+                    },
                     dpi: 96,
                     name: "Display 1 (Primary - 1920×1080)".to_string(),
                 },
@@ -573,8 +611,18 @@ mod tests {
                     hmonitor: 200,
                     index: 2,
                     is_primary: false,
-                    rect: RECT { left: 1920, top: 0, right: 3840, bottom: 1080 },
-                    work_rect: RECT { left: 1920, top: 0, right: 3840, bottom: 1040 },
+                    rect: RECT {
+                        left: 1920,
+                        top: 0,
+                        right: 3840,
+                        bottom: 1080,
+                    },
+                    work_rect: RECT {
+                        left: 1920,
+                        top: 0,
+                        right: 3840,
+                        bottom: 1040,
+                    },
                     dpi: 96,
                     name: "Display 2 (1920×1080)".to_string(),
                 },
@@ -618,8 +666,18 @@ mod tests {
                     hmonitor: 100,
                     index: 1,
                     is_primary: true,
-                    rect: RECT { left: 0, top: 0, right: 1536, bottom: 960 },
-                    work_rect: RECT { left: 0, top: 0, right: 1536, bottom: 912 },
+                    rect: RECT {
+                        left: 0,
+                        top: 0,
+                        right: 1536,
+                        bottom: 960,
+                    },
+                    work_rect: RECT {
+                        left: 0,
+                        top: 0,
+                        right: 1536,
+                        bottom: 912,
+                    },
                     dpi: 120,
                     name: "Display 1 (Primary - 1536×960)".to_string(),
                 },
@@ -627,8 +685,18 @@ mod tests {
                     hmonitor: 200,
                     index: 2,
                     is_primary: false,
-                    rect: RECT { left: -1920, top: 113, right: 0, bottom: 1193 },
-                    work_rect: RECT { left: -1920, top: 113, right: 0, bottom: 1145 },
+                    rect: RECT {
+                        left: -1920,
+                        top: 113,
+                        right: 0,
+                        bottom: 1193,
+                    },
+                    work_rect: RECT {
+                        left: -1920,
+                        top: 113,
+                        right: 0,
+                        bottom: 1145,
+                    },
                     dpi: 96,
                     name: "Display 2 (1920×1080)".to_string(),
                 },
@@ -673,22 +741,77 @@ mod tests {
             hmonitor: 1,
             index: 1,
             is_primary: true,
-            rect: RECT { left: 0, top: 0, right: w, bottom: h },
-            work_rect: RECT { left: 0, top: 0, right: w, bottom: h - 40 },
+            rect: RECT {
+                left: 0,
+                top: 0,
+                right: w,
+                bottom: h,
+            },
+            work_rect: RECT {
+                left: 0,
+                top: 0,
+                right: w,
+                bottom: h - 40,
+            },
             dpi,
             name: String::new(),
         };
 
-        assert!((effective_scale_for_monitor(&mk(1920, 1080, 96), UiScalePref::Auto) - 1.0).abs() < 0.01);
-        assert!((effective_scale_for_monitor(&mk(1920, 1080, 120), UiScalePref::Auto) - 1.25).abs() < 0.01);
-        assert!((effective_scale_for_monitor(&mk(2560, 1440, 96), UiScalePref::Auto) - 1.20).abs() < 0.01);
-        assert!((effective_scale_for_monitor(&mk(2560, 1440, 120), UiScalePref::Auto) - 1.25).abs() < 0.01);
-        assert!((effective_scale_for_monitor(&mk(2560, 1440, 144), UiScalePref::Auto) - 1.50).abs() < 0.01);
-        assert!((effective_scale_for_monitor(&mk(3840, 2160, 192), UiScalePref::Auto) - 2.00).abs() < 0.01);
-        assert!((effective_scale_for_monitor(&mk(3840, 2160, 96), UiScalePref::Auto) - 1.50).abs() < 0.01);
-        assert!((effective_scale_for_monitor(&mk(2560, 1440, 144), UiScalePref::Fixed(100)) - 1.00).abs() < 0.01);
-        assert!((effective_scale_for_monitor(&mk(1920, 1080, 96), UiScalePref::Fixed(150)) - 1.50).abs() < 0.01);
+        assert!(
+            (effective_scale_for_monitor(&mk(1920, 1080, 96), UiScalePref::Auto) - 1.0).abs()
+                < 0.01
+        );
+        assert!(
+            (effective_scale_for_monitor(&mk(1920, 1080, 120), UiScalePref::Auto) - 1.25).abs()
+                < 0.01
+        );
+        assert!(
+            (effective_scale_for_monitor(&mk(2560, 1440, 96), UiScalePref::Auto) - 1.20).abs()
+                < 0.01
+        );
+        assert!(
+            (effective_scale_for_monitor(&mk(2560, 1440, 120), UiScalePref::Auto) - 1.25).abs()
+                < 0.01
+        );
+        assert!(
+            (effective_scale_for_monitor(&mk(2560, 1440, 144), UiScalePref::Auto) - 1.50).abs()
+                < 0.01
+        );
+        assert!(
+            (effective_scale_for_monitor(&mk(3840, 2160, 192), UiScalePref::Auto) - 2.00).abs()
+                < 0.01
+        );
+        assert!(
+            (effective_scale_for_monitor(&mk(3840, 2160, 96), UiScalePref::Auto) - 1.50).abs()
+                < 0.01
+        );
+        assert!(
+            (effective_scale_for_monitor(&mk(2560, 1440, 144), UiScalePref::Fixed(100)) - 1.00)
+                .abs()
+                < 0.01
+        );
+        assert!(
+            (effective_scale_for_monitor(&mk(1920, 1080, 96), UiScalePref::Fixed(150)) - 1.50)
+                .abs()
+                < 0.01
+        );
         assert_eq!(UiScalePref::parse(Some("auto")), UiScalePref::Auto);
         assert_eq!(UiScalePref::parse(Some("125%")), UiScalePref::Fixed(125));
+    }
+
+    #[test]
+    fn test_normalize_display_hz() {
+        assert_eq!(normalize_display_hz(0), 60);
+        assert_eq!(normalize_display_hz(30), 60);
+        assert_eq!(normalize_display_hz(59), 60);
+        assert_eq!(normalize_display_hz(60), 60);
+        assert_eq!(normalize_display_hz(119), 120);
+        assert_eq!(normalize_display_hz(143), 144);
+        assert_eq!(normalize_display_hz(164), 165);
+        assert_eq!(normalize_display_hz(179), 180);
+        assert_eq!(normalize_display_hz(239), 240);
+        assert_eq!(normalize_display_hz(299), 300);
+        assert_eq!(normalize_display_hz(359), 360);
+        assert_eq!(normalize_display_hz(480), 360);
     }
 }

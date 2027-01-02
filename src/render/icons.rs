@@ -4,7 +4,7 @@
 //! Renders sharp icons without relying on external image files.
 
 use super::buffer::PixelBuffer;
-use super::primitives::{draw_circle, draw_rounded_rect, draw_rounded_rect_stroke, Color};
+use super::primitives::{Color, draw_circle, draw_rounded_rect, draw_rounded_rect_stroke};
 
 /// Renders a Play triangle
 pub fn draw_play_icon(buf: &mut PixelBuffer, x: f32, y: f32, size: f32, color: Color) {
@@ -127,7 +127,7 @@ pub fn draw_speaker_icon(
         for px in min_x..max_x {
             let p_xf = px as f32 + 0.5;
             let progress = (p_xf - cone_start_x) / cone_w;
-            if progress >= 0.0 && progress <= 1.0 {
+            if (0.0..=1.0).contains(&progress) {
                 let top_y = box_y_s + (y_s - box_y_s) * progress;
                 let bot_y = (box_y_s + box_h_s) + ((y_s + size_s) - (box_y_s + box_h_s)) * progress;
                 if p_yf >= top_y && p_yf <= bot_y {
@@ -166,6 +166,7 @@ pub fn draw_speaker_icon(
 }
 
 /// Renders Battery Icon
+#[allow(clippy::too_many_arguments)]
 pub fn draw_battery_icon(
     buf: &mut PixelBuffer,
     x: f32,
@@ -182,7 +183,15 @@ pub fn draw_battery_icon(
     // Terminal bump
     let bump_h = h * 0.4;
     let bump_y = y + (h - bump_h) * 0.5;
-    draw_rounded_rect(buf, x + w - 3.0, bump_y, 3.0, bump_h, 1.0, Color::rgba(160, 160, 180, 0.7));
+    draw_rounded_rect(
+        buf,
+        x + w - 3.0,
+        bump_y,
+        3.0,
+        bump_h,
+        1.0,
+        Color::rgba(160, 160, 180, 0.7),
+    );
 
     // Inner fill
     let pad = 2.0;
@@ -196,23 +205,31 @@ pub fn draw_battery_icon(
         Color::rgba(255, 255, 255, 0.9)
     };
 
-    draw_rounded_rect(buf, x + pad, y + pad, fill_w, h - pad * 2.0, r - 1.0, fill_color);
+    draw_rounded_rect(
+        buf,
+        x + pad,
+        y + pad,
+        fill_w,
+        h - pad * 2.0,
+        r - 1.0,
+        fill_color,
+    );
 
     if is_charging {
         // Draw small lightning bolt in center
-        draw_lightning_icon(buf, x + (w - 3.0) * 0.5 - 4.0, y + h * 0.5 - 6.0, 8.0, 12.0, Color::BLACK);
+        draw_lightning_icon(
+            buf,
+            x + (w - 3.0) * 0.5 - 4.0,
+            y + h * 0.5 - 6.0,
+            8.0,
+            12.0,
+            Color::BLACK,
+        );
     }
 }
 
 /// Renders a sharp Lightning Bolt
-pub fn draw_lightning_icon(
-    buf: &mut PixelBuffer,
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
-    color: Color,
-) {
+pub fn draw_lightning_icon(buf: &mut PixelBuffer, x: f32, y: f32, w: f32, h: f32, color: Color) {
     let pts = [
         (x + w * 0.6, y),
         (x + w * 0.1, y + h * 0.52),
@@ -289,7 +306,15 @@ pub fn draw_file_icon(buf: &mut PixelBuffer, x: f32, y: f32, size: f32, color: C
     // Body
     draw_rounded_rect(buf, x, y, w, h, r, color);
     // Inner fold contrast
-    draw_rounded_rect(buf, x + w - corner, y, corner, corner, 1.0, Color::rgba(0, 0, 0, 0.3));
+    draw_rounded_rect(
+        buf,
+        x + w - corner,
+        y,
+        corner,
+        corner,
+        1.0,
+        Color::rgba(0, 0, 0, 0.3),
+    );
 }
 
 /// Renders the Mascot Robot Eyes from resting.png
@@ -329,8 +354,20 @@ pub fn draw_mascot_eyes(
 
     // Glowing cyan ambient aura
     let glow_color = Color::rgba(56, 189, 248, 0.22 * opacity);
-    draw_circle(buf, left_x + eye_w * 0.5, eye_y + eye_h * 0.5, 8.0, glow_color);
-    draw_circle(buf, right_x + eye_w * 0.5, eye_y + eye_h * 0.5, 8.0, glow_color);
+    draw_circle(
+        buf,
+        left_x + eye_w * 0.5,
+        eye_y + eye_h * 0.5,
+        8.0,
+        glow_color,
+    );
+    draw_circle(
+        buf,
+        right_x + eye_w * 0.5,
+        eye_y + eye_h * 0.5,
+        8.0,
+        glow_color,
+    );
 
     // Crisp white robot eyes
     let eye_color = Color::rgba(255, 255, 255, 0.98 * opacity);
@@ -339,6 +376,7 @@ pub fn draw_mascot_eyes(
 }
 
 /// Renders the Circular Battery Ring with support for Energy Saver & Charging states and backdrop luminance adaptation
+#[allow(clippy::too_many_arguments)]
 pub fn draw_battery_circle_ring_adaptive(
     buf: &mut PixelBuffer,
     cx: f32,
@@ -371,7 +409,9 @@ pub fn draw_battery_circle_ring_adaptive(
         Color::rgba(34, 197, 94, 0.95 * opacity)
     };
 
-    super::primitives::draw_ring_meter(buf, cx, cy, radius, thickness, progress, bg_color, fg_color);
+    super::primitives::draw_ring_meter(
+        buf, cx, cy, radius, thickness, progress, bg_color, fg_color,
+    );
 
     if is_charging {
         let bolt_color = if is_bright {
@@ -383,6 +423,7 @@ pub fn draw_battery_circle_ring_adaptive(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn draw_battery_circle_ring(
     buf: &mut PixelBuffer,
     cx: f32,
@@ -393,10 +434,21 @@ pub fn draw_battery_circle_ring(
     is_energy_saver: bool,
     opacity: f32,
 ) {
-    draw_battery_circle_ring_adaptive(buf, cx, cy, radius, percent, is_charging, is_energy_saver, opacity, false);
+    draw_battery_circle_ring_adaptive(
+        buf,
+        cx,
+        cy,
+        radius,
+        percent,
+        is_charging,
+        is_energy_saver,
+        opacity,
+        false,
+    );
 }
 
 /// Renders an adaptive Circular Download Progress Ring with a downward arrow inside.
+#[allow(clippy::too_many_arguments)]
 pub fn draw_download_circle_ring_adaptive(
     buf: &mut PixelBuffer,
     cx: f32,
@@ -409,7 +461,9 @@ pub fn draw_download_circle_ring_adaptive(
 ) {
     let thickness = 2.5;
     let clamp_prog = progress.clamp(0.04, 1.0);
-    super::primitives::draw_ring_meter(buf, cx, cy, radius, thickness, clamp_prog, ring_bg, ring_fg);
+    super::primitives::draw_ring_meter(
+        buf, cx, cy, radius, thickness, clamp_prog, ring_bg, ring_fg,
+    );
 
     // Downward download arrow inside the ring
     draw_download_arrow(buf, cx, cy, radius * 0.72, arrow_color);
@@ -429,7 +483,16 @@ pub fn draw_download_circle_ring(
     // Vibrant electric sky blue
     let fg_color = Color::rgba(56, 189, 248, 0.98 * opacity);
     let arrow_color = Color::rgba(255, 255, 255, 0.95 * opacity);
-    draw_download_circle_ring_adaptive(buf, cx, cy, radius, progress, bg_color, fg_color, arrow_color);
+    draw_download_circle_ring_adaptive(
+        buf,
+        cx,
+        cy,
+        radius,
+        progress,
+        bg_color,
+        fg_color,
+        arrow_color,
+    );
 }
 
 /// Renders a crisp anti-aliased checkmark icon centered at `(cx, cy)`.
@@ -508,9 +571,25 @@ pub fn draw_bell_icon(buf: &mut PixelBuffer, cx: f32, cy: f32, size: f32, color:
     let bot_y = cy + size * 0.25;
     // Bell body
     draw_circle(buf, cx, top_y + 3.0, 3.0, color);
-    draw_rounded_rect(buf, cx - size * 0.35, cy - 2.0, size * 0.7, size * 0.45, 3.0, color);
+    draw_rounded_rect(
+        buf,
+        cx - size * 0.35,
+        cy - 2.0,
+        size * 0.7,
+        size * 0.45,
+        3.0,
+        color,
+    );
     // Bell lip
-    draw_rounded_rect(buf, cx - size * 0.48, bot_y - 2.0, size * 0.96, 3.0, 1.5, color);
+    draw_rounded_rect(
+        buf,
+        cx - size * 0.48,
+        bot_y - 2.0,
+        size * 0.96,
+        3.0,
+        1.5,
+        color,
+    );
     // Clapper
     draw_circle(buf, cx, bot_y + 2.5, 2.0, color);
 }
@@ -534,6 +613,7 @@ pub fn draw_lightning_bolt(buf: &mut PixelBuffer, cx: f32, cy: f32, size: f32, c
 }
 
 /// Renders the Monochrome Sound Wave from closed.png
+#[allow(clippy::too_many_arguments)]
 pub fn draw_monochrome_sound_wave_ex(
     buf: &mut PixelBuffer,
     x: f32,
@@ -570,6 +650,7 @@ pub fn draw_monochrome_sound_wave_ex(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn draw_monochrome_sound_wave(
     buf: &mut PixelBuffer,
     x: f32,
@@ -584,6 +665,7 @@ pub fn draw_monochrome_sound_wave(
 }
 
 /// Renders Navigation Arrow Circle Button (< or >) from music.png & shelf.png
+#[allow(clippy::too_many_arguments)]
 pub fn draw_nav_arrow_button_ex(
     buf: &mut PixelBuffer,
     cx: f32,
@@ -639,8 +721,8 @@ pub fn draw_nav_arrow_button(
     draw_nav_arrow_button_ex(buf, cx, cy, radius, is_right, is_hovered, opacity, false);
 }
 
-
 /// Renders Lyrics Speech Bubble Button 💬 from music.png & lyrics.png
+#[allow(clippy::too_many_arguments)]
 pub fn draw_lyrics_button_ex(
     buf: &mut PixelBuffer,
     cx: f32,
@@ -723,6 +805,7 @@ pub fn draw_lyrics_button(
 }
 
 /// Renders Romaji toggle button ("RO" badge) right beside lyrics button
+#[allow(clippy::too_many_arguments)]
 pub fn draw_romaji_button_ex(
     buf: &mut PixelBuffer,
     text_renderer: &super::text::TextRenderer,
@@ -797,6 +880,7 @@ pub fn draw_romaji_button_ex(
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn draw_romaji_button(
     buf: &mut PixelBuffer,
     text_renderer: &super::text::TextRenderer,
@@ -807,10 +891,21 @@ pub fn draw_romaji_button(
     is_hovered: bool,
     opacity: f32,
 ) {
-    draw_romaji_button_ex(buf, text_renderer, cx, cy, size, is_active, is_hovered, opacity, false);
+    draw_romaji_button_ex(
+        buf,
+        text_renderer,
+        cx,
+        cy,
+        size,
+        is_active,
+        is_hovered,
+        opacity,
+        false,
+    );
 }
 
 /// Renders To-Do Checkbox (Green Checkmark or Gray Circle) from to-do.png
+#[allow(clippy::too_many_arguments)]
 pub fn draw_todo_checkbox_ex(
     buf: &mut PixelBuffer,
     cx: f32,
@@ -830,16 +925,28 @@ pub fn draw_todo_checkbox_ex(
         };
         draw_circle(buf, cx, cy, radius, color);
 
-        // Crisp white checkmark glyph
+        // Crisp white checkmark glyph scaled proportionally to radius
         let check_color = Color::rgba(255, 255, 255, 0.98 * opacity);
-        for i in 0..5 {
-            let t = i as f32 / 4.0;
-            draw_circle(buf, cx - 3.5 + t * 2.0, cy + t * 2.0, 0.8, check_color);
-        }
-        for i in 0..7 {
-            let t = i as f32 / 6.0;
-            draw_circle(buf, cx - 1.5 + t * 4.5, cy + 2.0 - t * 5.0, 0.8, check_color);
-        }
+        let k = (radius / 7.0).max(0.45);
+        let hw = (0.8 * k).max(0.55);
+        crate::render::primitives::draw_aa_segment(
+            buf,
+            cx - 3.0 * k,
+            cy + 0.1 * k,
+            cx - 1.0 * k,
+            cy + 2.2 * k,
+            hw,
+            check_color,
+        );
+        crate::render::primitives::draw_aa_segment(
+            buf,
+            cx - 1.0 * k,
+            cy + 2.2 * k,
+            cx + 3.0 * k,
+            cy - 2.4 * k,
+            hw,
+            check_color,
+        );
     } else {
         // Inactive circle with border
         let bg = if is_light {
@@ -861,8 +968,7 @@ pub fn draw_todo_checkbox_ex(
         } else {
             Color::rgba(255, 255, 255, 0.40 * opacity)
         };
-        draw_circle(buf, cx, cy, radius - 1.5, bg);
-        // Draw thin border ring with full bounding coverage (no clipping on bottom or right!)
+        // Draw thin border ring with full bounding coverage (no clipping on bottom or right)
         let s = buf.scale;
         let cx_s = cx * s;
         let cy_s = cy * s;
@@ -876,7 +982,14 @@ pub fn draw_todo_checkbox_ex(
             for px in min_x..=max_x {
                 let d = ((px as f32 + 0.5 - cx_s).hypot(py as f32 + 0.5 - cy_s) - rad_s).abs();
                 if d < s {
-                    buf.blend_pixel(px, py, border.r, border.g, border.b, ((s - d) / s) * border.a);
+                    buf.blend_pixel(
+                        px,
+                        py,
+                        border.r,
+                        border.g,
+                        border.b,
+                        ((s - d) / s) * border.a,
+                    );
                 }
             }
         }
@@ -912,7 +1025,8 @@ pub fn draw_headphones_badge(buf: &mut PixelBuffer, cx: f32, cy: f32, radius: f3
     let max_y = (cy_s + rad_s + s).ceil().min(buf.height as f32 - 1.0) as usize;
     for py in min_y..=max_y {
         for px in min_x..=max_x {
-            let d = ((px as f32 + 0.5 - cx_s).hypot(py as f32 + 0.5 - cy_s) - (rad_s - 1.5 * s)).abs();
+            let d =
+                ((px as f32 + 0.5 - cx_s).hypot(py as f32 + 0.5 - cy_s) - (rad_s - 1.5 * s)).abs();
             if d < s {
                 buf.blend_pixel(px, py, ring.r, ring.g, ring.b, ((s - d) / s) * ring.a);
             }
@@ -934,6 +1048,7 @@ pub fn draw_headphones_badge(buf: &mut PixelBuffer, cx: f32, cy: f32, radius: f3
 }
 
 /// Renders Seek Backward Button (↺ 5) for scrubbing -5 seconds
+#[allow(clippy::too_many_arguments)]
 pub fn draw_seek_backward_button_ex(
     buf: &mut PixelBuffer,
     text_renderer: &super::text::TextRenderer,
@@ -956,7 +1071,12 @@ pub fn draw_seek_backward_button_ex(
     let color = if is_light {
         Color::rgba(15, 23, 42, if is_hovered { 0.98 } else { 0.88 } * opacity)
     } else {
-        Color::rgba(255, 255, 255, if is_hovered { 0.98 } else { 0.88 } * opacity)
+        Color::rgba(
+            255,
+            255,
+            255,
+            if is_hovered { 0.98 } else { 0.88 } * opacity,
+        )
     };
     let r = size * 0.36;
 
@@ -980,15 +1100,7 @@ pub fn draw_seek_backward_button_ex(
     }
 
     // Digit "5" centered in the arc
-    text_renderer.draw_text(
-        buf,
-        "5",
-        cx - 2.5,
-        cy + 3.0,
-        8.5,
-        color,
-        true,
-    );
+    text_renderer.draw_text(buf, "5", cx - 2.5, cy + 3.0, 8.5, color, true);
 }
 
 pub fn draw_seek_backward_button(
@@ -1004,6 +1116,7 @@ pub fn draw_seek_backward_button(
 }
 
 /// Renders Seek Forward Button (↻ 5) for scrubbing +5 seconds
+#[allow(clippy::too_many_arguments)]
 pub fn draw_seek_forward_button_ex(
     buf: &mut PixelBuffer,
     text_renderer: &super::text::TextRenderer,
@@ -1026,7 +1139,12 @@ pub fn draw_seek_forward_button_ex(
     let color = if is_light {
         Color::rgba(15, 23, 42, if is_hovered { 0.98 } else { 0.88 } * opacity)
     } else {
-        Color::rgba(255, 255, 255, if is_hovered { 0.98 } else { 0.88 } * opacity)
+        Color::rgba(
+            255,
+            255,
+            255,
+            if is_hovered { 0.98 } else { 0.88 } * opacity,
+        )
     };
     let r = size * 0.36;
 
@@ -1050,15 +1168,7 @@ pub fn draw_seek_forward_button_ex(
     }
 
     // Digit "5" centered in the arc
-    text_renderer.draw_text(
-        buf,
-        "5",
-        cx - 2.5,
-        cy + 3.0,
-        8.5,
-        color,
-        true,
-    );
+    text_renderer.draw_text(buf, "5", cx - 2.5, cy + 3.0, 8.5, color, true);
 }
 
 pub fn draw_seek_forward_button(
@@ -1081,20 +1191,49 @@ pub fn draw_camera_icon(buf: &mut PixelBuffer, cx: f32, cy: f32, size: f32, colo
     // Camera body
     draw_rounded_rect(buf, cx - w * 0.5, cy - h * 0.4, w, h, r, color);
     // Top flash bump
-    draw_rounded_rect(buf, cx - w * 0.25, cy - h * 0.4 - 2.0, w * 0.25, 2.5, 1.0, color);
+    draw_rounded_rect(
+        buf,
+        cx - w * 0.25,
+        cy - h * 0.4 - 2.0,
+        w * 0.25,
+        2.5,
+        1.0,
+        color,
+    );
     // Center lens circle cutout (dark center, border color)
-    draw_circle(buf, cx, cy + h * 0.1, size * 0.24, Color::rgba(0, 0, 0, 0.7 * color.a));
+    draw_circle(
+        buf,
+        cx,
+        cy + h * 0.1,
+        size * 0.24,
+        Color::rgba(0, 0, 0, 0.7 * color.a),
+    );
     draw_circle(buf, cx, cy + h * 0.1, size * 0.12, color);
 }
 
 /// Renders Microphone Icon with optional mute slash (Apple Style)
-pub fn draw_microphone_icon(buf: &mut PixelBuffer, cx: f32, cy: f32, size: f32, muted: bool, color: Color) {
+pub fn draw_microphone_icon(
+    buf: &mut PixelBuffer,
+    cx: f32,
+    cy: f32,
+    size: f32,
+    muted: bool,
+    color: Color,
+) {
     let capsule_w = size * 0.42;
     let capsule_h = size * 0.72;
     let r = capsule_w * 0.5;
     // Center mic capsule
-    draw_rounded_rect(buf, cx - r, cy - size * 0.48, capsule_w, capsule_h, r, color);
-    
+    draw_rounded_rect(
+        buf,
+        cx - r,
+        cy - size * 0.48,
+        capsule_w,
+        capsule_h,
+        r,
+        color,
+    );
+
     // U-stand arc around the capsule
     let u_r = size * 0.38;
     for i in 0..12 {
@@ -1105,8 +1244,24 @@ pub fn draw_microphone_icon(buf: &mut PixelBuffer, cx: f32, cy: f32, size: f32, 
         draw_circle(buf, px, py, 0.7, color);
     }
     // Vertical stem & base stand
-    draw_rounded_rect(buf, cx - 0.75, cy + u_r - size * 0.05, 1.5, size * 0.28, 0.7, color);
-    draw_rounded_rect(buf, cx - size * 0.3, cy + u_r + size * 0.20, size * 0.6, 1.5, 0.7, color);
+    draw_rounded_rect(
+        buf,
+        cx - 0.75,
+        cy + u_r - size * 0.05,
+        1.5,
+        size * 0.28,
+        0.7,
+        color,
+    );
+    draw_rounded_rect(
+        buf,
+        cx - size * 0.3,
+        cy + u_r + size * 0.20,
+        size * 0.6,
+        1.5,
+        0.7,
+        color,
+    );
 
     // Red diagonal slash if muted
     if muted {
@@ -1177,8 +1332,24 @@ pub fn draw_snip_icon(buf: &mut PixelBuffer, cx: f32, cy: f32, size: f32, color:
     draw_rounded_rect(buf, cx - r, cy - r, r * 1.2, 1.5, 0.7, color);
     draw_rounded_rect(buf, cx - r, cy - r, 1.5, r * 1.2, 0.7, color);
     // Bottom-right corner
-    draw_rounded_rect(buf, cx + r - r * 1.2, cy + r - 1.5, r * 1.2, 1.5, 0.7, color);
-    draw_rounded_rect(buf, cx + r - 1.5, cy + r - r * 1.2, 1.5, r * 1.2, 0.7, color);
+    draw_rounded_rect(
+        buf,
+        cx + r - r * 1.2,
+        cy + r - 1.5,
+        r * 1.2,
+        1.5,
+        0.7,
+        color,
+    );
+    draw_rounded_rect(
+        buf,
+        cx + r - 1.5,
+        cy + r - r * 1.2,
+        1.5,
+        r * 1.2,
+        0.7,
+        color,
+    );
     // Center crosshair
     draw_circle(buf, cx, cy, 1.0, color);
 }
@@ -1188,7 +1359,8 @@ pub fn draw_refresh_icon(buf: &mut PixelBuffer, cx: f32, cy: f32, r: f32, color:
     let steps = 18;
     // 270-degree arc from -PI/2 to PI
     for i in 0..steps {
-        let angle = -std::f32::consts::FRAC_PI_2 + (i as f32 / steps as f32) * (std::f32::consts::PI * 1.55);
+        let angle = -std::f32::consts::FRAC_PI_2
+            + (i as f32 / steps as f32) * (std::f32::consts::PI * 1.55);
         let px = cx + angle.cos() * r;
         let py = cy + angle.sin() * r;
         draw_circle(buf, px, py, 0.75, color);
@@ -1237,6 +1409,7 @@ pub fn draw_moon_icon(buf: &mut PixelBuffer, cx: f32, cy: f32, r: f32, color: Co
 }
 
 /// Renders Apple-style Sun/Moon theme toggle pill with kinetic sliding thumb animation
+#[allow(clippy::too_many_arguments)]
 pub fn draw_theme_toggle_animated(
     buf: &mut PixelBuffer,
     x: f32,
@@ -1290,6 +1463,7 @@ pub fn draw_theme_toggle_animated(
     draw_moon_icon(buf, moon_cx, cy, 4.0, moon_color);
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn draw_theme_toggle(
     buf: &mut PixelBuffer,
     x: f32,
@@ -1339,7 +1513,13 @@ pub fn draw_location_pin(buf: &mut PixelBuffer, cx: f32, cy: f32, size: f32, col
         draw_circle(buf, cx, py, w, color);
     }
     // Inner cutout dot (hollow center)
-    draw_circle(buf, cx, pin_top_cy, r * 0.38, Color::rgba(0, 0, 0, color.a * 0.7));
+    draw_circle(
+        buf,
+        cx,
+        pin_top_cy,
+        r * 0.38,
+        Color::rgba(0, 0, 0, color.a * 0.7),
+    );
 }
 
 /// Renders a delicate Apple-style Cloud icon (1.6:1 wide aspect ratio)
@@ -1348,7 +1528,15 @@ pub fn draw_cloud_icon(buf: &mut PixelBuffer, cx: f32, cy: f32, size: f32, color
     let base_h = size * 0.32;
     let base_y = cy + size * 0.10;
     // Flat/rounded horizontal base
-    draw_rounded_rect(buf, cx - base_w * 0.5, base_y, base_w, base_h, base_h * 0.5, color);
+    draw_rounded_rect(
+        buf,
+        cx - base_w * 0.5,
+        base_y,
+        base_w,
+        base_h,
+        base_h * 0.5,
+        color,
+    );
 
     // Left puff
     draw_circle(buf, cx - size * 0.30, cy + size * 0.06, size * 0.25, color);
@@ -1393,13 +1581,36 @@ pub fn draw_thunder_icon(buf: &mut PixelBuffer, cx: f32, cy: f32, size: f32, col
 pub fn draw_fog_icon(buf: &mut PixelBuffer, cx: f32, cy: f32, size: f32, color: Color) {
     let line_w = size * 0.8;
     let line_h = 1.4;
-    draw_rounded_rect(buf, cx - line_w * 0.5, cy - size * 0.22, line_w, line_h, 0.7, color);
+    draw_rounded_rect(
+        buf,
+        cx - line_w * 0.5,
+        cy - size * 0.22,
+        line_w,
+        line_h,
+        0.7,
+        color,
+    );
     draw_rounded_rect(buf, cx - line_w * 0.4, cy, line_w * 0.8, line_h, 0.7, color);
-    draw_rounded_rect(buf, cx - line_w * 0.3, cy + size * 0.22, line_w * 0.6, line_h, 0.7, color);
+    draw_rounded_rect(
+        buf,
+        cx - line_w * 0.3,
+        cy + size * 0.22,
+        line_w * 0.6,
+        line_h,
+        0.7,
+        color,
+    );
 }
 
 /// Renders a Partly Cloudy icon (Sun/Moon peeking behind wide cloud)
-pub fn draw_partly_cloudy_icon(buf: &mut PixelBuffer, cx: f32, cy: f32, size: f32, is_day: bool, color: Color) {
+pub fn draw_partly_cloudy_icon(
+    buf: &mut PixelBuffer,
+    cx: f32,
+    cy: f32,
+    size: f32,
+    is_day: bool,
+    color: Color,
+) {
     // Sun or Moon in background (positioned at top-left)
     if is_day {
         draw_sun_icon(buf, cx - size * 0.22, cy - size * 0.20, size * 0.34, color);

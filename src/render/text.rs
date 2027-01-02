@@ -1,6 +1,6 @@
-//! Ultra-fast Fontdue Text Rasterizer with On-Demand Windows GDI Glyph Fallback
+//! Fast Fontdue text rasterizer with on-demand Windows GDI glyph fallback.
 //! Keeps Segoe UI Regular + Bold (~1.8 MB) resident in memory while rasterizing
-//! CJK / Korean / Symbol fallback glyphs lazily via GDI GetGlyphOutlineW (~48 KB LRU cache).
+//! CJK / Korean / Symbol fallback glyphs lazily via GDI `GetGlyphOutlineW` into bounded caches.
 
 use std::collections::HashMap;
 use std::fs;
@@ -8,10 +8,10 @@ use std::sync::{Arc, Mutex};
 
 use fontdue::{Font, FontSettings};
 use windows::Win32::Graphics::Gdi::{
-    CreateCompatibleDC, CreateFontIndirectW, DeleteDC, DeleteObject, GetGlyphIndicesW,
-    GetGlyphOutlineW, SelectObject, ANTIALIASED_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
-    FIXED, FW_BOLD, FW_NORMAL, GGO_GRAY8_BITMAP, GLYPHMETRICS, HDC, HFONT, HGDIOBJ, LOGFONTW,
-    MAT2, OUT_TT_PRECIS,
+    ANTIALIASED_QUALITY, CLIP_DEFAULT_PRECIS, CreateCompatibleDC, CreateFontIndirectW,
+    DEFAULT_CHARSET, DeleteDC, DeleteObject, FIXED, FW_BOLD, FW_NORMAL, GGO_GRAY8_BITMAP,
+    GLYPHMETRICS, GetGlyphIndicesW, GetGlyphOutlineW, HDC, HFONT, HGDIOBJ, LOGFONTW, MAT2,
+    OUT_TT_PRECIS, SelectObject,
 };
 
 use super::buffer::PixelBuffer;
@@ -50,6 +50,8 @@ struct GdiFontBackend {
     glyphs: HashMap<(char, u16, bool), Arc<CachedGdiGlyph>>,
 }
 
+// SAFETY: `GdiFontBackend` is always held inside a `Mutex`, so its memory DC and cached HFONTs
+// are only accessed by one thread at a time.
 unsafe impl Send for GdiFontBackend {}
 
 impl Drop for GdiFontBackend {
@@ -104,7 +106,13 @@ impl GdiFontBackend {
         Some(hdc)
     }
 
-    fn get_or_create_font(&mut self, hdc: HDC, face_idx: u8, height_px: i32, is_bold: bool) -> Option<HFONT> {
+    fn get_or_create_font(
+        &mut self,
+        hdc: HDC,
+        face_idx: u8,
+        height_px: i32,
+        is_bold: bool,
+    ) -> Option<HFONT> {
         let key = (face_idx, height_px, is_bold);
         if let Some(&hfont) = self.fonts.get(&key) {
             return Some(hfont);
@@ -125,14 +133,21 @@ impl GdiFontBackend {
 
         let mut lf = LOGFONTW {
             lfHeight: -height_px.max(1),
-            lfWeight: if is_bold { FW_BOLD.0 as i32 } else { FW_NORMAL.0 as i32 },
+            lfWeight: if is_bold {
+                FW_BOLD.0 as i32
+            } else {
+                FW_NORMAL.0 as i32
+            },
             lfCharSet: DEFAULT_CHARSET,
             lfOutPrecision: OUT_TT_PRECIS,
             lfClipPrecision: CLIP_DEFAULT_PRECIS,
             lfQuality: ANTIALIASED_QUALITY,
             ..Default::default()
         };
-        let face_name = GDI_FACE_NAMES.get(face_idx as usize).copied().unwrap_or("Microsoft YaHei");
+        let face_name = GDI_FACE_NAMES
+            .get(face_idx as usize)
+            .copied()
+            .unwrap_or("Microsoft YaHei");
         for (i, unit) in face_name.encode_utf16().take(31).enumerate() {
             lf.lfFaceName[i] = unit;
         }
@@ -147,7 +162,8 @@ impl GdiFontBackend {
 
     fn font_has_char(hdc: HDC, ch: char) -> bool {
         if ch as u32 > 0xFFFF {
-            return true;
+            // `GetGlyphIndicesW` takes 16-bit UTF-16 BMP code units only.
+            return false;
         }
         let code = [ch as u16, 0];
         let mut idx = [0u16; 1];
@@ -314,38 +330,6 @@ impl TextRenderer {
         primary.filter(|font| font.lookup_glyph_index(ch) != 0)
     }
 
-    fn get_or_rasterize_primary(
-        &self,
-        font: &Font,
-        ch: char,
-        phys_size: f32,
-        is_bold: bool,
-    ) -> Arc<CachedFontGlyph> {
-        let size_q4 = (phys_size * 4.0).round().clamp(4.0, 2000.0) as u16;
-        let key = (ch, size_q4, is_bold);
-        if let Ok(cache) = self.font_cache.lock() {
-            if let Some(entry) = cache.get(&key) {
-                return Arc::clone(entry);
-            }
-        }
-        let (metrics, bitmap) = font.rasterize(ch, phys_size);
-        let glyph = Arc::new(CachedFontGlyph {
-            xmin: metrics.xmin,
-            ymin: metrics.ymin,
-            width: metrics.width,
-            height: metrics.height,
-            advance_width: metrics.advance_width,
-            bitmap,
-        });
-        if let Ok(mut cache) = self.font_cache.lock() {
-            if cache.len() >= MAX_FONT_GLYPHS {
-                cache.clear();
-            }
-            cache.insert(key, Arc::clone(&glyph));
-        }
-        glyph
-    }
-
     #[inline]
     fn measure_char_advance(&self, ch: char, size: f32, is_bold: bool) -> f32 {
         if Self::is_invisible_format_char(ch) {
@@ -384,8 +368,8 @@ impl TextRenderer {
         (total_width, max_height)
     }
 
-    /// Renders text at (x, y) baseline with anti-aliasing and on-demand GDI CJK/symbol fallback
-    pub fn draw_text(
+    #[allow(clippy::too_many_arguments)]
+    fn draw_text_inner(
         &self,
         buf: &mut PixelBuffer,
         text: &str,
@@ -394,11 +378,17 @@ impl TextRenderer {
         size: f32,
         color: Color,
         is_bold: bool,
+        clip: Option<(f32, f32)>,
     ) -> f32 {
         let s = buf.scale;
         let phys_size = size * s;
         let phys_baseline = baseline_y * s;
+        let phys_clip = clip.map(|(min_x, max_x)| (min_x * s, max_x * s));
         let mut current_x = start_x * s;
+        let size_q4 = (phys_size * 4.0).round().clamp(4.0, 2000.0) as u16;
+
+        let mut font_cache = self.font_cache.lock().ok();
+        let mut gdi_fallback: Option<std::sync::MutexGuard<'_, GdiFontBackend>> = None;
 
         for ch in text.chars() {
             if Self::is_invisible_format_char(ch) {
@@ -406,29 +396,74 @@ impl TextRenderer {
             }
             let primary_store: Option<Arc<CachedFontGlyph>>;
             let gdi_store: Option<Arc<CachedGdiGlyph>>;
-            let (char_x, char_y, gw, gh, advance, bitmap_slice): (f32, f32, usize, usize, f32, &[u8]);
+            let (char_x, char_y, gw, gh, advance, bitmap_slice): (
+                f32,
+                f32,
+                usize,
+                usize,
+                f32,
+                &[u8],
+            );
 
             if let Some(font) = self.find_primary_font_for_char(ch, is_bold) {
-                let g = self.get_or_rasterize_primary(font, ch, phys_size, is_bold);
+                let key = (ch, size_q4, is_bold);
+                let g = if let Some(cached) = font_cache.as_ref().and_then(|c| c.get(&key)) {
+                    Arc::clone(cached)
+                } else {
+                    let (metrics, bitmap) = font.rasterize(ch, phys_size);
+                    let glyph = Arc::new(CachedFontGlyph {
+                        xmin: metrics.xmin,
+                        ymin: metrics.ymin,
+                        width: metrics.width,
+                        height: metrics.height,
+                        advance_width: metrics.advance_width,
+                        bitmap,
+                    });
+                    if let Some(cache) = font_cache.as_mut() {
+                        if cache.len() >= MAX_FONT_GLYPHS {
+                            cache.clear();
+                        }
+                        cache.insert(key, Arc::clone(&glyph));
+                    }
+                    glyph
+                };
                 char_x = current_x + g.xmin as f32;
                 char_y = phys_baseline - g.ymin as f32 - g.height as f32;
                 gw = g.width;
                 gh = g.height;
                 advance = g.advance_width;
                 primary_store = Some(g);
-                bitmap_slice = primary_store.as_ref().map(|x| x.bitmap.as_slice()).unwrap_or(&[]);
-            } else if let Ok(mut gdi) = self.gdi_fallback.lock() {
-                let g = gdi.get_or_rasterize(ch, phys_size, is_bold);
-                char_x = current_x + g.origin_x as f32;
-                char_y = phys_baseline - g.origin_y as f32;
-                gw = g.width;
-                gh = g.height;
-                advance = g.advance_x;
-                gdi_store = Some(g);
-                bitmap_slice = gdi_store.as_ref().map(|x| x.bitmap.as_slice()).unwrap_or(&[]);
+                bitmap_slice = primary_store
+                    .as_ref()
+                    .map(|x| x.bitmap.as_slice())
+                    .unwrap_or(&[]);
             } else {
-                current_x += phys_size * 0.55;
-                continue;
+                if gdi_fallback.is_none() {
+                    gdi_fallback = self.gdi_fallback.lock().ok();
+                }
+                if let Some(gdi) = gdi_fallback.as_mut() {
+                    let g = gdi.get_or_rasterize(ch, phys_size, is_bold);
+                    char_x = current_x + g.origin_x as f32;
+                    char_y = phys_baseline - g.origin_y as f32;
+                    gw = g.width;
+                    gh = g.height;
+                    advance = g.advance_x;
+                    gdi_store = Some(g);
+                    bitmap_slice = gdi_store
+                        .as_ref()
+                        .map(|x| x.bitmap.as_slice())
+                        .unwrap_or(&[]);
+                } else {
+                    current_x += phys_size * 0.55;
+                    continue;
+                }
+            }
+
+            if let Some((phys_min_x, phys_max_x)) = phys_clip {
+                if char_x > phys_max_x || char_x + (gw as f32) < phys_min_x {
+                    current_x += advance;
+                    continue;
+                }
             }
 
             for r in 0..gh {
@@ -438,7 +473,15 @@ impl TextRenderer {
                 }
 
                 for c in 0..gw {
-                    let px = (char_x + c as f32).round() as i32;
+                    let px = if let Some((phys_min_x, phys_max_x)) = phys_clip {
+                        let px_f = char_x + c as f32;
+                        if px_f < phys_min_x || px_f > phys_max_x {
+                            continue;
+                        }
+                        px_f.round() as i32
+                    } else {
+                        (char_x + c as f32).round() as i32
+                    };
                     if px < 0 || px >= buf.width as i32 {
                         continue;
                     }
@@ -463,7 +506,23 @@ impl TextRenderer {
         current_x / s
     }
 
+    /// Renders text at (x, y) baseline with anti-aliasing and on-demand GDI CJK/symbol fallback
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_text(
+        &self,
+        buf: &mut PixelBuffer,
+        text: &str,
+        start_x: f32,
+        baseline_y: f32,
+        size: f32,
+        color: Color,
+        is_bold: bool,
+    ) -> f32 {
+        self.draw_text_inner(buf, text, start_x, baseline_y, size, color, is_bold, None)
+    }
+
     /// Renders truncated text with ellipsis ("...") if exceeding max_width
+    #[allow(clippy::too_many_arguments)]
     pub fn draw_text_truncated(
         &self,
         buf: &mut PixelBuffer,
@@ -483,23 +542,31 @@ impl TextRenderer {
         let (ellipsis_w, _) = self.measure_text("...", size, is_bold);
         let target_w = (max_width - ellipsis_w).max(0.0);
 
-        let mut truncated = String::with_capacity(text.len().min(64) + 3);
+        let mut cut_byte = 0usize;
         let mut cur_w = 0.0;
-
-        for ch in text.chars() {
+        for (byte_idx, ch) in text.char_indices() {
             let cw = self.measure_char_advance(ch, size, is_bold);
             if cur_w + cw > target_w {
                 break;
             }
-            truncated.push(ch);
             cur_w += cw;
+            cut_byte = byte_idx + ch.len_utf8();
         }
-        truncated.push_str("...");
 
-        self.draw_text(buf, &truncated, start_x, baseline_y, size, color, is_bold)
+        let after_prefix = self.draw_text(
+            buf,
+            &text[..cut_byte],
+            start_x,
+            baseline_y,
+            size,
+            color,
+            is_bold,
+        );
+        self.draw_text(buf, "...", after_prefix, baseline_y, size, color, is_bold)
     }
 
     /// Renders text with sub-pixel horizontal clipping bounds [min_clip_x, max_clip_x]
+    #[allow(clippy::too_many_arguments)]
     pub fn draw_text_clipped(
         &self,
         buf: &mut PixelBuffer,
@@ -512,83 +579,16 @@ impl TextRenderer {
         min_clip_x: f32,
         max_clip_x: f32,
     ) -> f32 {
-        let s = buf.scale;
-        let phys_size = size * s;
-        let phys_baseline = baseline_y * s;
-        let phys_min_x = min_clip_x * s;
-        let phys_max_x = max_clip_x * s;
-        let mut current_x = start_x * s;
-
-        for ch in text.chars() {
-            if Self::is_invisible_format_char(ch) {
-                continue;
-            }
-            let primary_store: Option<Arc<CachedFontGlyph>>;
-            let gdi_store: Option<Arc<CachedGdiGlyph>>;
-            let (char_x, char_y, gw, gh, advance, bitmap_slice): (f32, f32, usize, usize, f32, &[u8]);
-
-            if let Some(font) = self.find_primary_font_for_char(ch, is_bold) {
-                let g = self.get_or_rasterize_primary(font, ch, phys_size, is_bold);
-                char_x = current_x + g.xmin as f32;
-                char_y = phys_baseline - g.ymin as f32 - g.height as f32;
-                gw = g.width;
-                gh = g.height;
-                advance = g.advance_width;
-                primary_store = Some(g);
-                bitmap_slice = primary_store.as_ref().map(|x| x.bitmap.as_slice()).unwrap_or(&[]);
-            } else if let Ok(mut gdi) = self.gdi_fallback.lock() {
-                let g = gdi.get_or_rasterize(ch, phys_size, is_bold);
-                char_x = current_x + g.origin_x as f32;
-                char_y = phys_baseline - g.origin_y as f32;
-                gw = g.width;
-                gh = g.height;
-                advance = g.advance_x;
-                gdi_store = Some(g);
-                bitmap_slice = gdi_store.as_ref().map(|x| x.bitmap.as_slice()).unwrap_or(&[]);
-            } else {
-                current_x += phys_size * 0.55;
-                continue;
-            }
-
-            if char_x > phys_max_x || char_x + (gw as f32) < phys_min_x {
-                current_x += advance;
-                continue;
-            }
-
-            for r in 0..gh {
-                let py = (char_y + r as f32).round() as i32;
-                if py < 0 || py >= buf.height as i32 {
-                    continue;
-                }
-
-                for c in 0..gw {
-                    let px_f = char_x + c as f32;
-                    if px_f < phys_min_x || px_f > phys_max_x {
-                        continue;
-                    }
-                    let px = px_f.round() as i32;
-                    if px < 0 || px >= buf.width as i32 {
-                        continue;
-                    }
-
-                    let coverage = bitmap_slice[r * gw + c] as f32 / 255.0;
-                    if coverage > 0.0 {
-                        buf.blend_pixel(
-                            px as usize,
-                            py as usize,
-                            color.r,
-                            color.g,
-                            color.b,
-                            coverage * color.a,
-                        );
-                    }
-                }
-            }
-
-            current_x += advance;
-        }
-
-        current_x / s
+        self.draw_text_inner(
+            buf,
+            text,
+            start_x,
+            baseline_y,
+            size,
+            color,
+            is_bold,
+            Some((min_clip_x, max_clip_x)),
+        )
     }
 }
 
@@ -607,9 +607,20 @@ mod tests {
             assert!(h > 0.0, "expected positive height for {sample}, got {h}");
         }
 
-        tr.draw_text(&mut buf, "Hello 東京 안녕 ♪", 8.0, 36.0, 14.0, Color::rgb(255, 255, 255), false);
+        tr.draw_text(
+            &mut buf,
+            "Hello 東京 안녕 ♪",
+            8.0,
+            36.0,
+            14.0,
+            Color::rgb(255, 255, 255),
+            false,
+        );
         let lit_pixels = buf.data.iter().filter(|&&px| (px >> 24) > 0).count();
-        assert!(lit_pixels > 20, "expected rasterized pixels across Latin/CJK/Hangul/symbol, got {lit_pixels}");
+        assert!(
+            lit_pixels > 20,
+            "expected rasterized pixels across Latin/CJK/Hangul/symbol, got {lit_pixels}"
+        );
     }
 
     #[test]
@@ -641,7 +652,10 @@ mod tests {
             Color::WHITE,
             true,
         );
-        assert_eq!(buf1.data, buf2.data, "cached glyph draw must match identically");
+        assert_eq!(
+            buf1.data, buf2.data,
+            "cached glyph draw must match identically"
+        );
         assert!(buf1.data.iter().any(|&px| (px >> 24) > 0));
     }
 }

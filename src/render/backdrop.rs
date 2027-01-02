@@ -7,13 +7,13 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject,
-    GetDC, GetDIBits, ReleaseDC, SelectObject, SetStretchBltMode, StretchBlt,
-    BITMAPINFO, BITMAPINFOHEADER, BI_RGB, COLORONCOLOR, DIB_RGB_COLORS, HDC, SRCCOPY,
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, COLORONCOLOR, CreateCompatibleBitmap, CreateCompatibleDC,
+    DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetDIBits, HDC, ReleaseDC, SRCCOPY,
+    SelectObject, SetStretchBltMode, StretchBlt,
 };
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
-pub const WM_APP_LUMINANCE_READY: u32 = 0x802D;
+pub const WM_APP_LUMINANCE_READY: u32 = crate::platform::messages::WM_APP_LUMINANCE_READY;
 
 pub struct BackdropBlur {
     pub raw_buffer: Vec<u32>,
@@ -26,8 +26,11 @@ pub struct BackdropBlur {
     probe_only: bool,
     hdc_mem: HDC,
     hbitmap: windows::Win32::Graphics::Gdi::HBITMAP,
+    orig_hbitmap: windows::Win32::Graphics::Gdi::HGDIOBJ,
 }
 
+// SAFETY: `BackdropBlur` owns an exclusive memory DC and DIB section that are never shared
+// concurrently; moving it to a worker thread transfers sole ownership of those GDI handles.
 unsafe impl Send for BackdropBlur {}
 
 impl BackdropBlur {
@@ -45,13 +48,21 @@ impl BackdropBlur {
             let hdc_screen = GetDC(HWND::default());
             let hdc_mem = CreateCompatibleDC(hdc_screen);
             let hbitmap = CreateCompatibleBitmap(hdc_screen, width as i32, height as i32);
-            SelectObject(hdc_mem, hbitmap);
+            let orig_hbitmap = SelectObject(hdc_mem, hbitmap);
             ReleaseDC(HWND::default(), hdc_screen);
 
             Self {
-                raw_buffer: if probe_only { Vec::new() } else { vec![0; size] },
+                raw_buffer: if probe_only {
+                    Vec::new()
+                } else {
+                    vec![0; size]
+                },
                 blurred_buffer: vec![0; size],
-                temp_buffer: if probe_only { Vec::new() } else { vec![0; size] },
+                temp_buffer: if probe_only {
+                    Vec::new()
+                } else {
+                    vec![0; size]
+                },
                 width,
                 height,
                 scale,
@@ -59,6 +70,7 @@ impl BackdropBlur {
                 probe_only,
                 hdc_mem,
                 hbitmap,
+                orig_hbitmap,
             }
         }
     }
@@ -308,7 +320,7 @@ impl BackdropBlur {
                 let avg_b = sum_b / div;
                 dst[row_offset + x] = (0xFF << 24) | (avg_r << 16) | (avg_g << 8) | avg_b;
 
-                let left_idx = if x >= r { x - r } else { 0 };
+                let left_idx = x.saturating_sub(r);
                 let right_idx = (x + r + 1).min(w - 1);
 
                 let left_px = src[row_offset + left_idx];
@@ -347,7 +359,7 @@ impl BackdropBlur {
                 let avg_b = sum_b / div;
                 dst[y * w + x] = (0xFF << 24) | (avg_r << 16) | (avg_g << 8) | avg_b;
 
-                let top_idx = if y >= r { y - r } else { 0 };
+                let top_idx = y.saturating_sub(r);
                 let bottom_idx = (y + r + 1).min(h - 1);
 
                 let top_px = src[top_idx * w + x];
@@ -419,261 +431,6 @@ impl BackdropBlur {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::render::buffer::PixelBuffer;
-    use crate::render::primitives::*;
-    use crate::render::text::TextRenderer;
-    use std::fs::File;
-    use std::io::Write;
-
-    fn save_bmp(path: &str, buf: &PixelBuffer) {
-        let w = buf.width as u32;
-        let h = buf.height as u32;
-        let file_size = 54 + (w * h * 4);
-        let mut header = [0u8; 54];
-        header[0] = b'B';
-        header[1] = b'M';
-        header[2..6].copy_from_slice(&file_size.to_le_bytes());
-        header[10..14].copy_from_slice(&54u32.to_le_bytes());
-        header[14..18].copy_from_slice(&40u32.to_le_bytes());
-        header[18..22].copy_from_slice(&(w as i32).to_le_bytes());
-        header[22..26].copy_from_slice(&(-(h as i32)).to_le_bytes()); // Top-down
-        header[26..28].copy_from_slice(&1u16.to_le_bytes());
-        header[28..30].copy_from_slice(&32u16.to_le_bytes());
-        header[30..34].copy_from_slice(&0u32.to_le_bytes());
-        header[34..38].copy_from_slice(&(w * h * 4).to_le_bytes());
-
-        let mut f = File::create(path).unwrap();
-        f.write_all(&header).unwrap();
-        let slice: &[u8] = unsafe {
-            std::slice::from_raw_parts(buf.data.as_ptr() as *const u8, buf.data.len() * 4)
-        };
-        f.write_all(slice).unwrap();
-    }
-
-    #[test]
-    fn test_render_lens_diffusion_comparison() {
-        let w = 820;
-        let h = 340;
-
-        // 1. Create a simulated desktop background with wallpaper gradient + distracting text
-        let mut bg = PixelBuffer::new(w, h);
-        for y in 0..h {
-            let t = y as f32 / h as f32;
-            let r = (20.0 + t * 30.0) as u32;
-            let g = (40.0 + t * 50.0) as u32;
-            let b = (90.0 + t * 80.0) as u32;
-            for x in 0..w {
-                bg.data[y * w + x] = (0xFF << 24) | (r << 16) | (g << 8) | b;
-            }
-        }
-
-        let tr = TextRenderer::new();
-        // High-contrast white and yellow text that would normally clash behind the notch
-        tr.draw_text(&mut bg, "CONFIDENTIAL REPORT 2026: FINANCIAL ARCHITECTURE", 60.0, 45.0, 22.0, Color::WHITE, true);
-        tr.draw_text(&mut bg, "Quarterly Earnings Overview & Executive Strategy Planning Document", 80.0, 85.0, 20.0, Color::rgba(255, 230, 120, 1.0), false);
-        tr.draw_text(&mut bg, "All departments must submit their reports by end of this week", 100.0, 125.0, 19.0, Color::WHITE, false);
-        tr.draw_text(&mut bg, "System benchmark metrics: Latency < 1ms, Memory footprint 6.2 MB", 70.0, 165.0, 21.0, Color::rgba(140, 220, 255, 1.0), true);
-        tr.draw_text(&mut bg, "Do not share this link with unauthorized external parties", 90.0, 205.0, 18.0, Color::WHITE, false);
-
-        // 2. Prepare BackdropBlur with this background
-        let mut bd = BackdropBlur {
-            raw_buffer: bg.data.clone(),
-            blurred_buffer: vec![0; w * h],
-            temp_buffer: vec![0; w * h],
-            width: w,
-            height: h,
-            scale: 1,
-            dpi_scale: 1.0,
-            probe_only: false,
-            hdc_mem: windows::Win32::Graphics::Gdi::HDC::default(),
-            hbitmap: windows::Win32::Graphics::Gdi::HBITMAP::default(),
-        };
-        bd.apply_optical_blur(8);
-
-        // 3. Render 3 test images:
-        // A) Current Light Mode (Without blur)
-        let mut img_light_noblur = bg.clone();
-        let mut notch_buf = PixelBuffer::new(w, h);
-        draw_top_notch_liquid_glass_core(&mut notch_buf, 110.0, 600.0, 220.0, 36.0, 1.0, 0.0);
-        tr.draw_text(&mut notch_buf, "Happily ever after", 200.0, 60.0, 24.0, Color::WHITE, true);
-        tr.draw_text(&mut notch_buf, "Shota Nakagawa", 200.0, 95.0, 16.0, Color::rgba(255, 255, 255, 0.7), false);
-        tr.draw_text(&mut notch_buf, "kazoe kirenai hoshikuzu no naka", 430.0, 80.0, 18.0, Color::WHITE, false);
-        // Composite onto bg
-        for py in 0..h {
-            for px in 0..w {
-                let p = notch_buf.data[py * w + px];
-                let a = ((p >> 24) & 0xFF) as f32 / 255.0;
-                if a > 0.0 {
-                    img_light_noblur.blend_pixel(px, py, ((p >> 16) & 0xFF) as u8, ((p >> 8) & 0xFF) as u8, (p & 0xFF) as u8, a);
-                }
-            }
-        }
-        let out_dir = std::env::temp_dir();
-        save_bmp(&out_dir.join("compare_light_NO_blur.bmp").to_string_lossy(), &img_light_noblur);
-
-        // B) Experimental Light Mode (WITH Lens Diffusion Blur)
-        let mut img_light_blur = bg.clone();
-        let mut notch_blur_buf = PixelBuffer::new(w, h);
-        draw_top_notch_liquid_glass_with_backdrop(&mut notch_blur_buf, 110.0, 600.0, 220.0, 36.0, 1.0, 0.0, &bd);
-        tr.draw_text(&mut notch_blur_buf, "Happily ever after", 200.0, 60.0, 24.0, Color::WHITE, true);
-        tr.draw_text(&mut notch_blur_buf, "Shota Nakagawa", 200.0, 95.0, 16.0, Color::rgba(255, 255, 255, 0.7), false);
-        tr.draw_text(&mut notch_blur_buf, "kazoe kirenai hoshikuzu no naka", 430.0, 80.0, 18.0, Color::WHITE, false);
-        for py in 0..h {
-            for px in 0..w {
-                let p = notch_blur_buf.data[py * w + px];
-                let a = ((p >> 24) & 0xFF) as f32 / 255.0;
-                if a > 0.0 {
-                    img_light_blur.blend_pixel(px, py, ((p >> 16) & 0xFF) as u8, ((p >> 8) & 0xFF) as u8, (p & 0xFF) as u8, a);
-                }
-            }
-        }
-        save_bmp(&out_dir.join("compare_light_WITH_blur.bmp").to_string_lossy(), &img_light_blur);
-
-        // C) Experimental Dark Mode (WITH Lens Diffusion Blur)
-        let mut img_dark_blur = bg.clone();
-        let mut notch_dark_buf = PixelBuffer::new(w, h);
-        draw_top_notch_liquid_glass_with_backdrop(&mut notch_dark_buf, 110.0, 600.0, 220.0, 36.0, 1.0, 1.0, &bd);
-        tr.draw_text(&mut notch_dark_buf, "Happily ever after", 200.0, 60.0, 24.0, Color::WHITE, true);
-        tr.draw_text(&mut notch_dark_buf, "Shota Nakagawa", 200.0, 95.0, 16.0, Color::rgba(255, 255, 255, 0.7), false);
-        tr.draw_text(&mut notch_dark_buf, "kazoe kirenai hoshikuzu no naka", 430.0, 80.0, 18.0, Color::WHITE, false);
-        for py in 0..h {
-            for px in 0..w {
-                let p = notch_dark_buf.data[py * w + px];
-                let a = ((p >> 24) & 0xFF) as f32 / 255.0;
-                if a > 0.0 {
-                    img_dark_blur.blend_pixel(px, py, ((p >> 16) & 0xFF) as u8, ((p >> 8) & 0xFF) as u8, (p & 0xFF) as u8, a);
-                }
-            }
-        }
-        save_bmp(&out_dir.join("compare_dark_WITH_blur.bmp").to_string_lossy(), &img_dark_blur);
-    }
-
-    #[test]
-    fn test_get_region_luminance() {
-        let mut bd = BackdropBlur::new(200, 100);
-        // Fill raw_buffer with pure white (0xFFFFFFFF)
-        bd.raw_buffer.fill(0xFFFFFFFF);
-        bd.apply_optical_blur(2);
-        let lum_white = bd.get_region_luminance(10.0, 10.0, 80.0, 30.0);
-        assert!(lum_white > 250.0, "White luminance must be near 255, got {}", lum_white);
-
-        // Fill raw_buffer with pure black (0xFF000000)
-        bd.raw_buffer.fill(0xFF000000);
-        bd.apply_optical_blur(2);
-        let lum_black = bd.get_region_luminance(10.0, 10.0, 80.0, 30.0);
-        assert!(lum_black < 5.0, "Black luminance must be near 0, got {}", lum_black);
-    }
-
-    #[test]
-    fn test_luminance_probe_scale_and_region() {
-        let mut probe = BackdropBlur::new_luminance_probe(820, 340);
-        assert_eq!(probe.scale, 8);
-        assert_eq!(probe.width, 102);
-        assert_eq!(probe.height, 42);
-        assert!(probe.raw_buffer.is_empty());
-        assert_eq!(probe.blurred_buffer.len(), 102 * 42);
-
-        probe.blurred_buffer.fill(0xFFFFFFFF);
-        let lum_bright = probe.get_region_luminance(200.0, 8.0, 420.0, 140.0);
-        assert!(lum_bright > 250.0, "Bright luminance must exceed 250, got {}", lum_bright);
-
-        probe.blurred_buffer.fill(0xFF101010);
-        let lum_dark = probe.get_region_luminance(200.0, 8.0, 420.0, 140.0);
-        assert!(lum_dark < 20.0, "Dark luminance must be below 20, got {}", lum_dark);
-    }
-
-    #[test]
-    fn test_apply_probe_buffer_updates_luminance() {
-        let mut probe = BackdropBlur::new_luminance_probe(820, 340);
-        let len = probe.width * probe.height;
-
-        probe.apply_probe_buffer(vec![0xFFFFFFFF; len], probe.width, probe.height, 1.0);
-        assert!(probe.get_region_luminance(200.0, 8.0, 420.0, 140.0) > 250.0);
-
-        probe.apply_probe_buffer(vec![0xFF080808; len], probe.width, probe.height, 1.0);
-        assert!(probe.get_region_luminance(200.0, 8.0, 420.0, 140.0) < 15.0);
-    }
-
-    #[test]
-    fn test_average_bt601_luminance() {
-        assert!(average_bt601_luminance(&[0xFFFFFFFF; 16]) > 250.0);
-        assert!(average_bt601_luminance(&[0xFF000000; 16]) < 5.0);
-        assert_eq!(average_bt601_luminance(&[]), 0.0);
-        // Pure green has BT.601 weight 0.587 * 255 = 149.685 > 135.0
-        let green_lum = average_bt601_luminance(&[0xFF00FF00; 4]);
-        assert!(green_lum > 145.0 && green_lum < 155.0);
-    }
-
-    #[test]
-    fn test_compute_probe_polarity_change_detection() {
-        let mut probe = BackdropBlur::new_luminance_probe(820, 340);
-        let len = probe.width * probe.height;
-        probe.apply_probe_buffer(vec![0xFF101010; len], probe.width, probe.height, 1.0);
-        let p1 = compute_probe_polarity(
-            &probe,
-            (200.0, 8.0, 420.0, 140.0),
-            None,
-            Some(50.0),
-            Some(180.0),
-            false,
-        );
-        assert_eq!(p1, (false, false, Some(false), Some(true)));
-
-        // Subtle luminance change on same side of 135.0 yields identical polarity
-        probe.apply_probe_buffer(vec![0xFF404040; len], probe.width, probe.height, 1.0);
-        let p2 = compute_probe_polarity(
-            &probe,
-            (200.0, 8.0, 420.0, 140.0),
-            None,
-            Some(110.0),
-            Some(220.0),
-            false,
-        );
-        assert_eq!(p1, p2);
-
-        // Crossing 135.0 flips island polarity cleanly
-        probe.apply_probe_buffer(vec![0xFFF0F0F0; len], probe.width, probe.height, 1.0);
-        let p3 = compute_probe_polarity(
-            &probe,
-            (200.0, 8.0, 420.0, 140.0),
-            Some((210.0, 150.0, 380.0, 44.0)),
-            Some(110.0),
-            Some(220.0),
-            false,
-        );
-        assert_eq!(p3, (true, true, Some(false), Some(true)));
-    }
-
-    #[test]
-    fn test_backdrop_set_probe_only_roundtrip() {
-        let mut bd = BackdropBlur::new_luminance_probe_scaled(820, 340, 1.0);
-        assert!(bd.is_probe_only());
-        assert_eq!(bd.scale, 8);
-        assert!(bd.raw_buffer.is_empty());
-
-        bd.set_probe_only(false, 820, 340, 1.0);
-        assert!(!bd.is_probe_only());
-        assert_eq!(bd.scale, 2);
-        assert_eq!(bd.width, 410);
-        assert_eq!(bd.height, 170);
-        assert_eq!(bd.raw_buffer.len(), 410 * 170);
-        assert_eq!(bd.temp_buffer.len(), 410 * 170);
-        assert_eq!(bd.blurred_buffer.len(), 410 * 170);
-
-        bd.set_probe_only(true, 820, 340, 1.0);
-        assert!(bd.is_probe_only());
-        assert_eq!(bd.scale, 8);
-        assert_eq!(bd.width, 102);
-        assert_eq!(bd.height, 42);
-        assert!(bd.raw_buffer.is_empty());
-        assert!(bd.temp_buffer.is_empty());
-        assert_eq!(bd.blurred_buffer.len(), 102 * 42);
-    }
-}
-
 #[inline]
 pub(crate) fn average_bt601_luminance(pixels: &[u32]) -> f32 {
     if pixels.is_empty() {
@@ -691,9 +448,17 @@ pub(crate) fn average_bt601_luminance(pixels: &[u32]) -> f32 {
 
 impl Drop for BackdropBlur {
     fn drop(&mut self) {
+        // SAFETY: Deselect our bitmap before deleting it and the compatible DC.
         unsafe {
-            let _ = DeleteObject(self.hbitmap);
-            let _ = DeleteDC(self.hdc_mem);
+            if !self.hdc_mem.is_invalid() && !self.orig_hbitmap.is_invalid() {
+                SelectObject(self.hdc_mem, self.orig_hbitmap);
+            }
+            if !self.hbitmap.is_invalid() {
+                let _ = DeleteObject(self.hbitmap);
+            }
+            if !self.hdc_mem.is_invalid() {
+                let _ = DeleteDC(self.hdc_mem);
+            }
         }
     }
 }
@@ -751,6 +516,7 @@ struct ProbeShared {
 struct MiniLumSampler {
     hdc_mem: HDC,
     hbitmap: windows::Win32::Graphics::Gdi::HBITMAP,
+    orig_hbitmap: windows::Win32::Graphics::Gdi::HGDIOBJ,
     buf: Vec<u32>,
 }
 
@@ -763,11 +529,12 @@ impl MiniLumSampler {
             let hdc_screen = GetDC(HWND::default());
             let hdc_mem = CreateCompatibleDC(hdc_screen);
             let hbitmap = CreateCompatibleBitmap(hdc_screen, Self::W as i32, Self::H as i32);
-            SelectObject(hdc_mem, hbitmap);
+            let orig_hbitmap = SelectObject(hdc_mem, hbitmap);
             ReleaseDC(HWND::default(), hdc_screen);
             Self {
                 hdc_mem,
                 hbitmap,
+                orig_hbitmap,
                 buf: vec![0u32; Self::W * Self::H],
             }
         }
@@ -825,7 +592,11 @@ impl MiniLumSampler {
 
 impl Drop for MiniLumSampler {
     fn drop(&mut self) {
+        // SAFETY: Deselect our bitmap before deleting it and the compatible DC.
         unsafe {
+            if !self.hdc_mem.is_invalid() && !self.orig_hbitmap.is_invalid() {
+                SelectObject(self.hdc_mem, self.orig_hbitmap);
+            }
             if !self.hbitmap.is_invalid() {
                 let _ = DeleteObject(self.hbitmap);
             }
@@ -863,8 +634,7 @@ impl AsyncLuminanceProbe {
         let worker = std::thread::Builder::new()
             .name("ndi-lum-probe".into())
             .spawn(move || {
-                let mut probe =
-                    BackdropBlur::new_luminance_probe_scaled(phys_w, phys_h, dpi_scale);
+                let mut probe = BackdropBlur::new_luminance_probe_scaled(phys_w, phys_h, dpi_scale);
                 let mut mini_sampler = MiniLumSampler::new();
                 let mut last_polarity: Option<(bool, bool, Option<bool>, Option<bool>)> = None;
                 let (lock, cvar) = &*shared_bg;
@@ -985,5 +755,440 @@ impl Drop for AsyncLuminanceProbe {
         if let Some(handle) = self.worker.take() {
             let _ = handle.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::render::buffer::PixelBuffer;
+    use crate::render::primitives::*;
+    use crate::render::text::TextRenderer;
+    use std::fs::File;
+    use std::io::Write;
+
+    fn save_bmp(path: &str, buf: &PixelBuffer) {
+        let w = buf.width as u32;
+        let h = buf.height as u32;
+        let file_size = 54 + (w * h * 4);
+        let mut header = [0u8; 54];
+        header[0] = b'B';
+        header[1] = b'M';
+        header[2..6].copy_from_slice(&file_size.to_le_bytes());
+        header[10..14].copy_from_slice(&54u32.to_le_bytes());
+        header[14..18].copy_from_slice(&40u32.to_le_bytes());
+        header[18..22].copy_from_slice(&(w as i32).to_le_bytes());
+        header[22..26].copy_from_slice(&(-(h as i32)).to_le_bytes()); // Top-down
+        header[26..28].copy_from_slice(&1u16.to_le_bytes());
+        header[28..30].copy_from_slice(&32u16.to_le_bytes());
+        header[30..34].copy_from_slice(&0u32.to_le_bytes());
+        header[34..38].copy_from_slice(&(w * h * 4).to_le_bytes());
+
+        let mut f = File::create(path).unwrap();
+        f.write_all(&header).unwrap();
+        let slice: &[u8] = unsafe {
+            std::slice::from_raw_parts(buf.data.as_ptr() as *const u8, buf.data.len() * 4)
+        };
+        f.write_all(slice).unwrap();
+    }
+
+    #[test]
+    #[ignore = "Manual BMP visual comparison dump"]
+    fn test_render_lens_diffusion_comparison() {
+        let w = 820;
+        let h = 340;
+
+        // 1. Create a simulated desktop background with wallpaper gradient + distracting text
+        let mut bg = PixelBuffer::new(w, h);
+        for y in 0..h {
+            let t = y as f32 / h as f32;
+            let r = (20.0 + t * 30.0) as u32;
+            let g = (40.0 + t * 50.0) as u32;
+            let b = (90.0 + t * 80.0) as u32;
+            for x in 0..w {
+                bg.data[y * w + x] = (0xFF << 24) | (r << 16) | (g << 8) | b;
+            }
+        }
+
+        let tr = TextRenderer::new();
+        // High-contrast white and yellow text that would normally clash behind the notch
+        tr.draw_text(
+            &mut bg,
+            "CONFIDENTIAL REPORT 2026: FINANCIAL ARCHITECTURE",
+            60.0,
+            45.0,
+            22.0,
+            Color::WHITE,
+            true,
+        );
+        tr.draw_text(
+            &mut bg,
+            "Quarterly Earnings Overview & Executive Strategy Planning Document",
+            80.0,
+            85.0,
+            20.0,
+            Color::rgba(255, 230, 120, 1.0),
+            false,
+        );
+        tr.draw_text(
+            &mut bg,
+            "All departments must submit their reports by end of this week",
+            100.0,
+            125.0,
+            19.0,
+            Color::WHITE,
+            false,
+        );
+        tr.draw_text(
+            &mut bg,
+            "System benchmark metrics: Latency < 1ms, Memory footprint 6.2 MB",
+            70.0,
+            165.0,
+            21.0,
+            Color::rgba(140, 220, 255, 1.0),
+            true,
+        );
+        tr.draw_text(
+            &mut bg,
+            "Do not share this link with unauthorized external parties",
+            90.0,
+            205.0,
+            18.0,
+            Color::WHITE,
+            false,
+        );
+
+        // 2. Prepare BackdropBlur with this background
+        let mut bd = BackdropBlur {
+            raw_buffer: bg.data.clone(),
+            blurred_buffer: vec![0; w * h],
+            temp_buffer: vec![0; w * h],
+            width: w,
+            height: h,
+            scale: 1,
+            dpi_scale: 1.0,
+            probe_only: false,
+            hdc_mem: windows::Win32::Graphics::Gdi::HDC::default(),
+            hbitmap: windows::Win32::Graphics::Gdi::HBITMAP::default(),
+            orig_hbitmap: windows::Win32::Graphics::Gdi::HGDIOBJ::default(),
+        };
+        bd.apply_optical_blur(8);
+
+        // 3. Render 3 test images:
+        // A) Current Light Mode (Without blur)
+        let mut img_light_noblur = bg.clone();
+        let mut notch_buf = PixelBuffer::new(w, h);
+        draw_top_notch_liquid_glass_core(&mut notch_buf, 110.0, 600.0, 220.0, 36.0, 1.0, 0.0);
+        tr.draw_text(
+            &mut notch_buf,
+            "Happily ever after",
+            200.0,
+            60.0,
+            24.0,
+            Color::WHITE,
+            true,
+        );
+        tr.draw_text(
+            &mut notch_buf,
+            "Sample Artist",
+            200.0,
+            95.0,
+            16.0,
+            Color::rgba(255, 255, 255, 0.7),
+            false,
+        );
+        tr.draw_text(
+            &mut notch_buf,
+            "kazoe kirenai hoshikuzu no naka",
+            430.0,
+            80.0,
+            18.0,
+            Color::WHITE,
+            false,
+        );
+        // Composite onto bg
+        for py in 0..h {
+            for px in 0..w {
+                let p = notch_buf.data[py * w + px];
+                let a = ((p >> 24) & 0xFF) as f32 / 255.0;
+                if a > 0.0 {
+                    img_light_noblur.blend_pixel(
+                        px,
+                        py,
+                        ((p >> 16) & 0xFF) as u8,
+                        ((p >> 8) & 0xFF) as u8,
+                        (p & 0xFF) as u8,
+                        a,
+                    );
+                }
+            }
+        }
+        let out_dir = std::env::temp_dir();
+        save_bmp(
+            &out_dir.join("compare_light_NO_blur.bmp").to_string_lossy(),
+            &img_light_noblur,
+        );
+
+        // B) Experimental Light Mode (WITH Lens Diffusion Blur)
+        let mut img_light_blur = bg.clone();
+        let mut notch_blur_buf = PixelBuffer::new(w, h);
+        draw_top_notch_liquid_glass_with_backdrop(
+            &mut notch_blur_buf,
+            110.0,
+            600.0,
+            220.0,
+            36.0,
+            1.0,
+            0.0,
+            &bd,
+        );
+        tr.draw_text(
+            &mut notch_blur_buf,
+            "Happily ever after",
+            200.0,
+            60.0,
+            24.0,
+            Color::WHITE,
+            true,
+        );
+        tr.draw_text(
+            &mut notch_blur_buf,
+            "Sample Artist",
+            200.0,
+            95.0,
+            16.0,
+            Color::rgba(255, 255, 255, 0.7),
+            false,
+        );
+        tr.draw_text(
+            &mut notch_blur_buf,
+            "kazoe kirenai hoshikuzu no naka",
+            430.0,
+            80.0,
+            18.0,
+            Color::WHITE,
+            false,
+        );
+        for py in 0..h {
+            for px in 0..w {
+                let p = notch_blur_buf.data[py * w + px];
+                let a = ((p >> 24) & 0xFF) as f32 / 255.0;
+                if a > 0.0 {
+                    img_light_blur.blend_pixel(
+                        px,
+                        py,
+                        ((p >> 16) & 0xFF) as u8,
+                        ((p >> 8) & 0xFF) as u8,
+                        (p & 0xFF) as u8,
+                        a,
+                    );
+                }
+            }
+        }
+        save_bmp(
+            &out_dir
+                .join("compare_light_WITH_blur.bmp")
+                .to_string_lossy(),
+            &img_light_blur,
+        );
+
+        // C) Experimental Dark Mode (WITH Lens Diffusion Blur)
+        let mut img_dark_blur = bg.clone();
+        let mut notch_dark_buf = PixelBuffer::new(w, h);
+        draw_top_notch_liquid_glass_with_backdrop(
+            &mut notch_dark_buf,
+            110.0,
+            600.0,
+            220.0,
+            36.0,
+            1.0,
+            1.0,
+            &bd,
+        );
+        tr.draw_text(
+            &mut notch_dark_buf,
+            "Happily ever after",
+            200.0,
+            60.0,
+            24.0,
+            Color::WHITE,
+            true,
+        );
+        tr.draw_text(
+            &mut notch_dark_buf,
+            "Sample Artist",
+            200.0,
+            95.0,
+            16.0,
+            Color::rgba(255, 255, 255, 0.7),
+            false,
+        );
+        tr.draw_text(
+            &mut notch_dark_buf,
+            "kazoe kirenai hoshikuzu no naka",
+            430.0,
+            80.0,
+            18.0,
+            Color::WHITE,
+            false,
+        );
+        for py in 0..h {
+            for px in 0..w {
+                let p = notch_dark_buf.data[py * w + px];
+                let a = ((p >> 24) & 0xFF) as f32 / 255.0;
+                if a > 0.0 {
+                    img_dark_blur.blend_pixel(
+                        px,
+                        py,
+                        ((p >> 16) & 0xFF) as u8,
+                        ((p >> 8) & 0xFF) as u8,
+                        (p & 0xFF) as u8,
+                        a,
+                    );
+                }
+            }
+        }
+        save_bmp(
+            &out_dir.join("compare_dark_WITH_blur.bmp").to_string_lossy(),
+            &img_dark_blur,
+        );
+    }
+
+    #[test]
+    fn test_get_region_luminance() {
+        let mut bd = BackdropBlur::new(200, 100);
+        // Fill raw_buffer with pure white (0xFFFFFFFF)
+        bd.raw_buffer.fill(0xFFFFFFFF);
+        bd.apply_optical_blur(2);
+        let lum_white = bd.get_region_luminance(10.0, 10.0, 80.0, 30.0);
+        assert!(
+            lum_white > 250.0,
+            "White luminance must be near 255, got {}",
+            lum_white
+        );
+
+        // Fill raw_buffer with pure black (0xFF000000)
+        bd.raw_buffer.fill(0xFF000000);
+        bd.apply_optical_blur(2);
+        let lum_black = bd.get_region_luminance(10.0, 10.0, 80.0, 30.0);
+        assert!(
+            lum_black < 5.0,
+            "Black luminance must be near 0, got {}",
+            lum_black
+        );
+    }
+
+    #[test]
+    fn test_luminance_probe_scale_and_region() {
+        let mut probe = BackdropBlur::new_luminance_probe(820, 340);
+        assert_eq!(probe.scale, 8);
+        assert_eq!(probe.width, 102);
+        assert_eq!(probe.height, 42);
+        assert!(probe.raw_buffer.is_empty());
+        assert_eq!(probe.blurred_buffer.len(), 102 * 42);
+
+        probe.blurred_buffer.fill(0xFFFFFFFF);
+        let lum_bright = probe.get_region_luminance(200.0, 8.0, 420.0, 140.0);
+        assert!(
+            lum_bright > 250.0,
+            "Bright luminance must exceed 250, got {}",
+            lum_bright
+        );
+
+        probe.blurred_buffer.fill(0xFF101010);
+        let lum_dark = probe.get_region_luminance(200.0, 8.0, 420.0, 140.0);
+        assert!(
+            lum_dark < 20.0,
+            "Dark luminance must be below 20, got {}",
+            lum_dark
+        );
+    }
+
+    #[test]
+    fn test_apply_probe_buffer_updates_luminance() {
+        let mut probe = BackdropBlur::new_luminance_probe(820, 340);
+        let len = probe.width * probe.height;
+
+        probe.apply_probe_buffer(vec![0xFFFFFFFF; len], probe.width, probe.height, 1.0);
+        assert!(probe.get_region_luminance(200.0, 8.0, 420.0, 140.0) > 250.0);
+
+        probe.apply_probe_buffer(vec![0xFF080808; len], probe.width, probe.height, 1.0);
+        assert!(probe.get_region_luminance(200.0, 8.0, 420.0, 140.0) < 15.0);
+    }
+
+    #[test]
+    fn test_average_bt601_luminance() {
+        assert!(average_bt601_luminance(&[0xFFFFFFFF; 16]) > 250.0);
+        assert!(average_bt601_luminance(&[0xFF000000; 16]) < 5.0);
+        assert_eq!(average_bt601_luminance(&[]), 0.0);
+        // Pure green has BT.601 weight 0.587 * 255 = 149.685 > 135.0
+        let green_lum = average_bt601_luminance(&[0xFF00FF00; 4]);
+        assert!(green_lum > 145.0 && green_lum < 155.0);
+    }
+
+    #[test]
+    fn test_compute_probe_polarity_change_detection() {
+        let mut probe = BackdropBlur::new_luminance_probe(820, 340);
+        let len = probe.width * probe.height;
+        probe.apply_probe_buffer(vec![0xFF101010; len], probe.width, probe.height, 1.0);
+        let p1 = compute_probe_polarity(
+            &probe,
+            (200.0, 8.0, 420.0, 140.0),
+            None,
+            Some(50.0),
+            Some(180.0),
+            false,
+        );
+        assert_eq!(p1, (false, false, Some(false), Some(true)));
+
+        // Subtle luminance change on same side of 135.0 yields identical polarity
+        probe.apply_probe_buffer(vec![0xFF404040; len], probe.width, probe.height, 1.0);
+        let p2 = compute_probe_polarity(
+            &probe,
+            (200.0, 8.0, 420.0, 140.0),
+            None,
+            Some(110.0),
+            Some(220.0),
+            false,
+        );
+        assert_eq!(p1, p2);
+
+        // Crossing 135.0 flips island polarity cleanly
+        probe.apply_probe_buffer(vec![0xFFF0F0F0; len], probe.width, probe.height, 1.0);
+        let p3 = compute_probe_polarity(
+            &probe,
+            (200.0, 8.0, 420.0, 140.0),
+            Some((210.0, 150.0, 380.0, 44.0)),
+            Some(110.0),
+            Some(220.0),
+            false,
+        );
+        assert_eq!(p3, (true, true, Some(false), Some(true)));
+    }
+
+    #[test]
+    fn test_backdrop_set_probe_only_roundtrip() {
+        let mut bd = BackdropBlur::new_luminance_probe_scaled(820, 340, 1.0);
+        assert!(bd.is_probe_only());
+        assert_eq!(bd.scale, 8);
+        assert!(bd.raw_buffer.is_empty());
+
+        bd.set_probe_only(false, 820, 340, 1.0);
+        assert!(!bd.is_probe_only());
+        assert_eq!(bd.scale, 2);
+        assert_eq!(bd.width, 410);
+        assert_eq!(bd.height, 170);
+        assert_eq!(bd.raw_buffer.len(), 410 * 170);
+        assert_eq!(bd.temp_buffer.len(), 410 * 170);
+        assert_eq!(bd.blurred_buffer.len(), 410 * 170);
+
+        bd.set_probe_only(true, 820, 340, 1.0);
+        assert!(bd.is_probe_only());
+        assert_eq!(bd.scale, 8);
+        assert_eq!(bd.width, 102);
+        assert_eq!(bd.height, 42);
+        assert!(bd.raw_buffer.is_empty());
+        assert!(bd.temp_buffer.is_empty());
+        assert_eq!(bd.blurred_buffer.len(), 102 * 42);
     }
 }

@@ -1,11 +1,12 @@
 //! Quick Screen Color Picker (Eyedropper Tool)
 //! Captures the pixel color under the screen cursor and copies the hex code directly to clipboard.
 
+use std::ptr::null_mut;
 use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::Graphics::Gdi::{GetDC, GetPixel, ReleaseDC};
-use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
-use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GHND};
 use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+
+const CLR_INVALID: u32 = 0xFFFF_FFFF;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ScreenColor {
@@ -25,25 +26,24 @@ impl ScreenColor {
 
     /// Queries the pixel color under the current desktop cursor.
     pub fn pick_at_cursor() -> Option<Self> {
+        let mut pt = POINT::default();
+        // SAFETY: Valid stack `POINT` for `GetCursorPos` and desktop `GetDC`/`ReleaseDC` pair.
         unsafe {
-            let mut pt = POINT::default();
             if GetCursorPos(&mut pt).is_err() {
                 return None;
             }
-
-            let hdc = GetDC(HWND(std::ptr::null_mut()));
+            let hdc = GetDC(HWND(null_mut()));
             if hdc.0.is_null() {
                 return None;
             }
-
             let color_ref = GetPixel(hdc, pt.x, pt.y);
-            let _ = ReleaseDC(HWND(std::ptr::null_mut()), hdc);
-
-            // COLORREF is 0x00BBGGRR
+            let _ = ReleaseDC(HWND(null_mut()), hdc);
+            if color_ref.0 == CLR_INVALID {
+                return None;
+            }
             let r = (color_ref.0 & 0xFF) as u8;
             let g = ((color_ref.0 >> 8) & 0xFF) as u8;
             let b = ((color_ref.0 >> 16) & 0xFF) as u8;
-
             Some(Self { r, g, b })
         }
     }
@@ -56,27 +56,5 @@ impl ScreenColor {
 }
 
 pub fn copy_string_to_clipboard(text: &str) -> bool {
-    unsafe {
-        if OpenClipboard(HWND(std::ptr::null_mut())).is_err() {
-            return false;
-        }
-
-        let _ = EmptyClipboard();
-
-        let utf16: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
-        let bytes_needed = utf16.len() * std::mem::size_of::<u16>();
-
-        if let Ok(handle) = GlobalAlloc(GHND, bytes_needed) {
-            let ptr = GlobalLock(handle);
-            if !ptr.is_null() {
-                std::ptr::copy_nonoverlapping(utf16.as_ptr() as *const u8, ptr as *mut u8, bytes_needed);
-                let _ = GlobalUnlock(handle);
-                // CF_UNICODETEXT = 13
-                let _ = SetClipboardData(13, windows::Win32::Foundation::HANDLE(handle.0));
-            }
-        }
-
-        let _ = CloseClipboard();
-        true
-    }
+    crate::system::shelf::copy_text_to_clipboard(text)
 }

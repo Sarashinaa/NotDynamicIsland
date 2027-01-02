@@ -8,32 +8,17 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use windows::core::{w, IUnknown, PCWSTR};
-use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoUninitialize, IBindCtx, CLSCTX_LOCAL_SERVER,
-    COINIT_APARTMENTTHREADED,
-};
+use windows::Win32::System::Com::{CLSCTX_LOCAL_SERVER, CoCreateInstance, IBindCtx};
 use windows::Win32::UI::Shell::{
     ApplicationActivationManager, IApplicationActivationManager, IShellItem, IShellItemArray,
     SHCreateItemFromParsingName, SHCreateShellItemArrayFromShellItem, ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+use windows::core::{IUnknown, PCWSTR, w};
 
 const SNIPPING_TOOL_AUMID: PCWSTR = w!("Microsoft.ScreenSketch_8wekyb3d8bbwe!App");
 
 static LAST_TRIGGER_TIME: AtomicU64 = AtomicU64::new(0);
-
-struct ComInitGuard(bool);
-
-impl Drop for ComInitGuard {
-    fn drop(&mut self) {
-        if self.0 {
-            unsafe {
-                CoUninitialize();
-            }
-        }
-    }
-}
 
 pub fn trigger_screen_snip() {
     let now_ms = SystemTime::now()
@@ -49,10 +34,7 @@ pub fn trigger_screen_snip() {
     LAST_TRIGGER_TIME.store(now_ms, Ordering::Relaxed);
 
     std::thread::spawn(move || {
-        let sys_root = std::env::var("SystemRoot")
-            .or_else(|_| std::env::var("windir"))
-            .unwrap_or_else(|_| r"C:\Windows".to_string());
-        let explorer_exe = std::path::PathBuf::from(sys_root).join("explorer.exe");
+        let explorer_exe = crate::platform::paths::system_root_dir().join("explorer.exe");
         // Launch detached via %SystemRoot%\explorer.exe to avoid any COM/DDE synchronization or CWD binary planting
         let _ = std::process::Command::new(explorer_exe)
             .arg("ms-screenclip:")
@@ -95,9 +77,7 @@ fn resolve_latest_screenshot_path_with_folder(
     if let Some(hint) = shelf_hint {
         let is_valid_hint = hint.is_file() && crate::system::shelf::is_image_file(&hint);
         if is_valid_hint {
-            let hint_mtime = std::fs::metadata(&hint)
-                .and_then(|m| m.modified())
-                .ok();
+            let hint_mtime = std::fs::metadata(&hint).and_then(|m| m.modified()).ok();
             let is_temp = crate::system::shelf::is_temp_shelf_capture(&hint);
 
             if let Some((folder_path, folder_mtime)) = folder_latest {
@@ -141,11 +121,7 @@ pub fn resolve_latest_screenshot_path(shelf_hint: Option<PathBuf>) -> Option<Pat
 
 fn strip_extended_prefix(path: &Path) -> PathBuf {
     let s = path.to_string_lossy();
-    if let Some(rest) = s.strip_prefix(r"\\?\") {
-        PathBuf::from(rest)
-    } else {
-        path.to_path_buf()
-    }
+    PathBuf::from(crate::platform::win32::strip_extended_prefix(&s))
 }
 
 /// Opens an existing image file directly inside Windows Snipping Tool's Markup & Share editor.
@@ -162,10 +138,8 @@ pub fn open_image_in_snipping_tool_markup(path: &Path) -> bool {
         .chain(std::iter::once(0))
         .collect();
 
+    let _com_guard = crate::platform::com::ComGuard::init_sta();
     unsafe {
-        let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        let _com_guard = ComInitGuard(hr.is_ok());
-
         if let Ok(shell_item) = SHCreateItemFromParsingName::<PCWSTR, Option<&IBindCtx>, IShellItem>(
             PCWSTR(wide_path.as_ptr()),
             None,
@@ -173,13 +147,11 @@ pub fn open_image_in_snipping_tool_markup(path: &Path) -> bool {
             if let Ok(item_array) =
                 SHCreateShellItemArrayFromShellItem::<&IShellItem, IShellItemArray>(&shell_item)
             {
-                if let Ok(mgr) =
-                    CoCreateInstance::<Option<&IUnknown>, IApplicationActivationManager>(
-                        &ApplicationActivationManager,
-                        None,
-                        CLSCTX_LOCAL_SERVER,
-                    )
-                {
+                if let Ok(mgr) = CoCreateInstance::<Option<&IUnknown>, IApplicationActivationManager>(
+                    &ApplicationActivationManager,
+                    None,
+                    CLSCTX_LOCAL_SERVER,
+                ) {
                     if mgr
                         .ActivateForFile(SNIPPING_TOOL_AUMID, &item_array, w!("open"))
                         .is_ok()
@@ -225,10 +197,7 @@ mod tests {
 
     #[test]
     fn test_resolve_latest_screenshot_path_with_hint() {
-        let temp_root = std::env::temp_dir().join(format!(
-            "ndi_snip_test_{}",
-            std::process::id()
-        ));
+        let temp_root = std::env::temp_dir().join(format!("ndi_snip_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&temp_root);
         let _ = std::fs::create_dir_all(&temp_root);
 
@@ -254,18 +223,14 @@ mod tests {
         assert_eq!(resolved, Some(new_png.clone()));
 
         // 3. Valid shelf hint works when screenshots folder is unavailable
-        let resolved_hint_only = resolve_latest_screenshot_path_with_folder(
-            Some(old_png.clone()),
-            None,
-        );
+        let resolved_hint_only =
+            resolve_latest_screenshot_path_with_folder(Some(old_png.clone()), None);
         assert_eq!(resolved_hint_only, Some(old_png));
 
         // 4. Missing shelf hint falls back to screenshots folder
         let missing_hint = temp_root.join("missing.png");
-        let resolved_missing = resolve_latest_screenshot_path_with_folder(
-            Some(missing_hint),
-            Some(temp_root.clone()),
-        );
+        let resolved_missing =
+            resolve_latest_screenshot_path_with_folder(Some(missing_hint), Some(temp_root.clone()));
         assert_eq!(resolved_missing, Some(new_png));
 
         let _ = std::fs::remove_dir_all(&temp_root);

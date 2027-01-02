@@ -157,7 +157,14 @@ impl PixelBuffer {
         icon_h: usize,
         opacity: f32,
     ) {
-        self.blend_icon_fast(dest_x as i32, dest_y as i32, pixels, icon_w, icon_h, opacity);
+        self.blend_icon_fast(
+            dest_x as i32,
+            dest_y as i32,
+            pixels,
+            icon_w,
+            icon_h,
+            opacity,
+        );
     }
 
     /// Pure-integer fast 1:1 icon blit (pre-baked resting icons, zero float math inside pixel loop).
@@ -257,7 +264,9 @@ impl PixelBuffer {
         let x0 = x0.min((dest_x - 0.5).ceil().max(0.0) as usize);
         let y0 = y0.min((dest_y - 0.5).ceil().max(0.0) as usize);
         let x1 = (dest_x + dest_w - 0.5).ceil().clamp(0.0, self.width as f32) as usize;
-        let y1 = (dest_y + dest_h - 0.5).ceil().clamp(0.0, self.height as f32) as usize;
+        let y1 = (dest_y + dest_h - 0.5)
+            .ceil()
+            .clamp(0.0, self.height as f32) as usize;
         if x0 >= x1 || y0 >= y1 {
             return;
         }
@@ -453,7 +462,9 @@ impl PixelBuffer {
         let x0 = (dest_x.ceil().max(0.0) as usize).min((dest_x - 0.5).ceil().max(0.0) as usize);
         let y0 = (dest_y.ceil().max(0.0) as usize).min((dest_y - 0.5).ceil().max(0.0) as usize);
         let x1 = (dest_x + dest_w - 0.5).ceil().clamp(0.0, self.width as f32) as usize;
-        let y1 = (dest_y + dest_h - 0.5).ceil().clamp(0.0, self.height as f32) as usize;
+        let y1 = (dest_y + dest_h - 0.5)
+            .ceil()
+            .clamp(0.0, self.height as f32) as usize;
         if x0 >= x1 || y0 >= y1 {
             return;
         }
@@ -502,10 +513,8 @@ impl PixelBuffer {
                 let w01 = (inv_fx * fy_q8 + 128) >> 8;
                 let w11 = (fx_q8 * fy_q8 + 128) >> 8;
 
-                let a_sum = (c00 >> 24) * w00
-                    + (c10 >> 24) * w10
-                    + (c01 >> 24) * w01
-                    + (c11 >> 24) * w11;
+                let a_sum =
+                    (c00 >> 24) * w00 + (c10 >> 24) * w10 + (c01 >> 24) * w01 + (c11 >> 24) * w11;
                 if a_sum == 0 {
                     continue;
                 }

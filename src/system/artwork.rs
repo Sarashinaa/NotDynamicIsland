@@ -6,21 +6,22 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows::Win32::Networking::WinHttp::{
-    WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpReadData,
-    WinHttpReceiveResponse, WinHttpSendRequest, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
-    WINHTTP_FLAG_SECURE,
-};
-use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
-use crate::system::media::{decode_image_wic, MediaTrackInfo, WM_APP_MEDIA_CHANGED};
+use crate::platform::com::ComGuard;
+use crate::platform::http::{DEFAULT_USER_AGENT, http_get_bytes};
+use crate::platform::json::{
+    extract_object_slice, extract_string_field, iter_array_elements, parse_json_string_value,
+};
+use crate::platform::url::url_encode;
+use crate::system::media::{MediaTrackInfo, WM_APP_MEDIA_CHANGED, decode_image_wic};
+
+type ArtworkBitmap = (Vec<u32>, usize, usize);
 
 /// Global artwork manager for streaming media (Netflix, etc.)
 pub struct ArtworkManager {
-    cache: Arc<Mutex<HashMap<String, Option<(Vec<u32>, usize, usize)>>>>,
+    cache: Arc<Mutex<HashMap<String, Option<ArtworkBitmap>>>>,
     in_flight: Arc<Mutex<HashSet<String>>>,
 }
 
@@ -78,9 +79,7 @@ impl ArtworkManager {
         let target_artist = raw_artist.to_string();
 
         thread::spawn(move || {
-            unsafe {
-                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-            }
+            let _com = ComGuard::init_mta();
 
             let result = fetch_artwork_online(&clean, &target_artist);
 
@@ -139,10 +138,22 @@ pub fn clean_media_title(raw: &str) -> String {
 
     // 1. Strip common streaming site suffixes
     let suffixes = [
-        " - Netflix", " | Netflix", " - Watch on Netflix", " | Watch on Netflix",
-        " - YouTube", " | YouTube", " - Disney+", " | Disney+",
-        " - Prime Video", " | Prime Video", " - HBO Max", " | HBO Max",
-        " - Apple TV", " | Apple TV", " - Hulu", " | Hulu",
+        " - Netflix",
+        " | Netflix",
+        " - Watch on Netflix",
+        " | Watch on Netflix",
+        " - YouTube",
+        " | YouTube",
+        " - Disney+",
+        " | Disney+",
+        " - Prime Video",
+        " | Prime Video",
+        " - HBO Max",
+        " | HBO Max",
+        " - Apple TV",
+        " | Apple TV",
+        " - Hulu",
+        " | Hulu",
     ];
     for suf in &suffixes {
         let lower_title = title.to_lowercase();
@@ -175,14 +186,36 @@ pub fn clean_media_title(raw: &str) -> String {
 
     // 4. Strip season / episode markers if present
     let season_markers = [
-        ": Season", " - Season", ": season", " - season",
-        ": Series", " - Series",
-        ": Part", " - Part",
-        ": Chapter", " - Chapter",
-        ": Episode", " - Episode",
-        " - S0", " - S1", " - S2", " - S3", " - S4", " - S5",
-        ": S0", ": S1", ": S2", ": S3", ": S4", ": S5",
-        " S0", " S1", " S2", " S3", " S4", " S5",
+        ": Season",
+        " - Season",
+        ": season",
+        " - season",
+        ": Series",
+        " - Series",
+        ": Part",
+        " - Part",
+        ": Chapter",
+        " - Chapter",
+        ": Episode",
+        " - Episode",
+        " - S0",
+        " - S1",
+        " - S2",
+        " - S3",
+        " - S4",
+        " - S5",
+        ": S0",
+        ": S1",
+        ": S2",
+        ": S3",
+        ": S4",
+        ": S5",
+        " S0",
+        " S1",
+        " S2",
+        " S3",
+        " S4",
+        " S5",
     ];
 
     for marker in &season_markers {
@@ -198,7 +231,13 @@ pub fn clean_media_title(raw: &str) -> String {
 
     // Reject generic names that are not real movie/show titles
     let lower = title.to_lowercase();
-    if lower == "netflix" || lower == "chrome" || lower == "msedge" || lower == "firefox" || lower == "opera" || lower.is_empty() {
+    if lower == "netflix"
+        || lower == "chrome"
+        || lower == "msedge"
+        || lower == "firefox"
+        || lower == "opera"
+        || lower.is_empty()
+    {
         return String::new();
     }
 
@@ -277,143 +316,40 @@ fn fetch_artwork_online(title: &str, _artist: &str) -> Option<(Vec<u32>, usize, 
     None
 }
 
-/// Parses https://<host>/<path> into (&str, &str)
-fn parse_https_url(url: &str) -> Option<(&str, &str)> {
-    let stripped = url.strip_prefix("https://")?;
-    let slash_pos = stripped.find('/')?;
-    let host = &stripped[..slash_pos];
-    let path = &stripped[slash_pos..];
-    Some((host, path))
-}
-
-/// Performs a secure GET request via native WinHTTP and returns raw response body bytes
+/// Performs a secure GET request via shared WinHTTP client with timeout and size cap.
 fn winhttp_get_bytes(url: &str) -> Option<Vec<u8>> {
-    let (host, path) = parse_https_url(url)?;
-    let host_wide: Vec<u16> = host.encode_utf16().chain(std::iter::once(0)).collect();
-    let path_wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
-
-    unsafe {
-        let session = WinHttpOpen(
-            w!("NotDynamicIsland/1.0"),
-            WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
-            None,
-            None,
-            0,
-        );
-        if session.is_null() {
-            return None;
-        }
-
-        let connect = WinHttpConnect(session, PCWSTR(host_wide.as_ptr()), 443, 0);
-        if connect.is_null() {
-            let _ = WinHttpCloseHandle(session);
-            return None;
-        }
-
-        let request = WinHttpOpenRequest(
-            connect,
-            w!("GET"),
-            PCWSTR(path_wide.as_ptr()),
-            None,
-            None,
-            std::ptr::null(),
-            WINHTTP_FLAG_SECURE,
-        );
-
-        let mut body = Vec::new();
-        if !request.is_null() {
-            if WinHttpSendRequest(request, None, None, 0, 0, 0).is_ok() {
-                if WinHttpReceiveResponse(request, std::ptr::null_mut()).is_ok() {
-                    let mut buf = [0u8; 8192];
-                    let mut read_bytes = 0u32;
-                    while WinHttpReadData(
-                        request,
-                        buf.as_mut_ptr() as *mut _,
-                        buf.len() as u32,
-                        &mut read_bytes,
-                    )
-                    .is_ok()
-                    {
-                        if read_bytes == 0 {
-                            break;
-                        }
-                        body.extend_from_slice(&buf[..read_bytes as usize]);
-                        // Safeguard max 5 MB for poster image
-                        if body.len() > 5 * 1024 * 1024 {
-                            break;
-                        }
-                    }
-                }
-            }
-            let _ = WinHttpCloseHandle(request);
-        }
-
-        let _ = WinHttpCloseHandle(connect);
-        let _ = WinHttpCloseHandle(session);
-
-        if !body.is_empty() {
-            Some(body)
-        } else {
-            None
-        }
+    if !url.starts_with("https://") {
+        return None;
     }
+    const MAX_ARTWORK_BYTES: usize = 2 * 1024 * 1024;
+    let body = http_get_bytes(url, DEFAULT_USER_AGENT, &[], MAX_ARTWORK_BYTES, 8000).ok()?;
+    if body.is_empty() { None } else { Some(body) }
 }
 
 /// Extracts image URL from TVMaze JSON response
 fn extract_tvmaze_image(json: &str) -> Option<String> {
-    let img_pos = json.find("\"image\":")?;
-    let sub = &json[img_pos..];
-    if let Some(m_pos) = sub.find("\"medium\":\"") {
-        let url_part = &sub[m_pos + 10..];
-        let end = url_part.find('"')?;
-        return Some(url_part[..end].replace("\\/", "/"));
-    }
-    if let Some(o_pos) = sub.find("\"original\":\"") {
-        let url_part = &sub[o_pos + 12..];
-        let end = url_part.find('"')?;
-        return Some(url_part[..end].replace("\\/", "/"));
-    }
-    None
+    let img_obj = extract_object_slice(json, "image")?;
+    extract_string_field(img_obj, "medium").or_else(|| extract_string_field(img_obj, "original"))
 }
 
 /// Extracts thumbnail source URL from Wikipedia Summary JSON response
 fn extract_wikipedia_thumbnail(json: &str) -> Option<String> {
-    let thumb_pos = json.find("\"thumbnail\":")?;
-    let sub = &json[thumb_pos..];
-    let src_pos = sub.find("\"source\":\"")?;
-    let url_part = &sub[src_pos + 10..];
-    let end = url_part.find('"')?;
-    Some(url_part[..end].replace("\\/", "/"))
+    let thumb_obj = extract_object_slice(json, "thumbnail")?;
+    extract_string_field(thumb_obj, "source")
 }
 
 /// Extracts top title from Wikipedia Opensearch JSON response `["query",["Title"],...]`
 fn extract_wikipedia_opensearch_title(json: &str) -> Option<String> {
-    let first_comma = json.find(",[")?;
-    let titles_sub = &json[first_comma + 2..];
-    let start_quote = titles_sub.find('"')?;
-    let title_part = &titles_sub[start_quote + 1..];
-    let end_quote = title_part.find('"')?;
-    let title = &title_part[..end_quote];
-    if !title.is_empty() {
-        Some(title.to_string())
-    } else {
+    let top_elems = iter_array_elements(json)?;
+    let titles_arr = top_elems.get(1)?;
+    let titles = iter_array_elements(titles_arr)?;
+    let first = titles.first()?;
+    let decoded = parse_json_string_value(first)?;
+    if decoded.is_empty() {
         None
+    } else {
+        Some(decoded)
     }
-}
-
-/// Lightweight URL encoder for query parameters
-fn url_encode(s: &str) -> String {
-    let mut out = String::new();
-    for b in s.bytes() {
-        match b {
-            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(b as char)
-            }
-            b' ' => out.push_str("%20"),
-            _ => out.push_str(&format!("%{:02X}", b)),
-        }
-    }
-    out
 }
 
 #[cfg(test)]
@@ -426,10 +362,7 @@ mod tests {
             clean_media_title("Stranger Things: Season 4: Chapter One - Netflix"),
             "Stranger Things"
         );
-        assert_eq!(
-            clean_media_title("Squid Game: Season 1"),
-            "Squid Game"
-        );
+        assert_eq!(clean_media_title("Squid Game: Season 1"), "Squid Game");
         assert_eq!(
             clean_media_title("Glass Onion: A Knives Out Mystery - Netflix"),
             "Glass Onion: A Knives Out Mystery"

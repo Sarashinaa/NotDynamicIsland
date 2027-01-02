@@ -5,7 +5,6 @@
 //!   atomically swap, and restart directly from the Dynamic Island right-click menu.
 //! - Zero external dependencies, zero cmd.exe/PowerShell scripts, 0.0% idle CPU overhead.
 
-use std::ffi::c_void;
 use std::fs;
 use std::io::Write;
 use std::os::windows::process::CommandExt;
@@ -14,28 +13,23 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, WAIT_OBJECT_0, WPARAM};
-use windows::Win32::Networking::WinHttp::{
-    WinHttpAddRequestHeaders, WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest,
-    WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
-    WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
-    WINHTTP_ADDREQ_FLAG_ADD, WINHTTP_ADDREQ_FLAG_REPLACE, WINHTTP_FLAG_SECURE,
-    WINHTTP_OPEN_REQUEST_FLAGS, WINHTTP_OPTION_REDIRECT_POLICY,
-    WINHTTP_OPTION_REDIRECT_POLICY_NEVER, WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_QUERY_FLAG_NUMBER,
-    WINHTTP_QUERY_LOCATION, WINHTTP_QUERY_STATUS_CODE,
-};
 use windows::Win32::Storage::FileSystem::{
-    MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+    MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
 };
-use windows::Win32::System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE};
+use windows::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    PeekMessageW, PostMessageW, MSG, PM_NOREMOVE, SW_HIDE, SW_SHOWNORMAL,
+    MSG, PM_NOREMOVE, PeekMessageW, PostMessageW, SW_HIDE, SW_SHOWNORMAL,
 };
+use windows::core::{PCWSTR, w};
 
-pub const WM_APP_UPDATE_STATUS: u32 = 0x8030;
-pub const WM_APP_UPDATE_APPLY_QUIT: u32 = 0x8031;
+use crate::platform::http::{HttpResponse, winhttp_request};
+use crate::platform::json::{iter_array_elements, iter_object_entries, parse_json_string_value};
+use crate::platform::win32::{strip_extended_prefix, to_wide_null};
+
+pub const WM_APP_UPDATE_STATUS: u32 = crate::platform::messages::WM_APP_UPDATE_STATUS;
+pub const WM_APP_UPDATE_APPLY_QUIT: u32 = crate::platform::messages::WM_APP_UPDATE_APPLY_QUIT;
 pub const CURRENT_VERSION: &str = match option_env!("NDI_TEST_VERSION") {
     Some(v) => v,
     None => env!("CARGO_PKG_VERSION"),
@@ -45,8 +39,7 @@ const GITHUB_API_LATEST_URL: &str =
     "https://api.github.com/repos/Sarashinaa/NotDynamicIsland/releases/latest";
 const GITHUB_WEB_LATEST_URL: &str =
     "https://github.com/Sarashinaa/NotDynamicIsland/releases/latest";
-const GITHUB_TAG_PREFIX: &str =
-    "https://github.com/Sarashinaa/NotDynamicIsland/releases/tag/";
+const GITHUB_TAG_PREFIX: &str = "https://github.com/Sarashinaa/NotDynamicIsland/releases/tag/";
 const GITHUB_DOWNLOAD_PATH_PREFIX: &str = "/Sarashinaa/NotDynamicIsland/releases/download/";
 const ASSET_EXE_NAME: &str = "not_dynamic_island.exe";
 
@@ -81,8 +74,12 @@ pub enum UpdateState {
         total_bytes: Option<u64>,
         percent: u8,
     },
-    Verifying { tag: String },
-    Installing { tag: String },
+    Verifying {
+        tag: String,
+    },
+    Installing {
+        tag: String,
+    },
     UpToDate,
     Failed(String),
 }
@@ -243,10 +240,7 @@ impl UpdateManager {
                     }
                     mgr.post_banner(
                         "Update Available",
-                        &format!(
-                            "{} is ready — click here or right-click Island.",
-                            tag_disp
-                        ),
+                        &format!("{} is ready. Click here or right-click Island.", tag_disp),
                         6000,
                     );
                 }
@@ -344,10 +338,7 @@ impl UpdateManager {
                         }
                         mgr.post_banner(
                             "Up to Date",
-                            &format!(
-                                "You are running the latest version (v{}).",
-                                CURRENT_VERSION
-                            ),
+                            &format!("You are running the latest version (v{}).", CURRENT_VERSION),
                             4500,
                         );
                     }
@@ -508,24 +499,21 @@ impl UpdateManager {
             }
         };
 
-        let bytes = match download_verified_asset(
-            &rel,
-            Some(&mut progress_cb),
-            Some(&mut verifying_cb),
-        ) {
-            Ok(b) => b,
-            Err(err) => {
-                if let Ok(mut st) = self.inner.state.lock() {
-                    *st = UpdateState::Failed(err.clone());
+        let bytes =
+            match download_verified_asset(&rel, Some(&mut progress_cb), Some(&mut verifying_cb)) {
+                Ok(b) => b,
+                Err(err) => {
+                    if let Ok(mut st) = self.inner.state.lock() {
+                        *st = UpdateState::Failed(err.clone());
+                    }
+                    self.post_card(UpdateCardState::Failed {
+                        tag: tag_disp,
+                        error: err,
+                    });
+                    self.inner.busy.store(false, Ordering::Release);
+                    return;
                 }
-                self.post_card(UpdateCardState::Failed {
-                    tag: tag_disp,
-                    error: err,
-                });
-                self.inner.busy.store(false, Ordering::Release);
-                return;
-            }
-        };
+            };
 
         if let Ok(mut st) = self.inner.state.lock() {
             *st = UpdateState::Installing {
@@ -537,16 +525,14 @@ impl UpdateManager {
         });
 
         match stage_and_spawn_updater(&bytes, &rel.tag_name) {
-            Ok(()) => {
-                unsafe {
-                    let _ = PostMessageW(
-                        HWND(self.inner.hwnd_raw as *mut _),
-                        WM_APP_UPDATE_APPLY_QUIT,
-                        WPARAM(0),
-                        LPARAM(0),
-                    );
-                }
-            }
+            Ok(()) => unsafe {
+                let _ = PostMessageW(
+                    HWND(self.inner.hwnd_raw as *mut _),
+                    WM_APP_UPDATE_APPLY_QUIT,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            },
             Err(err) => {
                 if let Ok(mut st) = self.inner.state.lock() {
                     *st = UpdateState::Failed(err.clone());
@@ -595,7 +581,7 @@ pub fn format_release_summary(tag: &str, name: &str) -> String {
 
     let cleaned = rest
         .trim_start_matches(|c: char| {
-            c.is_whitespace() || matches!(c, '-' | '—' | '–' | ':' | '|')
+            c.is_whitespace() || matches!(c, '-' | '\u{2014}' | '\u{2013}' | ':' | '|')
         })
         .trim();
     if cleaned.is_empty() {
@@ -624,36 +610,8 @@ pub fn display_tag(tag: &str) -> String {
     }
 }
 
-fn to_wide_null(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
-}
-
-fn strip_extended_prefix(raw: &str) -> String {
-    if let Some(unc) = raw.strip_prefix("\\\\?\\UNC\\") {
-        format!("\\\\{}", unc)
-    } else if let Some(stripped) = raw.strip_prefix("\\\\?\\") {
-        stripped.to_string()
-    } else {
-        raw.to_string()
-    }
-}
-
 fn update_staging_dir() -> PathBuf {
-    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-        if !local.is_empty() {
-            return PathBuf::from(local)
-                .join("NotDynamicIsland")
-                .join("Update");
-        }
-    }
-    if let Some(appdata) = std::env::var_os("APPDATA") {
-        if !appdata.is_empty() {
-            return PathBuf::from(appdata)
-                .join("NotDynamicIsland")
-                .join("Update");
-        }
-    }
-    std::env::temp_dir().join("NotDynamicIsland_Update")
+    crate::platform::paths::local_app_data_dir().join("Update")
 }
 
 fn unix_now_secs() -> u64 {
@@ -708,7 +666,8 @@ fn cleanup_update_artifacts() {
     }
     if let Ok(cur_exe) = std::env::current_exe() {
         let cur_dir = cur_exe.parent();
-        if let (Some(parent), Some(fname)) = (cur_dir, cur_exe.file_name().and_then(|n| n.to_str())) {
+        if let (Some(parent), Some(fname)) = (cur_dir, cur_exe.file_name().and_then(|n| n.to_str()))
+        {
             let bak = parent.join(format!("{}.bak", fname));
             if bak.exists() {
                 let _ = fs::remove_file(bak);
@@ -864,228 +823,6 @@ pub fn is_allowed_download_url(url: &str) -> bool {
     host_lower != "githubusercontent.com" && host_lower.ends_with(".githubusercontent.com")
 }
 
-// ---------------------------------------------------------------------------
-// Depth-1 Quote/Escape-Aware JSON Scanner (Zero External Dependencies)
-// ---------------------------------------------------------------------------
-
-fn skip_ws(bytes: &[u8], mut i: usize) -> usize {
-    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n') {
-        i += 1;
-    }
-    i
-}
-
-fn parse_json_string_at(s: &str, start: usize) -> Option<(String, usize)> {
-    let bytes = s.as_bytes();
-    if bytes.get(start) != Some(&b'"') {
-        return None;
-    }
-    let mut out = String::new();
-    let mut i = start + 1;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b == b'"' {
-            return Some((out, i + 1));
-        }
-        if b == b'\\' {
-            i += 1;
-            let esc = *bytes.get(i)?;
-            match esc {
-                b'"' => out.push('"'),
-                b'\\' => out.push('\\'),
-                b'/' => out.push('/'),
-                b'b' => out.push('\x08'),
-                b'f' => out.push('\x0c'),
-                b'n' => out.push('\n'),
-                b'r' => out.push('\r'),
-                b't' => out.push('\t'),
-                b'u' => {
-                    let hex_slice = s.get(i + 1..i + 5)?;
-                    let code = u16::from_str_radix(hex_slice, 16).ok()?;
-                    i += 4;
-                    if (0xD800..=0xDBFF).contains(&code) {
-                        if bytes.get(i + 1) == Some(&b'\\') && bytes.get(i + 2) == Some(&b'u') {
-                            if let Some(low_slice) = s.get(i + 3..i + 7) {
-                                if let Ok(low) = u16::from_str_radix(low_slice, 16) {
-                                    if (0xDC00..=0xDFFF).contains(&low) {
-                                        let combined = 0x10000
-                                            + (((code as u32 - 0xD800) << 10)
-                                                | (low as u32 - 0xDC00));
-                                        if let Some(ch) = char::from_u32(combined) {
-                                            out.push(ch);
-                                            i += 6;
-                                            i += 1;
-                                            continue;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        out.push('\u{FFFD}');
-                    } else if let Some(ch) = char::from_u32(code as u32) {
-                        out.push(ch);
-                    } else {
-                        out.push('\u{FFFD}');
-                    }
-                }
-                _ => out.push(esc as char),
-            }
-            i += 1;
-        } else {
-            let ch = s[i..].chars().next()?;
-            out.push(ch);
-            i += ch.len_utf8();
-        }
-    }
-    None
-}
-
-fn skip_json_string_end(bytes: &[u8], start: usize) -> Option<usize> {
-    if bytes.get(start) != Some(&b'"') {
-        return None;
-    }
-    let mut i = start + 1;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'"' => return Some(i + 1),
-            b'\\' => {
-                i += 2;
-            }
-            _ => {
-                i += 1;
-            }
-        }
-    }
-    None
-}
-
-fn skip_json_value(s: &str, start: usize) -> Option<usize> {
-    let bytes = s.as_bytes();
-    let i = skip_ws(bytes, start);
-    let first = *bytes.get(i)?;
-    match first {
-        b'"' => skip_json_string_end(bytes, i),
-        b'{' | b'[' => {
-            let mut depth = 0usize;
-            let mut idx = i;
-            while idx < bytes.len() {
-                match bytes[idx] {
-                    b'"' => {
-                        idx = skip_json_string_end(bytes, idx)?;
-                        continue;
-                    }
-                    b'{' | b'[' => depth += 1,
-                    b'}' | b']' => {
-                        depth = depth.checked_sub(1)?;
-                        if depth == 0 {
-                            return Some(idx + 1);
-                        }
-                    }
-                    _ => {}
-                }
-                idx += 1;
-            }
-            None
-        }
-        _ => {
-            let mut idx = i;
-            while idx < bytes.len()
-                && !matches!(bytes[idx], b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n')
-            {
-                idx += 1;
-            }
-            if idx == i {
-                None
-            } else {
-                Some(idx)
-            }
-        }
-    }
-}
-
-fn iter_object_entries<'a>(
-    obj_src: &'a str,
-    mut on_entry: impl FnMut(&str, &'a str) -> bool,
-) -> bool {
-    let trimmed = obj_src.trim();
-    let bytes = trimmed.as_bytes();
-    if bytes.first() != Some(&b'{') || bytes.last() != Some(&b'}') {
-        return false;
-    }
-    let mut i = skip_ws(bytes, 1);
-    if i >= bytes.len() {
-        return false;
-    }
-    if bytes[i] == b'}' {
-        return true;
-    }
-    while i < bytes.len() {
-        i = skip_ws(bytes, i);
-        if bytes.get(i) == Some(&b'}') {
-            return true;
-        }
-        let Some((key, after_key)) = parse_json_string_at(trimmed, i) else {
-            return false;
-        };
-        let colon = skip_ws(bytes, after_key);
-        if bytes.get(colon) != Some(&b':') {
-            return false;
-        }
-        let val_start = skip_ws(bytes, colon + 1);
-        let Some(val_end) = skip_json_value(trimmed, val_start) else {
-            return false;
-        };
-        if !on_entry(&key, &trimmed[val_start..val_end]) {
-            return true;
-        }
-        let after_val = skip_ws(bytes, val_end);
-        match bytes.get(after_val) {
-            Some(&b',') => i = after_val + 1,
-            Some(&b'}') => return true,
-            _ => return false,
-        }
-    }
-    false
-}
-
-fn iter_array_elements<'a>(arr_src: &'a str) -> Option<Vec<&'a str>> {
-    let trimmed = arr_src.trim();
-    let bytes = trimmed.as_bytes();
-    if bytes.first() != Some(&b'[') || bytes.last() != Some(&b']') {
-        return None;
-    }
-    let mut elements = Vec::new();
-    let mut i = skip_ws(bytes, 1);
-    if bytes.get(i) == Some(&b']') {
-        return Some(elements);
-    }
-    while i < bytes.len() {
-        let val_start = skip_ws(bytes, i);
-        if bytes.get(val_start) == Some(&b']') {
-            break;
-        }
-        let val_end = skip_json_value(trimmed, val_start)?;
-        elements.push(&trimmed[val_start..val_end]);
-        let after_val = skip_ws(bytes, val_end);
-        match bytes.get(after_val) {
-            Some(&b',') => i = after_val + 1,
-            Some(&b']') => return Some(elements),
-            _ => return None,
-        }
-    }
-    Some(elements)
-}
-
-fn parse_json_string_value(val_src: &str) -> Option<String> {
-    let trimmed = val_src.trim();
-    let (s, end) = parse_json_string_at(trimmed, 0)?;
-    if end == trimmed.len() {
-        Some(s)
-    } else {
-        None
-    }
-}
-
 /// Parses a GitHub Releases API JSON payload using depth-1 structural scanning so nested
 /// `"author"`, `"uploader"`, and `"body"` fields can never shadow top-level or asset fields.
 pub fn parse_github_release_json(json: &str) -> Result<ReleaseInfo, String> {
@@ -1126,8 +863,7 @@ pub fn parse_github_release_json(json: &str) -> Result<ReleaseInfo, String> {
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "Release metadata missing tag_name".to_string())?;
 
-    let assets_src =
-        assets_slice.ok_or_else(|| "Release metadata missing assets".to_string())?;
+    let assets_src = assets_slice.ok_or_else(|| "Release metadata missing assets".to_string())?;
     let asset_objs = iter_array_elements(assets_src)
         .ok_or_else(|| "Release metadata has invalid assets array".to_string())?;
 
@@ -1286,7 +1022,8 @@ pub fn validate_pe_executable(bytes: &[u8]) -> Result<(), String> {
     if bytes.get(0..2) != Some(b"MZ") {
         return Err("Downloaded file is not a valid Windows executable (missing MZ)".to_string());
     }
-    let e_lfanew = u32::from_le_bytes([bytes[0x3C], bytes[0x3D], bytes[0x3E], bytes[0x3F]]) as usize;
+    let e_lfanew =
+        u32::from_le_bytes([bytes[0x3C], bytes[0x3D], bytes[0x3E], bytes[0x3F]]) as usize;
     if e_lfanew < 0x40 || e_lfanew.saturating_add(24) > bytes.len() {
         return Err("Downloaded executable has invalid PE header offset".to_string());
     }
@@ -1311,255 +1048,38 @@ pub fn validate_pe_executable(bytes: &[u8]) -> Result<(), String> {
 }
 
 // ---------------------------------------------------------------------------
-// Native WinHTTP Client (Manual HTTPS Redirects, Status Codes, Timeouts)
+// Native WinHTTP Client (delegated to shared crate::platform::http)
 // ---------------------------------------------------------------------------
-
-struct WinHttpHandleGuard(*mut c_void);
-
-impl Drop for WinHttpHandleGuard {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            unsafe {
-                let _ = WinHttpCloseHandle(self.0);
-            }
-        }
-    }
-}
-
-struct HttpResponse {
-    status: u32,
-    location: Option<String>,
-    body: Vec<u8>,
-}
-
-fn query_status_code(request: *mut c_void) -> Option<u32> {
-    let mut status: u32 = 0;
-    let mut len = std::mem::size_of::<u32>() as u32;
-    let res = unsafe {
-        WinHttpQueryHeaders(
-            request,
-            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-            PCWSTR::null(),
-            Some(&mut status as *mut u32 as *mut c_void),
-            &mut len,
-            std::ptr::null_mut(),
-        )
-    };
-    res.ok().map(|()| status)
-}
-
-fn query_content_length(request: *mut c_void) -> Option<u64> {
-    let mut size: u32 = 0;
-    let mut len = std::mem::size_of::<u32>() as u32;
-    let res = unsafe {
-        WinHttpQueryHeaders(
-            request,
-            WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER,
-            PCWSTR::null(),
-            Some(&mut size as *mut u32 as *mut c_void),
-            &mut len,
-            std::ptr::null_mut(),
-        )
-    };
-    res.ok().map(|()| size as u64)
-}
-
-fn query_location_header(request: *mut c_void) -> Option<String> {
-    let mut byte_len: u32 = 0;
-    let _ = unsafe {
-        WinHttpQueryHeaders(
-            request,
-            WINHTTP_QUERY_LOCATION,
-            PCWSTR::null(),
-            None,
-            &mut byte_len,
-            std::ptr::null_mut(),
-        )
-    };
-    if byte_len < 2 || byte_len > 16384 {
-        return None;
-    }
-    let u16_len = (byte_len as usize).div_ceil(2);
-    let mut buf = vec![0u16; u16_len];
-    let mut actual_bytes = (u16_len * 2) as u32;
-    let res = unsafe {
-        WinHttpQueryHeaders(
-            request,
-            WINHTTP_QUERY_LOCATION,
-            PCWSTR::null(),
-            Some(buf.as_mut_ptr() as *mut c_void),
-            &mut actual_bytes,
-            std::ptr::null_mut(),
-        )
-    };
-    if res.is_err() {
-        return None;
-    }
-    let valid_u16 = ((actual_bytes as usize) / 2).min(buf.len());
-    let nul_pos = buf[..valid_u16]
-        .iter()
-        .position(|&c| c == 0)
-        .unwrap_or(valid_u16);
-    let decoded = String::from_utf16_lossy(&buf[..nul_pos]).trim().to_string();
-    if decoded.is_empty() {
-        None
-    } else {
-        Some(decoded)
-    }
-}
 
 fn winhttp_get_manual<'r, 'f>(
     url: &str,
     headers: &[(&str, &str)],
     timeouts_ms: (i32, i32, i32, i32),
     max_bytes: usize,
-    mut on_progress: Option<&'r mut (dyn FnMut(u64, Option<u64>) + 'f)>,
+    on_progress: Option<&'r mut (dyn FnMut(u64, Option<u64>) + 'f)>,
 ) -> Result<HttpResponse, String> {
-    let (host, path) =
-        parse_https_host_path(url).ok_or_else(|| "Invalid or non-HTTPS URL".to_string())?;
-    let host_w = to_wide_null(&host);
-    let path_w = to_wide_null(&path);
-    let ua_w = to_wide_null(&format!("NotDynamicIsland/{}", CURRENT_VERSION));
-
-    unsafe {
-        let session = WinHttpOpen(
-            PCWSTR(ua_w.as_ptr()),
-            WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
-            PCWSTR::null(),
-            PCWSTR::null(),
-            0,
-        );
-        if session.is_null() {
-            return Err("Could not initialize Windows HTTP client".to_string());
-        }
-        let _session_guard = WinHttpHandleGuard(session);
-        let _ = WinHttpSetTimeouts(
-            session,
-            timeouts_ms.0,
-            timeouts_ms.1,
-            timeouts_ms.2,
-            timeouts_ms.3,
-        );
-
-        let connect = WinHttpConnect(session, PCWSTR(host_w.as_ptr()), 443, 0);
-        if connect.is_null() {
-            return Err("Failed to connect to GitHub".to_string());
-        }
-        let _connect_guard = WinHttpHandleGuard(connect);
-
-        let request = WinHttpOpenRequest(
-            connect,
-            w!("GET"),
-            PCWSTR(path_w.as_ptr()),
-            PCWSTR::null(),
-            PCWSTR::null(),
-            std::ptr::null(),
-            WINHTTP_OPEN_REQUEST_FLAGS(WINHTTP_FLAG_SECURE.0),
-        );
-        if request.is_null() {
-            return Err("Failed to create HTTPS request".to_string());
-        }
-        let _request_guard = WinHttpHandleGuard(request);
-
-        let _ = WinHttpSetTimeouts(
-            request,
-            timeouts_ms.0,
-            timeouts_ms.1,
-            timeouts_ms.2,
-            timeouts_ms.3,
-        );
-        let policy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER.to_ne_bytes();
-        let _ = WinHttpSetOption(
-            Some(request as *const c_void),
-            WINHTTP_OPTION_REDIRECT_POLICY,
-            Some(&policy),
-        );
-
-        if !headers.is_empty() {
-            let mut hdr_block = String::new();
-            for (k, v) in headers {
-                hdr_block.push_str(k);
-                hdr_block.push_str(": ");
-                hdr_block.push_str(v);
-                hdr_block.push_str("\r\n");
-            }
-            let hdr_w: Vec<u16> = hdr_block.encode_utf16().collect();
-            let _ = WinHttpAddRequestHeaders(
-                request,
-                &hdr_w,
-                WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE,
-            );
-        }
-
-        if WinHttpSendRequest(request, None, None, 0, 0, 0).is_err() {
-            return Err("Network request failed (check internet connection)".to_string());
-        }
-        if WinHttpReceiveResponse(request, std::ptr::null_mut()).is_err() {
-            return Err("No response received from GitHub".to_string());
-        }
-
-        let status = query_status_code(request).unwrap_or(0);
-        if matches!(status, 301 | 302 | 303 | 307 | 308) {
-            return Ok(HttpResponse {
-                status,
-                location: query_location_header(request),
-                body: Vec::new(),
-            });
-        }
-
-        let content_length = query_content_length(request);
-        if let Some(cl) = content_length {
-            if cl > max_bytes as u64 {
-                return Err(format!("Response size ({} bytes) exceeds safety limit", cl));
-            }
-        }
-
-        let mut body = match content_length {
-            Some(cl) if (cl as usize) <= max_bytes => Vec::with_capacity(cl as usize),
-            _ => Vec::new(),
-        };
-
-        loop {
-            let mut avail = 0u32;
-            if WinHttpQueryDataAvailable(request, &mut avail).is_err() || avail == 0 {
-                break;
-            }
-            if body.len() >= max_bytes {
-                return Err("Response exceeded maximum allowed download size".to_string());
-            }
-            let to_read = (avail as usize).min(max_bytes - body.len());
-            let mut chunk = vec![0u8; to_read];
-            let mut downloaded = 0u32;
-            if WinHttpReadData(
-                request,
-                chunk.as_mut_ptr() as *mut c_void,
-                to_read as u32,
-                &mut downloaded,
-            )
-            .is_ok()
-                && downloaded > 0
-            {
-                body.extend_from_slice(&chunk[..downloaded as usize]);
-                if let Some(cb) = on_progress.as_deref_mut() {
-                    cb(body.len() as u64, content_length);
-                }
-            } else {
-                break;
-            }
-        }
-
-        Ok(HttpResponse {
-            status,
-            location: None,
-            body,
-        })
-    }
+    let _ = parse_https_host_path(url).ok_or_else(|| "Invalid or non-HTTPS URL".to_string())?;
+    let ua = format!("NotDynamicIsland/{}", CURRENT_VERSION);
+    winhttp_request(
+        "GET",
+        url,
+        &ua,
+        headers,
+        None,
+        timeouts_ms,
+        max_bytes,
+        true,
+        on_progress,
+    )
 }
 
 fn fetch_latest_release_via_redirect_fallback() -> Result<ReleaseInfo, String> {
     let resp = winhttp_get_manual(
         GITHUB_WEB_LATEST_URL,
-        &[("User-Agent", &format!("NotDynamicIsland/{}", CURRENT_VERSION))],
+        &[(
+            "User-Agent",
+            &format!("NotDynamicIsland/{}", CURRENT_VERSION),
+        )],
         (5000, 5000, 10000, 10000),
         MAX_METADATA_BYTES,
         None,
@@ -1620,10 +1140,10 @@ pub fn fetch_latest_release() -> Result<ReleaseInfo, String> {
     Err(format!("GitHub API returned HTTP {}", resp.status))
 }
 
-fn download_verified_asset<'r, 'f>(
+fn download_verified_asset(
     rel: &ReleaseInfo,
-    mut on_progress: Option<&'r mut (dyn FnMut(u64, Option<u64>) + 'f)>,
-    mut on_verifying: Option<&'r mut (dyn FnMut() + 'f)>,
+    mut on_progress: Option<&mut (dyn FnMut(u64, Option<u64>) + '_)>,
+    mut on_verifying: Option<&mut (dyn FnMut() + '_)>,
 ) -> Result<Vec<u8>, String> {
     let mut current_url = rel.download_url.clone();
     let ua = format!("NotDynamicIsland/{}", CURRENT_VERSION);
@@ -1739,8 +1259,8 @@ pub fn format_windows_args_for_shellexec(args: &[&str]) -> String {
 }
 
 fn stage_and_spawn_updater(bytes: &[u8], tag_name: &str) -> Result<(), String> {
-    let current_exe_raw =
-        std::env::current_exe().map_err(|e| format!("Could not locate current executable: {}", e))?;
+    let current_exe_raw = std::env::current_exe()
+        .map_err(|e| format!("Could not locate current executable: {}", e))?;
     let current_exe = PathBuf::from(strip_extended_prefix(&current_exe_raw.to_string_lossy()));
     let target_dir = current_exe
         .parent()
@@ -2256,12 +1776,7 @@ mod tests {
             })
         );
         assert_eq!(
-            parse_apply_update_args_from([
-                "--apply-update",
-                "not_pid",
-                "staged.exe",
-                "target.exe"
-            ]),
+            parse_apply_update_args_from(["--apply-update", "not_pid", "staged.exe", "target.exe"]),
             None
         );
         assert_eq!(
@@ -2318,7 +1833,7 @@ mod tests {
             "Liquid Glass Updater Card"
         );
         assert_eq!(
-            format_release_summary("v3.0.2", "v3.0.2 — UI Polish"),
+            format_release_summary("v3.0.2", "v3.0.2 \u{2014} UI Polish"),
             "UI Polish"
         );
         assert_eq!(

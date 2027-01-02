@@ -2,17 +2,24 @@
 //! Fully native, zero dependencies, ultra-low resource usage (< 10 MB RAM, 0% CPU idle).
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
-use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows::Win32::Networking::WinHttp::*;
 use windows::Win32::System::SystemInformation::{GetLocalTime, GetSystemTime};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
-pub const WM_APP_CALENDAR_UPDATED: u32 = 0x800F;
+use crate::platform::http::{DEFAULT_USER_AGENT, http_get_text};
+use crate::platform::json::{
+    escape_json_str, extract_bool_field, extract_i64_field, extract_string_field,
+    iter_array_elements,
+};
+use crate::platform::paths::app_data_dir;
+
+pub const WM_APP_CALENDAR_UPDATED: u32 = crate::platform::messages::WM_APP_CALENDAR_UPDATED;
+
+static CALENDAR_FILE_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct CalendarEvent {
@@ -53,7 +60,13 @@ pub fn is_leap_year(year: u16) -> bool {
 pub fn days_in_month(year: u16, month: u8) -> u8 {
     match month {
         1 => 31,
-        2 => if is_leap_year(year) { 29 } else { 28 },
+        2 => {
+            if is_leap_year(year) {
+                29
+            } else {
+                28
+            }
+        }
         3 => 31,
         4 => 30,
         5 => 31,
@@ -143,11 +156,7 @@ impl CalendarManager {
         let (file_path, sync_url_path) = if exe_file.exists() {
             (exe_file, exe_dir.join("calendar_sync.txt"))
         } else {
-            let app_data = std::env::var("APPDATA")
-                .map(PathBuf::from)
-                .unwrap_or_else(|_| exe_dir.clone());
-            let island_dir = app_data.join("NotDynamicIsland");
-            let _ = fs::create_dir_all(&island_dir);
+            let island_dir = app_data_dir();
             (
                 island_dir.join("calendar.json"),
                 island_dir.join("calendar_sync.txt"),
@@ -176,15 +185,6 @@ impl CalendarManager {
 
         mgr.load_sync_url();
         mgr.load_local();
-
-        // If no events exist, add a helpful initial welcome event for today
-        if mgr.events.is_empty() {
-            mgr.add_event(
-                "Welcome to Dynamic Island Calendar 🏝️".to_string(),
-                "All Day".to_string(),
-                0,
-            );
-        }
 
         mgr
     }
@@ -241,9 +241,7 @@ impl CalendarManager {
         self.events
             .iter()
             .filter(|e| {
-                e.year == self.view_year
-                    && e.month == self.view_month
-                    && e.day == self.selected_day
+                e.year == self.view_year && e.month == self.view_month && e.day == self.selected_day
             })
             .collect()
     }
@@ -331,23 +329,21 @@ impl CalendarManager {
     }
 
     pub fn load_local(&mut self) {
+        let _guard = CALENDAR_FILE_LOCK.lock();
         if self.file_path.exists() {
             if let Ok(content) = fs::read_to_string(&self.file_path) {
                 let mut loaded = Vec::new();
-                let mut rest = content.as_str();
-
-                while let Some(start_obj) = rest.find('{') {
-                    let after_start = &rest[start_obj..];
-                    if let Some(end_obj) = find_matching_brace(after_start) {
-                        let obj_str = &after_start[..=end_obj];
-                        let id = extract_json_num(obj_str, "\"id\":").unwrap_or(0);
-                        let year = extract_json_num(obj_str, "\"year\":").unwrap_or(2026) as u16;
-                        let month = extract_json_num(obj_str, "\"month\":").unwrap_or(10) as u8;
-                        let day = extract_json_num(obj_str, "\"day\":").unwrap_or(1) as u8;
-                        let color_idx = extract_json_num(obj_str, "\"color\":").unwrap_or(0) as u8;
-                        let is_gcal = obj_str.contains("\"gcal\":true");
-                        let title = extract_json_str(obj_str, "\"title\":").unwrap_or_default();
-                        let time_str = extract_json_str(obj_str, "\"time\":").unwrap_or_else(|| "All Day".to_string());
+                if let Some(elements) = iter_array_elements(&content) {
+                    for obj_str in elements {
+                        let id = extract_i64_field(obj_str, "id").unwrap_or(0) as u32;
+                        let year = extract_i64_field(obj_str, "year").unwrap_or(2026) as u16;
+                        let month = extract_i64_field(obj_str, "month").unwrap_or(1) as u8;
+                        let day = extract_i64_field(obj_str, "day").unwrap_or(1) as u8;
+                        let color_idx = extract_i64_field(obj_str, "color").unwrap_or(0) as u8;
+                        let is_gcal = extract_bool_field(obj_str, "gcal").unwrap_or(false);
+                        let title = extract_string_field(obj_str, "title").unwrap_or_default();
+                        let time_str = extract_string_field(obj_str, "time")
+                            .unwrap_or_else(|| "All Day".to_string());
 
                         if !title.is_empty() && id > 0 {
                             if id >= self.next_id {
@@ -364,32 +360,16 @@ impl CalendarManager {
                                 is_gcal,
                             });
                         }
-                        rest = &after_start[end_obj + 1..];
-                    } else {
-                        break;
                     }
                 }
-
-                if !loaded.is_empty() {
-                    self.events = loaded;
-                }
+                self.events = loaded;
             }
         }
     }
 
     pub fn save_local(&self) {
-        let mut json = String::from("[\n");
-        for (i, e) in self.events.iter().enumerate() {
-            let comma = if i + 1 < self.events.len() { "," } else { "" };
-            let escaped_title = e.title.replace('\\', "\\\\").replace('"', "\\\"");
-            let escaped_time = e.time_str.replace('\\', "\\\\").replace('"', "\\\"");
-            json.push_str(&format!(
-                "  {{\"id\":{},\"year\":{},\"month\":{},\"day\":{},\"color\":{},\"gcal\":{},\"time\":\"{}\",\"title\":\"{}\"}}{}\n",
-                e.id, e.year, e.month, e.day, e.color_idx, e.is_gcal, escaped_time, escaped_title, comma
-            ));
-        }
-        json.push_str("]\n");
-        let _ = fs::write(&self.file_path, json);
+        let _guard = CALENDAR_FILE_LOCK.lock();
+        write_events_atomic(&self.file_path, &self.events);
     }
 
     /// Trigger background sync with Google Calendar iCal feed
@@ -413,7 +393,7 @@ impl CalendarManager {
         let hwnd_val = hwnd.0 as usize;
         let file_path = self.file_path.clone();
 
-        thread::Builder::new()
+        if let Err(e) = thread::Builder::new()
             .name("calendar-sync".to_string())
             .spawn(move || {
                 let hwnd = HWND(hwnd_val as *mut _);
@@ -421,7 +401,6 @@ impl CalendarManager {
                     Ok(ics_content) => {
                         let parsed_events = parse_ics_feed(&ics_content);
                         if !parsed_events.is_empty() {
-                            // Merge into local calendar
                             merge_gcal_events(&file_path, parsed_events);
                         }
                     }
@@ -430,11 +409,17 @@ impl CalendarManager {
                     }
                 }
                 running_flag.store(false, Ordering::SeqCst);
+                // SAFETY: `PostMessageW` is safe across threads for a valid window handle.
                 unsafe {
                     let _ = PostMessageW(hwnd, WM_APP_CALENDAR_UPDATED, WPARAM(0), LPARAM(0));
                 }
             })
-            .expect("Failed to spawn calendar sync thread");
+        {
+            eprintln!("[Calendar] Failed to spawn sync thread: {}", e);
+            self.is_sync_running.store(false, Ordering::SeqCst);
+            self.is_syncing = false;
+            self.sync_status = "Sync Error".to_string();
+        }
     }
 
     /// Call when WM_APP_CALENDAR_UPDATED arrives to reload merged events
@@ -450,178 +435,46 @@ fn parse_user_event_input(text: &str) -> (String, String) {
     let parts: Vec<&str> = text.splitn(2, ' ').collect();
     if parts.len() == 2 {
         let first = parts[0];
-        if (first.contains(':') || first.contains('.')) && first.chars().any(|c| c.is_ascii_digit()) {
+        if (first.contains(':') || first.contains('.')) && first.chars().any(|c| c.is_ascii_digit())
+        {
             return (first.to_string(), parts[1].to_string());
         }
     }
     ("All Day".to_string(), text.to_string())
 }
 
-fn find_matching_brace(s: &str) -> Option<usize> {
-    let bytes = s.as_bytes();
-    let mut in_str = false;
-    let mut escape = false;
-    for (i, &b) in bytes.iter().enumerate() {
-        if in_str {
-            if escape {
-                escape = false;
-            } else if b == b'\\' {
-                escape = true;
-            } else if b == b'"' {
-                in_str = false;
-            }
-        } else {
-            if b == b'"' {
-                in_str = true;
-            } else if b == b'}' {
-                return Some(i);
-            }
-        }
+fn write_events_atomic(file_path: &Path, events: &[CalendarEvent]) {
+    if let Some(parent) = file_path.parent() {
+        let _ = fs::create_dir_all(parent);
     }
-    None
+    let mut json = String::from("[\n");
+    for (i, e) in events.iter().enumerate() {
+        let comma = if i + 1 < events.len() { "," } else { "" };
+        let escaped_title = escape_json_str(&e.title);
+        let escaped_time = escape_json_str(&e.time_str);
+        json.push_str(&format!(
+            "  {{\"id\":{},\"year\":{},\"month\":{},\"day\":{},\"color\":{},\"gcal\":{},\"time\":\"{}\",\"title\":\"{}\"}}{}\n",
+            e.id, e.year, e.month, e.day, e.color_idx, e.is_gcal, escaped_time, escaped_title, comma
+        ));
+    }
+    json.push_str("]\n");
+    let tmp_path = file_path.with_extension("json.tmp");
+    if fs::write(&tmp_path, &json).is_ok() && fs::rename(&tmp_path, file_path).is_err() {
+        let _ = fs::write(file_path, &json);
+        let _ = fs::remove_file(&tmp_path);
+    }
 }
 
-fn extract_json_str(source: &str, key: &str) -> Option<String> {
-    let key_pos = source.find(key)?;
-    let val_start = key_pos + key.len();
-    let quote1 = source[val_start..].find('"')? + val_start + 1;
-    let mut quote2 = quote1;
-    let bytes = source.as_bytes();
-    while quote2 < bytes.len() {
-        if bytes[quote2] == b'"' && (quote2 == 0 || bytes[quote2 - 1] != b'\\') {
-            break;
-        }
-        quote2 += 1;
-    }
-    if quote2 >= bytes.len() {
-        return None;
-    }
-    Some(source[quote1..quote2].replace("\\\"", "\"").replace("\\\\", "\\"))
-}
-
-fn extract_json_num(source: &str, key: &str) -> Option<u32> {
-    let key_pos = source.find(key)?;
-    let val_start = key_pos + key.len();
-    let num_str: String = source[val_start..]
-        .chars()
-        .take_while(|c| c.is_ascii_digit())
-        .collect();
-    num_str.parse::<u32>().ok()
-}
-
-/// Native Windows WinHttp HTTPS fetcher (Zero external dependencies, built into Windows!)
+/// Native Windows WinHTTP fetcher (shared RAII wrapper, timeout, status check, and 2 MB cap).
 pub fn fetch_url_native(url: &str) -> Result<String, String> {
-    let trimmed = url.trim();
-    let is_https = trimmed.starts_with("https://");
-    let is_http = trimmed.starts_with("http://");
-    if !is_https && !is_http {
-        return Err("URL must start with http:// or https://".to_string());
-    }
-
-    let rest = if is_https { &trimmed[8..] } else { &trimmed[7..] };
-    let slash_idx = rest.find('/').unwrap_or(rest.len());
-    let host = &rest[..slash_idx];
-    let path = if slash_idx < rest.len() { &rest[slash_idx..] } else { "/" };
-
-    let host_w: Vec<u16> = host.encode_utf16().chain(std::iter::once(0)).collect();
-    let path_w: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
-    let user_agent = windows::core::w!("NotDynamicIsland/1.0");
-
-    unsafe {
-        let session = WinHttpOpen(
-            user_agent,
-            WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
-            PCWSTR::null(),
-            PCWSTR::null(),
-            0,
-        );
-        if session.is_null() {
-            return Err("WinHttpOpen failed".to_string());
-        }
-        let _ = WinHttpSetTimeouts(session, 5000, 5000, 10000, 10000);
-
-        let port = if is_https { 443 } else { 80 };
-        let connect = WinHttpConnect(session, PCWSTR(host_w.as_ptr()), port, 0);
-        if connect.is_null() {
-            let _ = WinHttpCloseHandle(session);
-            return Err("WinHttpConnect failed".to_string());
-        }
-
-        let flags = if is_https {
-            WINHTTP_FLAG_SECURE
-        } else {
-            WINHTTP_OPEN_REQUEST_FLAGS(0)
-        };
-        let verb = windows::core::w!("GET");
-        let request = WinHttpOpenRequest(
-            connect,
-            verb,
-            PCWSTR(path_w.as_ptr()),
-            PCWSTR::null(),
-            PCWSTR::null(),
-            std::ptr::null(),
-            flags,
-        );
-        if request.is_null() {
-            let _ = WinHttpCloseHandle(connect);
-            let _ = WinHttpCloseHandle(session);
-            return Err("WinHttpOpenRequest failed".to_string());
-        }
-
-        let send_ok = WinHttpSendRequest(
-            request,
-            None,
-            None,
-            0,
-            0,
-            0,
-        );
-        if send_ok.is_err() {
-            let _ = WinHttpCloseHandle(request);
-            let _ = WinHttpCloseHandle(connect);
-            let _ = WinHttpCloseHandle(session);
-            return Err("WinHttpSendRequest failed".to_string());
-        }
-
-        let recv_ok = WinHttpReceiveResponse(request, std::ptr::null_mut());
-        if recv_ok.is_err() {
-            let _ = WinHttpCloseHandle(request);
-            let _ = WinHttpCloseHandle(connect);
-            let _ = WinHttpCloseHandle(session);
-            return Err("WinHttpReceiveResponse failed".to_string());
-        }
-
-        const MAX_HTTP_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
-        let mut response_bytes: Vec<u8> = Vec::new();
-        loop {
-            let mut size_to_read = 0u32;
-            if WinHttpQueryDataAvailable(request, &mut size_to_read).is_err() || size_to_read == 0 {
-                break;
-            }
-            if response_bytes.len() >= MAX_HTTP_RESPONSE_BYTES {
-                break;
-            }
-            let capped_read = (size_to_read as usize).min(MAX_HTTP_RESPONSE_BYTES - response_bytes.len());
-            let mut temp_buf = vec![0u8; capped_read];
-            let mut downloaded = 0u32;
-            if WinHttpReadData(
-                request,
-                temp_buf.as_mut_ptr() as *mut _,
-                capped_read as u32,
-                &mut downloaded,
-            ).is_ok() && downloaded > 0 {
-                response_bytes.extend_from_slice(&temp_buf[..downloaded as usize]);
-            } else {
-                break;
-            }
-        }
-
-        let _ = WinHttpCloseHandle(request);
-        let _ = WinHttpCloseHandle(connect);
-        let _ = WinHttpCloseHandle(session);
-
-        String::from_utf8(response_bytes).map_err(|e| format!("UTF-8 decode error: {}", e))
-    }
+    const MAX_HTTP_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+    http_get_text(
+        url,
+        DEFAULT_USER_AGENT,
+        &[],
+        MAX_HTTP_RESPONSE_BYTES,
+        10_000,
+    )
 }
 
 /// Lightweight streaming parser for standard iCal (.ics) Google Calendar feed
@@ -763,25 +616,24 @@ fn get_local_tz_offset_hours() -> i32 {
     }
 }
 
-fn merge_gcal_events(file_path: &PathBuf, gcal_events: Vec<CalendarEvent>) {
+fn merge_gcal_events(file_path: &Path, gcal_events: Vec<CalendarEvent>) {
+    let _guard = CALENDAR_FILE_LOCK.lock();
     // Read existing, keep local events (is_gcal == false), replace all is_gcal == true with latest
     let mut all_events: Vec<CalendarEvent> = Vec::new();
     if file_path.exists() {
         if let Ok(content) = fs::read_to_string(file_path) {
-            let mut rest = content.as_str();
-            while let Some(start_obj) = rest.find('{') {
-                let after_start = &rest[start_obj..];
-                if let Some(end_obj) = find_matching_brace(after_start) {
-                    let obj_str = &after_start[..=end_obj];
-                    let is_gcal = obj_str.contains("\"gcal\":true");
+            if let Some(elements) = iter_array_elements(&content) {
+                for obj_str in elements {
+                    let is_gcal = extract_bool_field(obj_str, "gcal").unwrap_or(false);
                     if !is_gcal {
-                        let id = extract_json_num(obj_str, "\"id\":").unwrap_or(0);
-                        let year = extract_json_num(obj_str, "\"year\":").unwrap_or(2026) as u16;
-                        let month = extract_json_num(obj_str, "\"month\":").unwrap_or(10) as u8;
-                        let day = extract_json_num(obj_str, "\"day\":").unwrap_or(1) as u8;
-                        let color_idx = extract_json_num(obj_str, "\"color\":").unwrap_or(0) as u8;
-                        let title = extract_json_str(obj_str, "\"title\":").unwrap_or_default();
-                        let time_str = extract_json_str(obj_str, "\"time\":").unwrap_or_else(|| "All Day".to_string());
+                        let id = extract_i64_field(obj_str, "id").unwrap_or(0) as u32;
+                        let year = extract_i64_field(obj_str, "year").unwrap_or(2026) as u16;
+                        let month = extract_i64_field(obj_str, "month").unwrap_or(1) as u8;
+                        let day = extract_i64_field(obj_str, "day").unwrap_or(1) as u8;
+                        let color_idx = extract_i64_field(obj_str, "color").unwrap_or(0) as u8;
+                        let title = extract_string_field(obj_str, "title").unwrap_or_default();
+                        let time_str = extract_string_field(obj_str, "time")
+                            .unwrap_or_else(|| "All Day".to_string());
                         if !title.is_empty() {
                             all_events.push(CalendarEvent {
                                 id,
@@ -795,29 +647,13 @@ fn merge_gcal_events(file_path: &PathBuf, gcal_events: Vec<CalendarEvent>) {
                             });
                         }
                     }
-                    rest = &after_start[end_obj + 1..];
-                } else {
-                    break;
                 }
             }
         }
     }
 
     all_events.extend(gcal_events);
-
-    // Save back
-    let mut json = String::from("[\n");
-    for (i, e) in all_events.iter().enumerate() {
-        let comma = if i + 1 < all_events.len() { "," } else { "" };
-        let escaped_title = e.title.replace('\\', "\\\\").replace('"', "\\\"");
-        let escaped_time = e.time_str.replace('\\', "\\\\").replace('"', "\\\"");
-        json.push_str(&format!(
-            "  {{\"id\":{},\"year\":{},\"month\":{},\"day\":{},\"color\":{},\"gcal\":{},\"time\":\"{}\",\"title\":\"{}\"}}{}\n",
-            e.id, e.year, e.month, e.day, e.color_idx, e.is_gcal, escaped_time, escaped_title, comma
-        ));
-    }
-    json.push_str("]\n");
-    let _ = fs::write(file_path, json);
+    write_events_atomic(file_path, &all_events);
 }
 
 #[cfg(test)]
@@ -841,7 +677,10 @@ END:VCALENDAR"#;
 
         let events = parse_ics_feed(sample_ics);
         assert_eq!(events.len(), 2);
-        assert_eq!(events[0].title, "Sprint Planning: Architecture and Collaboration: Think, Create, and Collaborate");
+        assert_eq!(
+            events[0].title,
+            "Sprint Planning: Architecture and Collaboration: Think, Create, and Collaborate"
+        );
         assert_eq!(events[0].year, 2026);
         assert_eq!(events[0].month, 11);
         assert_eq!(events[0].day, 11);
@@ -866,10 +705,13 @@ END:VCALENDAR"#;
     }
 
     #[test]
+    #[ignore = "Requires local calendar_sync.txt and live network access"]
     fn test_live_sync_gcal() {
         let app_data = std::env::var("APPDATA").unwrap_or_default();
         let sync_file = if !app_data.is_empty() {
-            std::path::PathBuf::from(&app_data).join("NotDynamicIsland").join("calendar_sync.txt")
+            std::path::PathBuf::from(&app_data)
+                .join("NotDynamicIsland")
+                .join("calendar_sync.txt")
         } else {
             std::path::PathBuf::from("calendar_sync.txt")
         };
@@ -879,7 +721,10 @@ END:VCALENDAR"#;
                 if trimmed.starts_with("https://") {
                     if let Ok(ics) = fetch_url_native(trimmed) {
                         let events = parse_ics_feed(&ics);
-                        assert!(!events.is_empty(), "Should parse events from Google Calendar feed");
+                        assert!(
+                            !events.is_empty(),
+                            "Should parse events from Google Calendar feed"
+                        );
                     }
                     break;
                 }

@@ -3,7 +3,13 @@
 use std::fs;
 use std::path::PathBuf;
 
-pub const WM_APP_TODO_UPDATED: u32 = 0x8005;
+pub const WM_APP_TODO_UPDATED: u32 = crate::platform::messages::WM_APP_TODO_UPDATED;
+
+use crate::platform::json::{
+    escape_json_str, extract_bool_field, extract_i64_field, extract_string_field,
+    iter_array_elements,
+};
+use crate::platform::paths::app_data_dir;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct TodoItem {
@@ -35,12 +41,7 @@ impl TodoList {
         let file_path = if exe_file.exists() {
             exe_file
         } else {
-            let app_data = std::env::var("APPDATA")
-                .map(PathBuf::from)
-                .unwrap_or_else(|_| exe_dir.clone());
-            let island_dir = app_data.join("NotDynamicIsland");
-            let _ = fs::create_dir_all(&island_dir);
-            island_dir.join("tasks.json")
+            app_data_dir().join("tasks.json")
         };
 
         let mut list = Self {
@@ -88,76 +89,31 @@ impl TodoList {
         if self.file_path.exists() {
             if let Ok(content) = fs::read_to_string(&self.file_path) {
                 let mut loaded = Vec::new();
-                let mut rest = content.as_str();
-
-                // Scan each JSON object delimited by balanced { and } outside quoted strings
-                while let Some(start_obj) = rest.find('{') {
-                    let after_start = &rest[start_obj..];
-                    let bytes = after_start.as_bytes();
-                    let mut depth = 0usize;
-                    let mut in_str = false;
-                    let mut escape = false;
-                    let mut end_obj_opt = None;
-                    for (idx, &b) in bytes.iter().enumerate() {
-                        if in_str {
-                            if escape {
-                                escape = false;
-                            } else if b == b'\\' {
-                                escape = true;
-                            } else if b == b'"' {
-                                in_str = false;
-                            }
-                            continue;
-                        }
-                        match b {
-                            b'"' => in_str = true,
-                            b'{' => depth += 1,
-                            b'}' => {
-                                depth = depth.saturating_sub(1);
-                                if depth == 0 {
-                                    end_obj_opt = Some(idx);
-                                    break;
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-
-                    if let Some(end_obj) = end_obj_opt {
-                        let obj_str = &after_start[..=end_obj];
-                        let is_done = obj_str.contains("\"done\":true");
-                        let id = extract_json_num(obj_str, "\"id\":").unwrap_or(0);
-                        let text = extract_json_str(obj_str, "\"text\":\"").unwrap_or_default();
-                        let unescaped = unescape_json_str(&text);
-                        if !unescaped.is_empty() {
+                if let Some(elements) = iter_array_elements(&content) {
+                    for obj_str in elements {
+                        let is_done = extract_bool_field(obj_str, "done").unwrap_or(false);
+                        let id = extract_i64_field(obj_str, "id").unwrap_or(0) as u32;
+                        let text = extract_string_field(obj_str, "text").unwrap_or_default();
+                        if !text.is_empty() {
                             loaded.push(TodoItem {
                                 id,
-                                text: unescaped,
+                                text,
                                 done: is_done,
                             });
                         }
-                        rest = &after_start[end_obj + 1..];
-                    } else {
-                        break;
                     }
                 }
 
-                // If tasks.json exists, ALWAYS honor user's state (even if 0 tasks left)
+                // Always honor persisted tasks.json state (including an empty list).
                 self.items = loaded;
                 self.next_id = self.items.iter().map(|i| i.id).max().unwrap_or(0) + 1;
                 return;
             }
         }
 
-        // Initial default task only for brand-new fresh install
-        self.items = vec![
-            TodoItem {
-                id: 1,
-                text: "testing, clear this task".to_string(),
-                done: false,
-            },
-        ];
-        self.next_id = 2;
+        // Start cleanly with an empty list on fresh installs.
+        self.items = Vec::new();
+        self.next_id = 1;
         self.save();
     }
 
@@ -167,13 +123,7 @@ impl TodoList {
         }
         let mut out = String::from("[\n");
         for (i, item) in self.items.iter().enumerate() {
-            let escaped_text = item
-                .text
-                .replace('\\', "\\\\")
-                .replace('\"', "\\\"")
-                .replace('\n', "\\n")
-                .replace('\r', "\\r")
-                .replace('\t', "\\t");
+            let escaped_text = escape_json_str(&item.text);
             let line = format!(
                 "  {{\"id\":{},\"done\":{},\"text\":\"{}\"}}{}\n",
                 item.id,
@@ -233,60 +183,6 @@ impl TodoList {
     }
 }
 
-fn extract_json_num(line: &str, key: &str) -> Option<u32> {
-    let start = line.find(key)? + key.len();
-    let sub = &line[start..];
-    let end = sub.find([',', '}'])?;
-    sub[..end].trim().parse().ok()
-}
-
-fn extract_json_str(line: &str, key: &str) -> Option<String> {
-    let start = line.find(key)? + key.len();
-    let sub = &line[start..];
-    let mut end = 0;
-    let bytes = sub.as_bytes();
-    let mut escaped = false;
-    while end < bytes.len() {
-        if escaped {
-            escaped = false;
-        } else if bytes[end] == b'\\' {
-            escaped = true;
-        } else if bytes[end] == b'"' {
-            break;
-        }
-        end += 1;
-    }
-    if end <= sub.len() {
-        Some(sub[..end].to_string())
-    } else {
-        None
-    }
-}
-
-fn unescape_json_str(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut chars = s.chars();
-    while let Some(c) = chars.next() {
-        if c == '\\' {
-            match chars.next() {
-                Some('n') => out.push('\n'),
-                Some('r') => out.push('\r'),
-                Some('t') => out.push('\t'),
-                Some('"') => out.push('"'),
-                Some('\\') => out.push('\\'),
-                Some(other) => {
-                    out.push('\\');
-                    out.push(other);
-                }
-                None => out.push('\\'),
-            }
-        } else {
-            out.push(c);
-        }
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -305,20 +201,18 @@ mod tests {
             file_path: test_path.clone(),
         };
 
-        // 1. Initial load creates starter task
+        // 1. Initial load starts cleanly with no default placeholder tasks
         list.load();
-        assert_eq!(list.items.len(), 1);
-        assert_eq!(list.items[0].text, "testing, clear this task");
-        assert!(!list.items[0].done);
+        assert!(list.items.is_empty());
 
         // 2. Add custom tasks with special characters (quotes, braces, backslashes)
-        list.add("Beli kopi & susu \"Enak\"".to_string());
-        list.add("Cek {config} dan \\path".to_string());
-        assert_eq!(list.items.len(), 3);
+        list.add("Buy coffee & milk \"Fresh\"".to_string());
+        list.add("Check {config} and \\path".to_string());
+        assert_eq!(list.items.len(), 2);
 
         // 3. Toggle task done
-        list.toggle(2);
-        assert!(list.items.iter().find(|i| i.id == 2).unwrap().done);
+        list.toggle(1);
+        assert!(list.items.iter().find(|i| i.id == 1).unwrap().done);
 
         // 4. Reload from disk into a fresh instance
         let mut reloaded = TodoList {
@@ -331,11 +225,11 @@ mod tests {
         };
         reloaded.load();
 
-        assert_eq!(reloaded.items.len(), 3);
-        assert_eq!(reloaded.items[1].text, "Beli kopi & susu \"Enak\"");
-        assert!(reloaded.items[1].done);
-        assert_eq!(reloaded.items[2].text, "Cek {config} dan \\path");
-        assert!(!reloaded.items[2].done);
+        assert_eq!(reloaded.items.len(), 2);
+        assert_eq!(reloaded.items[0].text, "Buy coffee & milk \"Fresh\"");
+        assert!(reloaded.items[0].done);
+        assert_eq!(reloaded.items[1].text, "Check {config} and \\path");
+        assert!(!reloaded.items[1].done);
 
         // 5. Test clear done
         reloaded.clear_done();
@@ -359,9 +253,21 @@ mod tests {
     fn test_todo_scrolling() {
         let mut list = TodoList {
             items: vec![
-                TodoItem { id: 1, text: "Task 1".to_string(), done: false },
-                TodoItem { id: 2, text: "Task 2".to_string(), done: false },
-                TodoItem { id: 3, text: "Task 3".to_string(), done: false },
+                TodoItem {
+                    id: 1,
+                    text: "Task 1".to_string(),
+                    done: false,
+                },
+                TodoItem {
+                    id: 2,
+                    text: "Task 2".to_string(),
+                    done: false,
+                },
+                TodoItem {
+                    id: 3,
+                    text: "Task 3".to_string(),
+                    done: false,
+                },
             ],
             next_id: 4,
             scroll_offset: 0,

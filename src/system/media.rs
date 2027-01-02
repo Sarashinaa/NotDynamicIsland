@@ -11,27 +11,24 @@ use crate::system::artwork::ArtworkManager;
 use crate::system::lyrics::{LyricsManager, SyncedLyrics};
 
 use windows::Media::Control::{
-    GlobalSystemMediaTransportControlsSession,
-    GlobalSystemMediaTransportControlsSessionManager,
+    GlobalSystemMediaTransportControlsSession, GlobalSystemMediaTransportControlsSessionManager,
     GlobalSystemMediaTransportControlsSessionPlaybackStatus,
 };
-use windows::core::PWSTR;
-use windows::Win32::Foundation::{CloseHandle, BOOL, HWND, LPARAM, WPARAM};
-use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
-use windows::Win32::System::Threading::{
-    GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT,
-    PROCESS_QUERY_LIMITED_INFORMATION,
-};
+use windows::Win32::Foundation::{BOOL, HWND, LPARAM, WPARAM};
+use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    keybd_event, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, VK_MEDIA_NEXT_TRACK,
-    VK_MEDIA_PLAY_PAUSE, VK_MEDIA_PREV_TRACK,
+    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE,
+    VK_MEDIA_PREV_TRACK, keybd_event,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetClassNameW, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible,
     PostMessageW,
 };
 
-pub const WM_APP_MEDIA_CHANGED: u32 = 0x8002;
+use crate::platform::com::ComGuard;
+use crate::platform::win32::query_process_image_path;
+
+pub const WM_APP_MEDIA_CHANGED: u32 = crate::platform::messages::WM_APP_MEDIA_CHANGED;
 
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_WICPixelFormat32bppBGRA, IWICBitmapScaler, IWICFormatConverter,
@@ -147,11 +144,18 @@ fn read_gsmtc_timeline_and_rate(
     (pos_f64, dur_f64, rate)
 }
 
-pub(crate) fn decode_image_wic(buffer: &[u8], target_w: usize, target_h: usize) -> Option<(Vec<u32>, usize, usize)> {
+pub(crate) fn decode_image_wic(
+    buffer: &[u8],
+    target_w: usize,
+    target_h: usize,
+) -> Option<(Vec<u32>, usize, usize)> {
     unsafe {
-        let factory: IWICImagingFactory =
-            windows::Win32::System::Com::CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)
-                .ok()?;
+        let factory: IWICImagingFactory = windows::Win32::System::Com::CoCreateInstance(
+            &CLSID_WICImagingFactory,
+            None,
+            CLSCTX_INPROC_SERVER,
+        )
+        .ok()?;
         let stream = factory.CreateStream().ok()?;
         stream.InitializeFromMemory(buffer).ok()?;
 
@@ -162,7 +166,12 @@ pub(crate) fn decode_image_wic(buffer: &[u8], target_w: usize, target_h: usize) 
 
         let scaler: IWICBitmapScaler = factory.CreateBitmapScaler().ok()?;
         scaler
-            .Initialize(&frame, target_w as u32, target_h as u32, WICBitmapInterpolationModeFant)
+            .Initialize(
+                &frame,
+                target_w as u32,
+                target_h as u32,
+                WICBitmapInterpolationModeFant,
+            )
             .ok()?;
 
         let converter: IWICFormatConverter = factory.CreateFormatConverter().ok()?;
@@ -237,14 +246,13 @@ impl MediaController {
         let artwork_mgr = self.artwork_mgr.clone();
 
         thread::spawn(move || {
-            unsafe {
-                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-            }
+            let _com = ComGuard::init_mta();
 
             let mut last_info = MediaTrackInfo::default();
             let mut last_clock_anchor: Option<(String, String, f64, Instant, f64, bool)> = None;
             let mut reconfirm_backward_drift = false;
-            let mut cached_artwork: Option<(String, String, Option<Vec<u32>>, usize, usize)> = None;
+            type CachedArtwork = (String, String, Option<Vec<u32>>, usize, usize);
+            let mut cached_artwork: Option<CachedArtwork> = None;
             let mut gsmtc_manager: Option<GlobalSystemMediaTransportControlsSessionManager> =
                 GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
                     .ok()
@@ -255,9 +263,10 @@ impl MediaController {
                 let mut found_session: Option<GlobalSystemMediaTransportControlsSession> = None;
 
                 if gsmtc_manager.is_none() {
-                    gsmtc_manager = GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
-                        .ok()
-                        .and_then(|op| op.get().ok());
+                    gsmtc_manager =
+                        GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
+                            .ok()
+                            .and_then(|op| op.get().ok());
                 }
 
                 // 1. Try WinRT GSMTC
@@ -270,9 +279,18 @@ impl MediaController {
 
                                 if let Ok(props_op) = s.TryGetMediaPropertiesAsync() {
                                     if let Ok(props) = props_op.get() {
-                                        let title = props.Title().map(|t| t.to_string_lossy()).unwrap_or_default();
-                                        let artist = props.Artist().map(|a| a.to_string_lossy()).unwrap_or_default();
-                                        let album = props.AlbumTitle().map(|a| a.to_string_lossy()).unwrap_or_default();
+                                        let title = props
+                                            .Title()
+                                            .map(|t| t.to_string_lossy())
+                                            .unwrap_or_default();
+                                        let artist = props
+                                            .Artist()
+                                            .map(|a| a.to_string_lossy())
+                                            .unwrap_or_default();
+                                        let album = props
+                                            .AlbumTitle()
+                                            .map(|a| a.to_string_lossy())
+                                            .unwrap_or_default();
 
                                         let (pos_f64, dur_f64, rate) =
                                             read_gsmtc_timeline_and_rate(&s, &info, is_playing);
@@ -280,25 +298,54 @@ impl MediaController {
                                         let dur_secs = dur_f64.floor().max(0.0) as u32;
 
                                         if !title.is_empty() {
-                                            let (artwork_pixels, artwork_w, artwork_h) = match &cached_artwork {
-                                                Some((t, a, Some(art), w, h)) if t == &title && a == &artist => {
-                                                    (Some(art.clone()), *w, *h)
-                                                }
-                                                _ => {
-                                                    let decoded = extract_artwork_from_props(&props);
-                                                    if let Some((p, w, h)) = decoded {
-                                                        cached_artwork = Some((title.clone(), artist.clone(), Some(p.clone()), w, h));
-                                                        (Some(p), w, h)
-                                                    } else if let Some((p, w, h)) = artwork_mgr.get_cached(&title) {
-                                                        cached_artwork = Some((title.clone(), artist.clone(), Some(p.clone()), w, h));
-                                                        (Some(p), w, h)
-                                                    } else {
-                                                        artwork_mgr.fetch_for_media(hwnd_raw, &title, &artist, info_arc.clone());
-                                                        cached_artwork = Some((title.clone(), artist.clone(), None, 0, 0));
-                                                        (None, 0, 0)
+                                            let (artwork_pixels, artwork_w, artwork_h) =
+                                                match &cached_artwork {
+                                                    Some((t, a, Some(art), w, h))
+                                                        if t == &title && a == &artist =>
+                                                    {
+                                                        (Some(art.clone()), *w, *h)
                                                     }
-                                                }
-                                            };
+                                                    _ => {
+                                                        let decoded =
+                                                            extract_artwork_from_props(&props);
+                                                        if let Some((p, w, h)) = decoded {
+                                                            cached_artwork = Some((
+                                                                title.clone(),
+                                                                artist.clone(),
+                                                                Some(p.clone()),
+                                                                w,
+                                                                h,
+                                                            ));
+                                                            (Some(p), w, h)
+                                                        } else if let Some((p, w, h)) =
+                                                            artwork_mgr.get_cached(&title)
+                                                        {
+                                                            cached_artwork = Some((
+                                                                title.clone(),
+                                                                artist.clone(),
+                                                                Some(p.clone()),
+                                                                w,
+                                                                h,
+                                                            ));
+                                                            (Some(p), w, h)
+                                                        } else {
+                                                            artwork_mgr.fetch_for_media(
+                                                                hwnd_raw,
+                                                                &title,
+                                                                &artist,
+                                                                info_arc.clone(),
+                                                            );
+                                                            cached_artwork = Some((
+                                                                title.clone(),
+                                                                artist.clone(),
+                                                                None,
+                                                                0,
+                                                                0,
+                                                            ));
+                                                            (None, 0, 0)
+                                                        }
+                                                    }
+                                                };
 
                                             let source_app_id = s
                                                 .SourceAppUserModelId()
@@ -343,9 +390,18 @@ impl MediaController {
 
                                 if let Ok(props_op) = cur.TryGetMediaPropertiesAsync() {
                                     if let Ok(props) = props_op.get() {
-                                        let title = props.Title().map(|t| t.to_string_lossy()).unwrap_or_default();
-                                        let artist = props.Artist().map(|a| a.to_string_lossy()).unwrap_or_default();
-                                        let album = props.AlbumTitle().map(|a| a.to_string_lossy()).unwrap_or_default();
+                                        let title = props
+                                            .Title()
+                                            .map(|t| t.to_string_lossy())
+                                            .unwrap_or_default();
+                                        let artist = props
+                                            .Artist()
+                                            .map(|a| a.to_string_lossy())
+                                            .unwrap_or_default();
+                                        let album = props
+                                            .AlbumTitle()
+                                            .map(|a| a.to_string_lossy())
+                                            .unwrap_or_default();
 
                                         let (pos_f64, dur_f64, rate) =
                                             read_gsmtc_timeline_and_rate(&cur, &info, is_playing);
@@ -353,25 +409,54 @@ impl MediaController {
                                         let dur_secs = dur_f64.floor().max(0.0) as u32;
 
                                         if !title.is_empty() {
-                                            let (artwork_pixels, artwork_w, artwork_h) = match &cached_artwork {
-                                                Some((t, a, Some(art), w, h)) if t == &title && a == &artist => {
-                                                    (Some(art.clone()), *w, *h)
-                                                }
-                                                _ => {
-                                                    let decoded = extract_artwork_from_props(&props);
-                                                    if let Some((p, w, h)) = decoded {
-                                                        cached_artwork = Some((title.clone(), artist.clone(), Some(p.clone()), w, h));
-                                                        (Some(p), w, h)
-                                                    } else if let Some((p, w, h)) = artwork_mgr.get_cached(&title) {
-                                                        cached_artwork = Some((title.clone(), artist.clone(), Some(p.clone()), w, h));
-                                                        (Some(p), w, h)
-                                                    } else {
-                                                        artwork_mgr.fetch_for_media(hwnd_raw, &title, &artist, info_arc.clone());
-                                                        cached_artwork = Some((title.clone(), artist.clone(), None, 0, 0));
-                                                        (None, 0, 0)
+                                            let (artwork_pixels, artwork_w, artwork_h) =
+                                                match &cached_artwork {
+                                                    Some((t, a, Some(art), w, h))
+                                                        if t == &title && a == &artist =>
+                                                    {
+                                                        (Some(art.clone()), *w, *h)
                                                     }
-                                                }
-                                            };
+                                                    _ => {
+                                                        let decoded =
+                                                            extract_artwork_from_props(&props);
+                                                        if let Some((p, w, h)) = decoded {
+                                                            cached_artwork = Some((
+                                                                title.clone(),
+                                                                artist.clone(),
+                                                                Some(p.clone()),
+                                                                w,
+                                                                h,
+                                                            ));
+                                                            (Some(p), w, h)
+                                                        } else if let Some((p, w, h)) =
+                                                            artwork_mgr.get_cached(&title)
+                                                        {
+                                                            cached_artwork = Some((
+                                                                title.clone(),
+                                                                artist.clone(),
+                                                                Some(p.clone()),
+                                                                w,
+                                                                h,
+                                                            ));
+                                                            (Some(p), w, h)
+                                                        } else {
+                                                            artwork_mgr.fetch_for_media(
+                                                                hwnd_raw,
+                                                                &title,
+                                                                &artist,
+                                                                info_arc.clone(),
+                                                            );
+                                                            cached_artwork = Some((
+                                                                title.clone(),
+                                                                artist.clone(),
+                                                                None,
+                                                                0,
+                                                                0,
+                                                            ));
+                                                            (None, 0, 0)
+                                                        }
+                                                    }
+                                                };
 
                                             let source_app_id = cur
                                                 .SourceAppUserModelId()
@@ -418,10 +503,19 @@ impl MediaController {
                 }
 
                 // If media title or artist changed, trigger lyrics and artwork fetch
-                if detected.has_media && (!detected.title.is_empty() && (detected.title != last_info.title || detected.artist != last_info.artist)) {
+                if detected.has_media
+                    && (!detected.title.is_empty()
+                        && (detected.title != last_info.title
+                            || detected.artist != last_info.artist))
+                {
                     lyrics_mgr.fetch_for_track(&detected.title, &detected.artist);
                     if detected.artwork_pixels.is_none() {
-                        artwork_mgr.fetch_for_media(hwnd_raw, &detected.title, &detected.artist, info_arc.clone());
+                        artwork_mgr.fetch_for_media(
+                            hwnd_raw,
+                            &detected.title,
+                            &detected.artist,
+                            info_arc.clone(),
+                        );
                     }
                 }
 
@@ -440,7 +534,9 @@ impl MediaController {
 
                 let clock_drift = match &last_clock_anchor {
                     Some((lt, la, anch_pos, anch_t, anch_rate, was_playing))
-                        if *lt == detected.title && *la == detected.artist && *was_playing == detected.is_playing =>
+                        if *lt == detected.title
+                            && *la == detected.artist
+                            && *was_playing == detected.is_playing =>
                     {
                         let predicted = if detected.is_playing {
                             anch_pos + anch_t.elapsed().as_secs_f64() * (*anch_rate)
@@ -511,43 +607,74 @@ impl MediaController {
         last_version: u64,
         last_idx: Option<usize>,
     ) -> Option<(u64, Option<(usize, String)>)> {
-        self.lyrics_mgr
-            .get_active_line_if_changed(position_secs, show_romaji, last_version, last_idx)
+        self.lyrics_mgr.get_active_line_if_changed(
+            position_secs,
+            show_romaji,
+            last_version,
+            last_idx,
+        )
     }
 
     pub fn toggle_play_pause(&self) {
-        if let Ok(lock) = self.session.lock() {
-            if let Some(sess) = &*lock {
-                let _ = sess.TryTogglePlayPauseAsync();
+        let handled = self
+            .session
+            .lock()
+            .ok()
+            .and_then(|lock| lock.as_ref().map(|s| s.TryTogglePlayPauseAsync().is_ok()))
+            .unwrap_or(false);
+        if !handled {
+            // SAFETY: Synthesizes global media play/pause key only when no GSMTC session handled it.
+            unsafe {
+                keybd_event(VK_MEDIA_PLAY_PAUSE.0 as u8, 0, KEYEVENTF_EXTENDEDKEY, 0);
+                keybd_event(
+                    VK_MEDIA_PLAY_PAUSE.0 as u8,
+                    0,
+                    KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP,
+                    0,
+                );
             }
-        }
-        unsafe {
-            keybd_event(VK_MEDIA_PLAY_PAUSE.0 as u8, 0, KEYEVENTF_EXTENDEDKEY, 0);
-            keybd_event(VK_MEDIA_PLAY_PAUSE.0 as u8, 0, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP, 0);
         }
     }
 
     pub fn skip_next(&self) {
-        if let Ok(lock) = self.session.lock() {
-            if let Some(sess) = &*lock {
-                let _ = sess.TrySkipNextAsync();
+        let handled = self
+            .session
+            .lock()
+            .ok()
+            .and_then(|lock| lock.as_ref().map(|s| s.TrySkipNextAsync().is_ok()))
+            .unwrap_or(false);
+        if !handled {
+            // SAFETY: Synthesizes global next-track key only when no GSMTC session handled it.
+            unsafe {
+                keybd_event(VK_MEDIA_NEXT_TRACK.0 as u8, 0, KEYEVENTF_EXTENDEDKEY, 0);
+                keybd_event(
+                    VK_MEDIA_NEXT_TRACK.0 as u8,
+                    0,
+                    KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP,
+                    0,
+                );
             }
-        }
-        unsafe {
-            keybd_event(VK_MEDIA_NEXT_TRACK.0 as u8, 0, KEYEVENTF_EXTENDEDKEY, 0);
-            keybd_event(VK_MEDIA_NEXT_TRACK.0 as u8, 0, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP, 0);
         }
     }
 
     pub fn skip_previous(&self) {
-        if let Ok(lock) = self.session.lock() {
-            if let Some(sess) = &*lock {
-                let _ = sess.TrySkipPreviousAsync();
+        let handled = self
+            .session
+            .lock()
+            .ok()
+            .and_then(|lock| lock.as_ref().map(|s| s.TrySkipPreviousAsync().is_ok()))
+            .unwrap_or(false);
+        if !handled {
+            // SAFETY: Synthesizes global previous-track key only when no GSMTC session handled it.
+            unsafe {
+                keybd_event(VK_MEDIA_PREV_TRACK.0 as u8, 0, KEYEVENTF_EXTENDEDKEY, 0);
+                keybd_event(
+                    VK_MEDIA_PREV_TRACK.0 as u8,
+                    0,
+                    KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP,
+                    0,
+                );
             }
-        }
-        unsafe {
-            keybd_event(VK_MEDIA_PREV_TRACK.0 as u8, 0, KEYEVENTF_EXTENDEDKEY, 0);
-            keybd_event(VK_MEDIA_PREV_TRACK.0 as u8, 0, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP, 0);
         }
     }
 
@@ -573,32 +700,9 @@ impl Drop for MediaController {
 }
 
 fn query_process_exe_basename(pid: u32) -> Option<String> {
-    if pid == 0 {
-        return None;
-    }
-    unsafe {
-        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
-        let mut buf = [0u16; 260];
-        let mut len = buf.len() as u32;
-        let ok = QueryFullProcessImageNameW(
-            handle,
-            PROCESS_NAME_FORMAT(0),
-            PWSTR(buf.as_mut_ptr()),
-            &mut len,
-        )
-        .is_ok();
-        let _ = CloseHandle(handle);
-        if !ok || len == 0 {
-            return None;
-        }
-        let path = String::from_utf16_lossy(&buf[..len as usize]).to_ascii_lowercase();
-        let name = path.rsplit(['\\', '/']).next().unwrap_or("").to_string();
-        if name.is_empty() {
-            None
-        } else {
-            Some(name)
-        }
-    }
+    let path = query_process_image_path(pid)?.to_ascii_lowercase();
+    let name = path.rsplit(['\\', '/']).next().unwrap_or("").to_string();
+    if name.is_empty() { None } else { Some(name) }
 }
 
 /// Verifies whether `pid` belongs to `spotify.exe` so non-Spotify Chromium/Electron windows are ignored.
@@ -615,7 +719,10 @@ fn scan_media_windows() -> Option<MediaTrackInfo> {
     }
 
     let my_pid = unsafe { GetCurrentProcessId() };
-    let mut result = ScanResult { track: None, my_pid };
+    let mut result = ScanResult {
+        track: None,
+        my_pid,
+    };
 
     unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
         let res_ptr = lparam.0 as *mut ScanResult;
@@ -644,7 +751,10 @@ fn scan_media_windows() -> Option<MediaTrackInfo> {
 
                 // 1. Spotify Window: class Chrome_WidgetWin_0 belonging specifically to spotify.exe
                 if class_name.contains("Chrome_WidgetWin_0") && is_spotify_process(wnd_pid) {
-                    if lower == "spotify" || lower.starts_with("spotify free") || lower.starts_with("spotify premium") {
+                    if lower == "spotify"
+                        || lower.starts_with("spotify free")
+                        || lower.starts_with("spotify premium")
+                    {
                         // Spotify is open but stopped/idle - not playing any song!
                         return BOOL(1);
                     }
@@ -682,7 +792,8 @@ fn scan_media_windows() -> Option<MediaTrackInfo> {
                                 album: "YouTube".to_string(),
                                 is_playing: true,
                                 has_media: true,
-                                source_app_id: query_process_exe_basename(wnd_pid).unwrap_or_default(),
+                                source_app_id: query_process_exe_basename(wnd_pid)
+                                    .unwrap_or_default(),
                                 source_pid: Some(wnd_pid),
                                 ..Default::default()
                             });

@@ -11,10 +11,11 @@ use windows::Win32::NetworkManagement::IpHelper::{
 };
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
-pub const WM_APP_NETWORK_CHANGED: u32 = 0x800B;
-pub const WM_APP_TIME_TICK: u32 = 0x800E;
-pub const WM_APP_NETWORK_TOPOLOGY_CHANGED: u32 = 0x8018;
-pub const WM_APP_TRAY_NETWORK_CHANGED: u32 = 0x8028;
+pub const WM_APP_NETWORK_CHANGED: u32 = crate::platform::messages::WM_APP_NETWORK_CHANGED;
+pub const WM_APP_TIME_TICK: u32 = crate::platform::messages::WM_APP_TIME_TICK;
+pub const WM_APP_NETWORK_TOPOLOGY_CHANGED: u32 =
+    crate::platform::messages::WM_APP_NETWORK_TOPOLOGY_CHANGED;
+pub const WM_APP_TRAY_NETWORK_CHANGED: u32 = crate::platform::messages::WM_APP_TRAY_NETWORK_CHANGED;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum NetworkConnectionKind {
@@ -45,7 +46,11 @@ impl NetworkConnectionKind {
 }
 
 #[inline]
-pub fn resolve_connection_kind(has_ipv4: bool, has_wifi: bool, has_eth: bool) -> NetworkConnectionKind {
+pub fn resolve_connection_kind(
+    has_ipv4: bool,
+    has_wifi: bool,
+    has_eth: bool,
+) -> NetworkConnectionKind {
     if !has_ipv4 {
         NetworkConnectionKind::Offline
     } else if has_wifi {
@@ -108,8 +113,8 @@ fn query_total_octets_and_adapters() -> (u64, u64, bool, bool) {
         for entry in entries_slice {
             // Check if operational and not loopback (IF_TYPE_SOFTWARE_LOOPBACK = 24)
             if entry.OperStatus.0 == 1 && entry.Type != 24 {
-                total_in += entry.InOctets;
-                total_out += entry.OutOctets;
+                total_in = total_in.wrapping_add(entry.InOctets);
+                total_out = total_out.wrapping_add(entry.OutOctets);
                 if entry.Type == 71 {
                     has_wifi = true;
                 } else if entry.Type == 6 {
@@ -145,7 +150,7 @@ pub fn query_ipv4_fingerprint() -> u64 {
             return 0;
         }
 
-        let mut buf = vec![0u32; (size as usize + 3) / 4];
+        let mut buf = vec![0u32; (size as usize).div_ceil(4)];
         let mut actual_size = (buf.len() * 4) as u32;
         let table_ptr = buf.as_mut_ptr() as *mut MIB_IPADDRTABLE;
         if GetIpAddrTable(Some(table_ptr), &mut actual_size, false) != 0 {
@@ -154,7 +159,9 @@ pub fn query_ipv4_fingerprint() -> u64 {
 
         let count = (*table_ptr).dwNumEntries as usize;
         let header_bytes = std::mem::offset_of!(MIB_IPADDRTABLE, table);
-        if header_bytes + count.saturating_mul(std::mem::size_of::<MIB_IPADDRROW_XP>()) > buf.len() * 4 {
+        if header_bytes + count.saturating_mul(std::mem::size_of::<MIB_IPADDRROW_XP>())
+            > buf.len() * 4
+        {
             return 0;
         }
 
@@ -222,16 +229,15 @@ impl NetworkListener {
         let kind_arc = Arc::clone(&self.connection_kind);
         let hwnd_val = hwnd.0 as usize;
 
-        thread::Builder::new()
+        if thread::Builder::new()
             .name("network-monitor".to_string())
             .spawn(move || {
                 let hwnd = HWND(hwnd_val as *mut _);
                 let (mut prev_in, mut prev_out, _, _) = query_total_octets_and_adapters();
                 let mut prev_time = Instant::now();
                 let mut was_download_active = false;
-                let mut prev_minute = unsafe {
-                    windows::Win32::System::SystemInformation::GetLocalTime().wMinute
-                };
+                let mut prev_minute =
+                    unsafe { windows::Win32::System::SystemInformation::GetLocalTime().wMinute };
                 let mut last_ip_fp = query_ipv4_fingerprint();
                 let mut prev_kind = kind_arc.load(Ordering::Relaxed);
                 let mut topology_ticks: u8 = 0;
@@ -266,7 +272,8 @@ impl NetworkListener {
                     let is_download_active = down_rate >= MIN_DOWNLOAD_THRESHOLD_BYTES;
                     if is_download_active || was_download_active {
                         unsafe {
-                            let _ = PostMessageW(hwnd, WM_APP_NETWORK_CHANGED, WPARAM(0), LPARAM(0));
+                            let _ =
+                                PostMessageW(hwnd, WM_APP_NETWORK_CHANGED, WPARAM(0), LPARAM(0));
                         }
                     }
                     was_download_active = is_download_active;
@@ -287,7 +294,12 @@ impl NetworkListener {
                         pending_topology_notify -= 1;
                         if pending_topology_notify == 0 {
                             unsafe {
-                                let _ = PostMessageW(hwnd, WM_APP_NETWORK_TOPOLOGY_CHANGED, WPARAM(0), LPARAM(0));
+                                let _ = PostMessageW(
+                                    hwnd,
+                                    WM_APP_NETWORK_TOPOLOGY_CHANGED,
+                                    WPARAM(0),
+                                    LPARAM(0),
+                                );
                             }
                         }
                     }
@@ -302,7 +314,8 @@ impl NetworkListener {
                         }
                     }
 
-                    let cur_kind = resolve_connection_kind(last_ip_fp != 0, has_wifi, has_eth).as_u8();
+                    let cur_kind =
+                        resolve_connection_kind(last_ip_fp != 0, has_wifi, has_eth).as_u8();
                     if cur_kind != prev_kind {
                         prev_kind = cur_kind;
                         kind_arc.store(cur_kind, Ordering::Relaxed);
@@ -317,7 +330,10 @@ impl NetworkListener {
                     }
                 }
             })
-            .expect("Failed to spawn network monitor thread");
+            .is_err()
+        {
+            self.running.store(false, Ordering::SeqCst);
+        }
     }
 
     #[allow(dead_code)]

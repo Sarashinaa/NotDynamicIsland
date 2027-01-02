@@ -3,14 +3,12 @@
 //! 1. Instant offline Korean Hangul mathematical decomposition (0 ms, 0 bytes RAM overhead)
 //! 2. Instant offline Japanese Hiragana & Katakana transliteration table with sokuon/yōon support
 //! 3. Background Google Translate transliteration (`dt=rm`) for context-aware Japanese Kanji readings
+//!
 //! 100% free, zero external crates, ultra-low resource usage (< 10 MB RAM).
 
-use windows::core::{w, PCWSTR};
-use windows::Win32::Networking::WinHttp::{
-    WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpReadData,
-    WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetTimeouts,
-    WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_FLAG_SECURE,
-};
+use crate::platform::http::{DEFAULT_USER_AGENT, http_get_text};
+use crate::platform::json::parse_json_string_at;
+use crate::platform::url::url_encode;
 
 /// Returns true if the text contains Japanese (Kanji, Hiragana, Katakana) or Korean (Hangul).
 pub fn contains_cjk_or_hangul(text: &str) -> bool {
@@ -32,15 +30,18 @@ pub fn contains_cjk_or_hangul(text: &str) -> bool {
 // ---------------------------------------------------------------------------
 
 const HANGUL_CHOSEONG: [&str; 19] = [
-    "g", "kk", "n", "d", "tt", "r", "m", "b", "pp", "s", "ss", "", "j", "jj", "ch", "k", "t", "p", "h"
+    "g", "kk", "n", "d", "tt", "r", "m", "b", "pp", "s", "ss", "", "j", "jj", "ch", "k", "t", "p",
+    "h",
 ];
 
 const HANGUL_JUNGSEONG: [&str; 21] = [
-    "a", "ae", "ya", "yae", "eo", "e", "yeo", "ye", "o", "wa", "wae", "oe", "yo", "u", "wo", "we", "wi", "yu", "eu", "ui", "i"
+    "a", "ae", "ya", "yae", "eo", "e", "yeo", "ye", "o", "wa", "wae", "oe", "yo", "u", "wo", "we",
+    "wi", "yu", "eu", "ui", "i",
 ];
 
 const HANGUL_JONGSEONG: [&str; 28] = [
-    "", "k", "k", "ks", "n", "nj", "nh", "t", "l", "lg", "lm", "lb", "ls", "lt", "lp", "lh", "m", "p", "bs", "s", "ss", "ng", "j", "ch", "k", "t", "p", "h"
+    "", "k", "k", "ks", "n", "nj", "nh", "t", "l", "lg", "lm", "lb", "ls", "lt", "lp", "lh", "m",
+    "p", "bs", "s", "ss", "ng", "j", "ch", "k", "t", "p", "h",
 ];
 
 /// Converts Hangul syllables into standard Revised Romanization of Korean.
@@ -125,10 +126,6 @@ fn romanize_kana_chunk(chars: &[char], i: &mut usize) -> Option<String> {
             ('ふ', 'ぃ') => Some("fi"),
             ('ふ', 'ぇ') => Some("fe"),
             ('ふ', 'ぉ') => Some("fo"),
-            ('ヴ', 'ぁ') => Some("va"),
-            ('ヴ', 'ぃ') => Some("vi"),
-            ('ヴ', 'ぇ') => Some("ve"),
-            ('ヴ', 'ぉ') => Some("vo"),
             _ => None,
         };
         if let Some(s) = combo {
@@ -139,22 +136,82 @@ fn romanize_kana_chunk(chars: &[char], i: &mut usize) -> Option<String> {
 
     let c = to_hiragana(chars[*i]);
     let single = match c {
-        'あ' => "a", 'い' => "i", 'う' => "u", 'え' => "e", 'お' => "o",
-        'か' => "ka", 'き' => "ki", 'く' => "ku", 'け' => "ke", 'こ' => "ko",
-        'さ' => "sa", 'し' => "shi", 'す' => "su", 'せ' => "se", 'そ' => "so",
-        'た' => "ta", 'ち' => "chi", 'つ' => "tsu", 'て' => "te", 'と' => "to",
-        'な' => "na", 'に' => "ni", 'ぬ' => "nu", 'ね' => "ne", 'の' => "no",
-        'は' => "ha", 'ひ' => "hi", 'ふ' => "fu", 'へ' => "he", 'ほ' => "ho",
-        'ま' => "ma", 'み' => "mi", 'む' => "mu", 'め' => "me", 'も' => "mo",
-        'や' => "ya", 'ゆ' => "yu", 'よ' => "yo",
-        'ら' => "ra", 'り' => "ri", 'る' => "ru", 'れ' => "re", 'ろ' => "ro",
-        'わ' => "wa", 'を' => "wo", 'ん' => "n",
-        'が' => "ga", 'ぎ' => "gi", 'ぐ' => "gu", 'げ' => "ge", 'ご' => "go",
-        'ざ' => "za", 'じ' => "ji", 'ず' => "zu", 'ぜ' => "ze", 'ぞ' => "zo",
-        'だ' => "da", 'ぢ' => "ji", 'づ' => "zu", 'デ' | 'で' => "de", 'ど' => "do",
-        'ば' => "ba", 'び' => "bi", 'ぶ' => "bu", 'べ' => "be", 'ぼ' => "bo",
-        'ぱ' => "pa", 'ぴ' => "pi", 'ぷ' => "pu", 'ぺ' => "pe", 'ぽ' => "po",
-        'ぁ' => "a", 'ぃ' => "i", 'ぅ' => "u", 'ぇ' => "e", 'ぉ' => "o",
+        'あ' => "a",
+        'い' => "i",
+        'う' => "u",
+        'え' => "e",
+        'お' => "o",
+        'か' => "ka",
+        'き' => "ki",
+        'く' => "ku",
+        'け' => "ke",
+        'こ' => "ko",
+        'さ' => "sa",
+        'し' => "shi",
+        'す' => "su",
+        'せ' => "se",
+        'そ' => "so",
+        'た' => "ta",
+        'ち' => "chi",
+        'つ' => "tsu",
+        'て' => "te",
+        'と' => "to",
+        'な' => "na",
+        'に' => "ni",
+        'ぬ' => "nu",
+        'ね' => "ne",
+        'の' => "no",
+        'は' => "ha",
+        'ひ' => "hi",
+        'ふ' => "fu",
+        'へ' => "he",
+        'ほ' => "ho",
+        'ま' => "ma",
+        'み' => "mi",
+        'む' => "mu",
+        'め' => "me",
+        'も' => "mo",
+        'や' => "ya",
+        'ゆ' => "yu",
+        'よ' => "yo",
+        'ら' => "ra",
+        'り' => "ri",
+        'る' => "ru",
+        'れ' => "re",
+        'ろ' => "ro",
+        'わ' => "wa",
+        'を' => "wo",
+        'ん' => "n",
+        'が' => "ga",
+        'ぎ' => "gi",
+        'ぐ' => "gu",
+        'げ' => "ge",
+        'ご' => "go",
+        'ざ' => "za",
+        'じ' => "ji",
+        'ず' => "zu",
+        'ぜ' => "ze",
+        'ぞ' => "zo",
+        'だ' => "da",
+        'ぢ' => "ji",
+        'づ' => "zu",
+        'で' => "de",
+        'ど' => "do",
+        'ば' => "ba",
+        'び' => "bi",
+        'ぶ' => "bu",
+        'べ' => "be",
+        'ぼ' => "bo",
+        'ぱ' => "pa",
+        'ぴ' => "pi",
+        'ぷ' => "pu",
+        'ぺ' => "pe",
+        'ぽ' => "po",
+        'ぁ' => "a",
+        'ぃ' => "i",
+        'ぅ' => "u",
+        'ぇ' => "e",
+        'ぉ' => "o",
         'っ' => "", // Sokuon (geminate consonant)
         'ゔ' => "vu",
         'ー' => "-",
@@ -278,47 +335,14 @@ pub fn offline_romanize(text: &str) -> String {
 // 3. Online Google Transliteration Engine (dt=rm) via Native WinHTTP
 // ---------------------------------------------------------------------------
 
-fn url_encode(s: &str) -> String {
-    let mut out = String::new();
-    for b in s.bytes() {
-        match b {
-            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(b as char)
-            }
-            b' ' => out.push_str("%20"),
-            _ => out.push_str(&format!("%{:02X}", b)),
-        }
-    }
-    out
-}
-
 /// Extracts romanization string from Google Translate response
 fn extract_google_romanization(json: &str) -> Option<String> {
     let marker = "[null,null,null,\"";
-    if let Some(pos) = json.find(marker) {
-        let after = &json[pos + marker.len()..];
-        let mut end = 0;
-        let bytes = after.as_bytes();
-        while end < bytes.len() {
-            if bytes[end] == b'"' && (end == 0 || bytes[end - 1] != b'\\') {
-                break;
-            }
-            end += 1;
-        }
-        if end > 0 && end <= after.len() {
-            let extracted = &after[..end];
-            let clean = extracted
-                .replace(r#"\""#, "\"")
-                .replace(r"\\", "\\")
-                .replace(r"\n", " ")
-                .trim()
-                .to_string();
-            if !clean.is_empty() {
-                return Some(clean);
-            }
-        }
-    }
-    None
+    let pos = json.find(marker)?;
+    let quote_start = pos + marker.len() - 1;
+    let (decoded, _) = parse_json_string_at(json, quote_start)?;
+    let clean = decoded.replace('\n', " ").trim().to_string();
+    if clean.is_empty() { None } else { Some(clean) }
 }
 
 /// Splits translated response that was batched with the `^^^` delimiter
@@ -359,79 +383,18 @@ fn fetch_google_romaji_batch(lines: &[String]) -> Vec<String> {
     let joined = lines.join(" ^^^ ");
     let enc = url_encode(&joined);
 
-    // Primary: dict-chrome-ex (generous rate limits, official extension client)
+    // Primary: dict-chrome-ex (official extension client)
     // Fallback: gtx (public client)
+    const MAX_ROMAJI_BYTES: usize = 512 * 1024;
     let clients = ["dict-chrome-ex", "gtx"];
     for client in clients {
-        let path_str = format!("/translate_a/single?client={}&sl=auto&tl=en&dt=rm&q={}", client, enc);
-        let mut path_wide: Vec<u16> = path_str.encode_utf16().chain(std::iter::once(0)).collect();
-
-        unsafe {
-            let session = WinHttpOpen(
-                w!("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"),
-                WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
-                None,
-                None,
-                0,
-            );
-            if session.is_null() {
-                continue;
-            }
-            let _ = WinHttpSetTimeouts(session, 5000, 5000, 10000, 10000);
-
-            let connect = WinHttpConnect(session, w!("translate.googleapis.com"), 443, 0);
-            if connect.is_null() {
-                let _ = WinHttpCloseHandle(session);
-                continue;
-            }
-
-            let request = WinHttpOpenRequest(
-                connect,
-                w!("GET"),
-                PCWSTR(path_wide.as_mut_ptr()),
-                None,
-                None,
-                std::ptr::null(),
-                WINHTTP_FLAG_SECURE,
-            );
-
-            let mut result_json = String::new();
-            if !request.is_null() {
-                let sent = WinHttpSendRequest(request, None, None, 0, 0, 0);
-                if sent.is_ok() {
-                    let rec = WinHttpReceiveResponse(request, std::ptr::null_mut());
-                    if rec.is_ok() {
-                        const MAX_ROMAJI_BYTES: usize = 512 * 1024;
-                        let mut body = Vec::new();
-                        let mut buf = [0u8; 4096];
-                        let mut read_bytes = 0u32;
-                        while WinHttpReadData(
-                            request,
-                            buf.as_mut_ptr() as *mut _,
-                            buf.len() as u32,
-                            &mut read_bytes,
-                        )
-                        .is_ok()
-                            && read_bytes > 0
-                        {
-                            let remaining = MAX_ROMAJI_BYTES.saturating_sub(body.len());
-                            if remaining == 0 {
-                                break;
-                            }
-                            let take = (read_bytes as usize).min(remaining);
-                            body.extend_from_slice(&buf[..take]);
-                        }
-                        if let Ok(s) = String::from_utf8(body) {
-                            result_json = s;
-                        }
-                    }
-                }
-                let _ = WinHttpCloseHandle(request);
-            }
-
-            let _ = WinHttpCloseHandle(connect);
-            let _ = WinHttpCloseHandle(session);
-
+        let url = format!(
+            "https://translate.googleapis.com/translate_a/single?client={}&sl=auto&tl=en&dt=rm&q={}",
+            client, enc
+        );
+        if let Ok(result_json) =
+            http_get_text(&url, DEFAULT_USER_AGENT, &[], MAX_ROMAJI_BYTES, 10_000)
+        {
             if let Some(extracted) = extract_google_romanization(&result_json) {
                 let parts = split_translated_parts(&extracted, lines.len());
                 if parts.len() == lines.len() {

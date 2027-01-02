@@ -1,37 +1,48 @@
 //! WASAPI / Core Audio Event-Driven Volume & Headphone Notification Listener
 //! Zero polling: Registered COM callbacks are awakened only when volume or audio endpoints change.
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
-use windows::core::{implement, Interface, GUID, PCWSTR};
-use windows::Win32::Foundation::{CloseHandle, BOOL, HWND, LPARAM, S_OK, WPARAM};
+use windows::Win32::Foundation::{BOOL, CloseHandle, HWND, LPARAM, S_OK, WPARAM};
 use windows::Win32::Media::Audio::Endpoints::{
     IAudioEndpointVolume, IAudioEndpointVolumeCallback, IAudioEndpointVolumeCallback_Impl,
 };
 use windows::Win32::Media::Audio::{
-    eConsole, eMultimedia, eRender, AudioSessionDisconnectReason, AudioSessionState,
-    AudioSessionStateActive, AudioSessionStateExpired, IAudioSessionControl,
-    IAudioSessionControl2, IAudioSessionEvents, IAudioSessionEvents_Impl, IAudioSessionManager2,
-    IAudioSessionNotification, IAudioSessionNotification_Impl, ISimpleAudioVolume,
-    AUDIO_VOLUME_NOTIFICATION_DATA, DEVICE_STATE, DEVICE_STATE_ACTIVE, DEVICE_STATE_DISABLED,
-    DEVICE_STATE_NOTPRESENT, DEVICE_STATE_UNPLUGGED, EDataFlow, ERole, IMMDevice,
-    IMMDeviceEnumerator, IMMNotificationClient, IMMNotificationClient_Impl, MMDeviceEnumerator,
+    AUDIO_VOLUME_NOTIFICATION_DATA, AudioSessionDisconnectReason, AudioSessionState,
+    AudioSessionStateActive, AudioSessionStateExpired, DEVICE_STATE, DEVICE_STATE_ACTIVE,
+    DEVICE_STATE_DISABLED, DEVICE_STATE_NOTPRESENT, DEVICE_STATE_UNPLUGGED, EDataFlow, ERole,
+    IAudioSessionControl, IAudioSessionControl2, IAudioSessionEvents, IAudioSessionEvents_Impl,
+    IAudioSessionManager2, IAudioSessionNotification, IAudioSessionNotification_Impl, IMMDevice,
+    IMMDeviceEnumerator, IMMNotificationClient, IMMNotificationClient_Impl, ISimpleAudioVolume,
+    MMDeviceEnumerator, eConsole, eMultimedia, eRender,
 };
-use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_ALL, COINIT_MULTITHREADED,
-};
+use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree};
 use windows::Win32::System::Threading::{
-    GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT,
-    PROCESS_QUERY_LIMITED_INFORMATION,
+    GetCurrentProcessId, OpenProcess, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
+    QueryFullProcessImageNameW,
 };
 use windows::Win32::UI::Shell::PropertiesSystem::PROPERTYKEY;
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
+use windows::core::{GUID, Interface, PCWSTR, implement};
 
-pub const WM_APP_VOLUME_CHANGED: u32 = 0x8001;
-pub const WM_APP_HEADPHONES_CHANGED: u32 = 0x8008;
-pub const WM_APP_AUDIO_DEVICE_CHANGED: u32 = 0x802E;
-pub const WM_APP_MEDIA_VOLUME_CHANGED: u32 = 0x802F;
+use crate::platform::com::ComGuard;
+
+pub const WM_APP_VOLUME_CHANGED: u32 = crate::platform::messages::WM_APP_VOLUME_CHANGED;
+pub const WM_APP_HEADPHONES_CHANGED: u32 = crate::platform::messages::WM_APP_HEADPHONES_CHANGED;
+pub const WM_APP_AUDIO_DEVICE_CHANGED: u32 = crate::platform::messages::WM_APP_AUDIO_DEVICE_CHANGED;
+pub const WM_APP_MEDIA_VOLUME_CHANGED: u32 = crate::platform::messages::WM_APP_MEDIA_VOLUME_CHANGED;
+
+static PENDING_HEADPHONE_EVENTS: Mutex<VecDeque<(String, u32, bool)>> = Mutex::new(VecDeque::new());
+
+/// Drains queued headphone hot-plug notifications from COM audio callbacks.
+pub fn take_pending_headphone_events() -> Vec<(String, u32, bool)> {
+    PENDING_HEADPHONE_EVENTS
+        .lock()
+        .map(|mut q| q.drain(..).collect())
+        .unwrap_or_default()
+}
 
 #[inline]
 pub(crate) fn scalar_to_volume_percent(scalar: f32) -> u32 {
@@ -66,7 +77,12 @@ impl IAudioEndpointVolumeCallback_Impl for AudioVolumeCallback_Impl {
                 let muted = data.bMuted.as_bool();
                 let wparam = WPARAM(level as usize);
                 let lparam = LPARAM(if muted { 1 } else { 0 });
-                let _ = PostMessageW(HWND(self.hwnd as *mut _), WM_APP_VOLUME_CHANGED, wparam, lparam);
+                let _ = PostMessageW(
+                    HWND(self.hwnd as *mut _),
+                    WM_APP_VOLUME_CHANGED,
+                    wparam,
+                    lparam,
+                );
             }
         }
         Ok(())
@@ -97,14 +113,12 @@ fn get_default_render_device(enumerator: &IMMDeviceEnumerator) -> Option<IMMDevi
 
 fn get_device_friendly_name(device: &IMMDevice) -> Option<String> {
     unsafe {
-        let store = device.OpenPropertyStore(windows::Win32::System::Com::STGM_READ).ok()?;
+        let store = device
+            .OpenPropertyStore(windows::Win32::System::Com::STGM_READ)
+            .ok()?;
         let val = store.GetValue(&PKEY_DEVICE_FRIENDLY_NAME).ok()?;
         let s = val.to_string();
-        if !s.is_empty() {
-            Some(s)
-        } else {
-            None
-        }
+        if !s.is_empty() { Some(s) } else { None }
     }
 }
 
@@ -134,7 +148,11 @@ struct AudioEndpointNotificationClient {
 }
 
 impl IMMNotificationClient_Impl for AudioEndpointNotificationClient_Impl {
-    fn OnDeviceStateChanged(&self, pwstrdeviceid: &PCWSTR, dwnewstate: DEVICE_STATE) -> windows::core::Result<()> {
+    fn OnDeviceStateChanged(
+        &self,
+        pwstrdeviceid: &PCWSTR,
+        dwnewstate: DEVICE_STATE,
+    ) -> windows::core::Result<()> {
         if dwnewstate == DEVICE_STATE_ACTIVE {
             self.handle_device_active(pwstrdeviceid);
             self.post_audio_device_changed();
@@ -215,7 +233,10 @@ impl AudioEndpointNotificationClient {
         let now = std::time::Instant::now();
         if let Ok(mut lock) = self.last_event.lock() {
             if let Some((last_name, last_conn, time)) = &*lock {
-                if last_name == &name && *last_conn == connected && now.duration_since(*time).as_millis() < 900 {
+                if last_name == &name
+                    && *last_conn == connected
+                    && now.duration_since(*time).as_millis() < 900
+                {
                     return; // deduplicate rapid Windows driver bursts
                 }
             }
@@ -232,19 +253,23 @@ impl AudioEndpointNotificationClient {
             }
         }
 
-        let is_bt = name.to_lowercase().contains("bluetooth")
-            || name.to_lowercase().contains("buds")
-            || name.to_lowercase().contains("airpod")
-            || name.to_lowercase().contains("wireless");
-        let battery = if connected && is_bt { 85 } else { 0 };
+        // Real Bluetooth headset battery percentage is not exposed via standard IMMDevice properties.
+        // Report 0 (unknown) instead of fabricating a placeholder percentage.
+        let battery = 0u32;
 
-        let payload = Box::into_raw(Box::new((name, battery, connected))) as isize;
+        if let Ok(mut q) = PENDING_HEADPHONE_EVENTS.lock() {
+            if q.len() >= 16 {
+                q.pop_front();
+            }
+            q.push_back((name, battery, connected));
+        }
+        // SAFETY: `PostMessageW` is thread-safe and carries no raw pointers.
         unsafe {
             let _ = PostMessageW(
                 HWND(self.hwnd as *mut _),
                 WM_APP_HEADPHONES_CHANGED,
                 WPARAM(0),
-                LPARAM(payload),
+                LPARAM(0),
             );
         }
     }
@@ -325,9 +350,8 @@ impl VolumeListener {
 
     pub fn start(&mut self, hwnd: HWND) -> windows::core::Result<()> {
         self.hwnd = hwnd;
+        // COM/OLE is already initialized in STA on the UI thread; never switch it to MTA.
         unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-
             let enumerator: IMMDeviceEnumerator =
                 CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
 
@@ -382,9 +406,8 @@ impl VolumeListener {
             };
 
             let dev_id = get_device_id(&device);
-            let needs_rebind = force_rebind
-                || self.endpoint_volume.is_none()
-                || self.bound_device_id != dev_id;
+            let needs_rebind =
+                force_rebind || self.endpoint_volume.is_none() || self.bound_device_id != dev_id;
 
             if !needs_rebind {
                 if let Some(vol) = self.get_current_volume() {
@@ -401,7 +424,9 @@ impl VolumeListener {
                 active_gen: Arc::clone(&self.active_gen),
             };
             let volume_callback: IAudioEndpointVolumeCallback = cb_impl.into();
-            endpoint_volume.RegisterControlChangeNotify(&volume_callback).ok()?;
+            endpoint_volume
+                .RegisterControlChangeNotify(&volume_callback)
+                .ok()?;
 
             self.endpoint_volume = Some(endpoint_volume);
             self.volume_callback = Some(volume_callback);
@@ -508,7 +533,13 @@ fn known_exe_aliases(aumid_lower: &str) -> &'static [&'static str] {
     } else if aumid_lower.contains("ytmusic") || aumid_lower.contains("youtube music") {
         &["youtube music.exe", "ytmdesktop.exe", "pear-desktop.exe"]
     } else if aumid_lower.len() == 16 && aumid_lower.bytes().all(|b| b.is_ascii_hexdigit()) {
-        &["firefox.exe", "zen.exe", "floorp.exe", "librewolf.exe", "waterfox.exe"]
+        &[
+            "firefox.exe",
+            "zen.exe",
+            "floorp.exe",
+            "librewolf.exe",
+            "waterfox.exe",
+        ]
     } else {
         &[]
     }
@@ -518,7 +549,10 @@ fn extract_stem_token(aumid_lower: &str, exact_exe: &str) -> String {
     let raw = if !exact_exe.is_empty() {
         exact_exe.strip_suffix(".exe").unwrap_or(exact_exe)
     } else {
-        aumid_lower.split(['.', '!', '\\', '/']).next().unwrap_or("")
+        aumid_lower
+            .split(['.', '!', '\\', '/'])
+            .next()
+            .unwrap_or("")
     };
     let clean: String = raw
         .chars()
@@ -531,7 +565,11 @@ fn extract_stem_token(aumid_lower: &str, exact_exe: &str) -> String {
     }
 }
 
-fn same_app_candidate(a: &AudioSessionCandidate, b: &AudioSessionCandidate, pfn_base: &str) -> bool {
+fn same_app_candidate(
+    a: &AudioSessionCandidate,
+    b: &AudioSessionCandidate,
+    pfn_base: &str,
+) -> bool {
     if !a.exe_lower.is_empty() && a.exe_lower == b.exe_lower {
         return true;
     }
@@ -828,7 +866,11 @@ struct MediaVolumeWorker {
     session_mgr: Option<IAudioSessionManager2>,
     session_notif: Option<IAudioSessionNotification>,
     mgr_gen: Arc<AtomicU64>,
-    bound_sessions: Vec<(IAudioSessionControl, ISimpleAudioVolume, IAudioSessionEvents)>,
+    bound_sessions: Vec<(
+        IAudioSessionControl,
+        ISimpleAudioVolume,
+        IAudioSessionEvents,
+    )>,
     sess_gen: Arc<AtomicU64>,
     external_dirty: Arc<AtomicBool>,
     target: MediaAudioTarget,
@@ -1067,14 +1109,12 @@ impl MediaVolumeWorker {
             return;
         };
         unsafe {
-            let cur_mute = primary_vol
-                .GetMute()
-                .map(|b| b.as_bool())
-                .unwrap_or(false);
+            let cur_mute = primary_vol.GetMute().map(|b| b.as_bool()).unwrap_or(false);
             let new_mute = !cur_mute;
             let cur_vol = primary_vol.GetMasterVolume().unwrap_or(1.0);
             for (_ctrl, simple_vol, _events) in &self.bound_sessions {
-                let _ = simple_vol.SetMute(BOOL(if new_mute { 1 } else { 0 }), &MEDIA_VOL_EVENT_CONTEXT);
+                let _ = simple_vol
+                    .SetMute(BOOL(if new_mute { 1 } else { 0 }), &MEDIA_VOL_EVENT_CONTEXT);
             }
             self.last_posted = None;
             self.post_state(true, cur_vol, new_mute);
@@ -1092,9 +1132,7 @@ impl MediaVolumeController {
         let worker_tx = tx.clone();
         let hwnd_raw = hwnd.0 as isize;
         thread::spawn(move || {
-            unsafe {
-                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-            }
+            let _com = ComGuard::init_mta();
             let mut worker = MediaVolumeWorker::new(hwnd_raw, worker_tx);
             let mut pending: Option<MediaVolumeCmd> = None;
 
@@ -1112,7 +1150,9 @@ impl MediaVolumeController {
                     MediaVolumeCmd::SetTarget(new_target) => {
                         let changed = worker.target != new_target;
                         worker.target = new_target;
-                        if changed || (!worker.target.has_media && !worker.bound_sessions.is_empty()) {
+                        if changed
+                            || (!worker.target.has_media && !worker.bound_sessions.is_empty())
+                        {
                             worker.last_posted = None;
                             worker.rebind();
                         } else if worker.target.has_media && worker.bound_sessions.is_empty() {
@@ -1131,7 +1171,10 @@ impl MediaVolumeController {
                         }
                         worker.rebind();
                     }
-                    MediaVolumeCmd::SetVolume { mut scalar, mut unmute } => {
+                    MediaVolumeCmd::SetVolume {
+                        mut scalar,
+                        mut unmute,
+                    } => {
                         while let Ok(next) = rx.try_recv() {
                             match next {
                                 MediaVolumeCmd::SetVolume {
@@ -1252,7 +1295,13 @@ mod tests {
             cand(3, 3003, "chrome.exe", "{0}|chrome.exe", false),
             cand(4, 4004, "msedge.exe", "{0}|msedge.exe", false),
             cand(5, 5005, "firefox.exe", "{0}|firefox.exe", true),
-            cand(6, 6006, "applemusic.exe", "{0}|appleinc.applemusicwin_nzyjef4128xke!app", true),
+            cand(
+                6,
+                6006,
+                "applemusic.exe",
+                "{0}|appleinc.applemusicwin_nzyjef4128xke!app",
+                true,
+            ),
             cand(7, 7007, "vlc.exe", "{0}|vlc.exe", true),
         ];
 
@@ -1381,27 +1430,31 @@ mod tests {
             cand(0, 1001, "discord.exe", "{0}|discord.exe", true),
             cand(1, 2002, "game.exe", "{0}|game.exe", true),
         ];
-        assert!(select_matching_audio_sessions(
-            &two_active,
-            &MediaAudioTarget {
-                has_media: true,
-                source_app_id: "".to_string(),
-                source_pid: None,
-                is_playing: true,
-            }
-        )
-        .is_empty());
+        assert!(
+            select_matching_audio_sessions(
+                &two_active,
+                &MediaAudioTarget {
+                    has_media: true,
+                    source_app_id: "".to_string(),
+                    source_pid: None,
+                    is_playing: true,
+                }
+            )
+            .is_empty()
+        );
 
         // Not playing -> no blind fallback
-        assert!(select_matching_audio_sessions(
-            &single_active,
-            &MediaAudioTarget {
-                has_media: true,
-                source_app_id: "".to_string(),
-                source_pid: None,
-                is_playing: false,
-            }
-        )
-        .is_empty());
+        assert!(
+            select_matching_audio_sessions(
+                &single_active,
+                &MediaAudioTarget {
+                    has_media: true,
+                    source_app_id: "".to_string(),
+                    source_pid: None,
+                    is_playing: false,
+                }
+            )
+            .is_empty()
+        );
     }
 }

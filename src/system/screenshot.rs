@@ -2,7 +2,7 @@
 //! Captures the live PixelBuffer containing real optical background blur
 //! and exports it as an un-premultiplied 32-bit RGBA PNG with true alpha transparency.
 
-use std::fs::{create_dir_all, File};
+use std::fs::{File, create_dir_all};
 use std::io::Write;
 use std::path::PathBuf;
 
@@ -106,6 +106,23 @@ fn write_chunk(out: &mut Vec<u8>, chunk_type: &[u8; 4], data: &[u8]) {
 /// Saves the live PixelBuffer to Pictures\NotDynamicIsland as a transparent PNG.
 /// Automatically crops around the island bounding box with comfortable padding.
 pub fn save_island_screenshot(pixels: &[u32], full_w: usize, full_h: usize) -> Option<PathBuf> {
+    let target_dir = std::env::var_os("USERPROFILE")
+        .filter(|v| !v.is_empty())
+        .map(|profile| {
+            PathBuf::from(profile)
+                .join("Pictures")
+                .join("NotDynamicIsland")
+        })
+        .unwrap_or_else(|| crate::platform::paths::local_app_data_dir().join("Snapshots"));
+    save_island_screenshot_to_dir(pixels, full_w, full_h, &target_dir)
+}
+
+pub fn save_island_screenshot_to_dir(
+    pixels: &[u32],
+    full_w: usize,
+    full_h: usize,
+    target_dir: &std::path::Path,
+) -> Option<PathBuf> {
     if pixels.is_empty() || full_w == 0 || full_h == 0 {
         return None;
     }
@@ -113,7 +130,6 @@ pub fn save_island_screenshot(pixels: &[u32], full_w: usize, full_h: usize) -> O
     // 1. Find bounding box of visible pixels (alpha > 8)
     let mut min_x = full_w;
     let mut max_x = 0;
-    let mut min_y = full_h;
     let mut max_y = 0;
     let mut has_visible = false;
 
@@ -123,10 +139,15 @@ pub fn save_island_screenshot(pixels: &[u32], full_w: usize, full_h: usize) -> O
             let a = ((p >> 24) & 0xFF) as u8;
             if a > 8 {
                 has_visible = true;
-                if x < min_x { min_x = x; }
-                if x > max_x { max_x = x; }
-                if y < min_y { min_y = y; }
-                if y > max_y { max_y = y; }
+                if x < min_x {
+                    min_x = x;
+                }
+                if x > max_x {
+                    max_x = x;
+                }
+                if y > max_y {
+                    max_y = y;
+                }
             }
         }
     }
@@ -152,9 +173,9 @@ pub fn save_island_screenshot(pixels: &[u32], full_w: usize, full_h: usize) -> O
         for x in crop_x0..=crop_x1 {
             let p = pixels[y * full_w + x];
             let a = ((p >> 24) & 0xFF) as u8;
-            let r_pre = ((p >> 16) & 0xFF) as u32;
-            let g_pre = ((p >> 8) & 0xFF) as u32;
-            let b_pre = (p & 0xFF) as u32;
+            let r_pre = (p >> 16) & 0xFF;
+            let g_pre = (p >> 8) & 0xFF;
+            let b_pre = p & 0xFF;
 
             if a > 0 {
                 let r = (r_pre * 255 / a as u32).min(255) as u8;
@@ -173,24 +194,17 @@ pub fn save_island_screenshot(pixels: &[u32], full_w: usize, full_h: usize) -> O
     // 4. Encode to pure PNG
     let png_bytes = encode_rgba_to_png(crop_w, crop_h, &rgba);
 
-    // 5. Determine target folder: %USERPROFILE%\Pictures\NotDynamicIsland
-    let target_dir = if let Some(profile) = std::env::var_os("USERPROFILE") {
-        PathBuf::from(profile).join("Pictures").join("NotDynamicIsland")
-    } else {
-        PathBuf::from("screenshots")
-    };
-
-    if create_dir_all(&target_dir).is_err() {
+    if create_dir_all(target_dir).is_err() {
         return None;
     }
 
-    // 6. Format filename with timestamp
-    let epoch_secs = std::time::SystemTime::now()
+    // 5. Format filename with millisecond timestamp to avoid rapid-capture collisions
+    let epoch_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
+        .map(|d| d.as_millis())
         .unwrap_or(0);
 
-    let filename = format!("island_snapshot_{}.png", epoch_secs);
+    let filename = format!("island_snapshot_{}.png", epoch_ms);
     let target_path = target_dir.join(filename);
 
     if let Ok(mut file) = File::create(&target_path) {
@@ -239,16 +253,14 @@ mod tests {
             }
         }
 
-        let temp_dir = std::env::temp_dir();
-        unsafe {
-            std::env::set_var("USERPROFILE", temp_dir.as_os_str());
-        }
+        let temp_dir = std::env::temp_dir().join("ndi_screenshot_test");
+        let _ = std::fs::remove_dir_all(&temp_dir);
 
-        let res = save_island_screenshot(&buffer, full_w, full_h);
+        let res = save_island_screenshot_to_dir(&buffer, full_w, full_h, &temp_dir);
         assert!(res.is_some());
         let path = res.unwrap();
         assert!(path.exists());
         assert!(std::fs::metadata(&path).unwrap().len() > 100);
-        let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }
